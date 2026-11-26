@@ -764,7 +764,7 @@ proc putArgInto(arg: PNode, formal: PType; borrowedFirstArg = false): TPutArgInt
   case arg.kind
   of nkEmpty..nkNilLit:
     result = paDirectMapping
-  of nkDotExpr, nkDerefExpr, nkHiddenDeref:
+  of nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref:
     result = putArgInto(arg[0], formal)
   of nkAddr, nkHiddenAddr:
     result = putArgInto(arg[0], formal)
