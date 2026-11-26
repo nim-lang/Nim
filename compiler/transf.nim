@@ -800,6 +800,13 @@ proc putArgInto(arg: PNode, formal: PType; borrowedFirstArg = false): TPutArgInt
     # lifted closure keeps the backing storage alive across yields.
     result = paFastAsgnTakeTypeFromArg
 
+proc replaceRoot(n, root, by: PNode): PNode =
+  ## copies the access path `n` with its innermost node `root` replaced by `by`
+  if n == root: return by
+  result = shallowCopy(n)
+  result[0] = replaceRoot(n[0], root, by)
+  for i in 1..<n.len: result[i] = n[i]
+
 proc findWrongOwners(c: PTransf, n: PNode) =
   if n.kind == nkVarSection:
     let x = n[0][0]
@@ -920,17 +927,25 @@ proc transformFor(c: PTransf, n: PNode): PNode =
       elif t.destructor == nil and arg.typ.destructor != nil:
         t = arg.typ
 
-      if arg.kind in {nkDerefExpr, nkHiddenDeref} and
-          arg[0].typ.skipTypes(abstractInst).kind != tyLent:
+      # the location a field path like `p()[].a.b` denotes lives behind the
+      # pointer, only the pointer needs to be evaluated once (bug #25287):
+      var root = arg
+      while root.kind in {nkDotExpr, nkCheckedFieldExpr}: root = root[0]
+      if root.kind in {nkDerefExpr, nkHiddenDeref} and
+          root[0].typ.skipTypes(abstractInst).kind != tyLent:
         # optimizes for `[]` # bug #24093
         # bug #25251: enforce a copy if the arg is a deref of a lent pointer
         # since the arg could be a temporary that will go out of scope
-        var temp = newTemp(c, arg[0].typ, formal.info)
+        var temp = newTemp(c, root[0].typ, formal.info)
         addVar(v, temp)
-        stmtList.add(newAsgnStmt(c, nkFastAsgn, temp, arg[0], true))
+        stmtList.add(newAsgnStmt(c, nkFastAsgn, temp, root[0], true))
         let newD = newDeref(temp)
-        newD.typ = t
-        newC.mapping[formal.itemId] = newD
+        if root == arg:
+          newD.typ = t
+          newC.mapping[formal.itemId] = newD
+        else:
+          newD.typ = root.typ
+          newC.mapping[formal.itemId] = replaceRoot(arg, root, newD)
       else:
         # generate a temporary and produce an assignment statement:
         var temp = newTemp(c, t, formal.info)
