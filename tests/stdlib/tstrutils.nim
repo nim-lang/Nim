@@ -1037,5 +1037,145 @@ bar
     doAssert "abc \0 def".find('d') == 6
 
 
+  block: # % and format: braced names, missing keys and bad format strings
+    doAssert "${animal} eats ${food}." % ["animal", "The cat", "food", "fish"] ==
+      "The cat eats fish."
+    doAssert "$animal" % ["animal", "cat"] == "cat"
+    doAssert "${a1}" % ["a1", "v"] == "v"
+    doAssert "${10}" % ["1", "2", "3", "4", "5", "6", "7", "8", "9", "X"] == "X"
+    doAssert "$-1 $-2" % ["a", "b"] == "b a"
+    doAssert format("$1 and $2", 1, "x") == "1 and x"
+    rejectParse "${missing}" % ["a", "b"]
+    rejectParse "$missing" % ["a", "b"]
+    rejectParse "$# $#" % ["a"]
+    rejectParse "${3}" % ["a"]
+    rejectParse "${0}" % ["a"]
+    rejectParse "${abc" % ["x", "y"]
+    rejectParse "$!" % ["a"]
+
+  block: # replace, replaceWord and multiReplace with a match at the start and in the middle
+    doAssert "abcabc".replace("b", "XY") == "aXYcaXYc"
+    doAssert "Xa".replace("X", "-") == "-a"
+    doAssert "aXbX".replace("X", "-") == "a-b-"
+    doAssert "abcabxy".replace("ab", "Z") == "ZcZxy"
+    doAssert "abd".replace("bc", "X") == "abd"
+    doAssert "abcabc".replace("bc", "X") == "aXaX"
+    doAssert "abcb".replace('b', 'x') == "axcx"
+    doAssert "a b c".replaceWord("b", "X") == "a X c"
+    doAssert "foo bar".replaceWord("bar", "X") == "foo X"
+    doAssert "abc".multiReplace(("", "x")) == "abc"
+    doAssert "ab".multiReplace(("", "x"), ("a", "b")) == "bb"
+
+  block: # stripLineEnd
+    template check(input, expected: string) =
+      var s = input
+      s.stripLineEnd
+      doAssert s == expected
+    check("", "")
+    check("foo", "foo")
+    check("foo\n", "foo")
+    check("a\n", "a")
+    check("\n", "")
+    check("foo\r\n", "foo")
+    check("\r\n", "")
+    check("a\r", "a")
+    check("a\v", "a")
+    check("a\f", "a")
+    check("foo\n\n", "foo\n")
+
+  block: # abbrev
+    doAssert abbrev("foo", ["college", "faculty", "industry"]) == -1
+    doAssert abbrev("col", ["college", "faculty", "industry"]) == 0
+    doAssert abbrev("ind", ["college", "faculty", "industry"]) == 2
+    doAssert abbrev("fa", ["faculty", "faculties"]) == -2
+    doAssert abbrev("fac", ["college", "faculty", "faculties"]) == -2
+    doAssert abbrev("faculty", ["college", "faculty", "faculties"]) == 1
+
+  block: # escape and unescape
+    doAssert escape("a\\'\"\x01") == "\"a\\\\\\'\\\"\\x01\""
+    doAssert escape("\xFF", "", "") == "\\xFF"
+    doAssert escape("", "", "") == ""
+    doAssert unescape("\"abc\"") == "abc"
+    doAssert unescape("\\\\\\'\\\"", "", "") == "\\'\""
+
+  block: # validIdentifier
+    doAssert not validIdentifier("")
+    doAssert validIdentifier("a")
+    doAssert validIdentifier("ab_1")
+    doAssert not validIdentifier("1a")
+    doAssert not validIdentifier("a!")
+
+  block: # tokenize
+    var toks: seq[(string, bool)] = @[]
+    for t in tokenize("  this is an  example  "): toks.add t
+    doAssert toks == @[("  ", true), ("this", false), (" ", true), ("is", false),
+                       (" ", true), ("an", false), ("  ", true), ("example", false),
+                       ("  ", true)]
+    toks = @[]
+    for t in tokenize("ab"): toks.add t
+    doAssert toks == @[("ab", false)]
+    toks = @[]
+    for t in tokenize(""): toks.add t
+    doAssert toks.len == 0
+
+  block: # toHex without len, toHex of 0, toOctal, toBin and toOct of length 1
+    doAssert toHex(1984'i16) == "07C0"
+    doAssert toHex(0'i16) == "0000"
+    doAssert toHex(0'u16) == "0000"
+    doAssert toHex(0, 4) == "0000"
+    doAssert toHex(0'i32, 4) == "0000"
+    when hasWorkingInt64:
+      doAssert toHex(-1'i8) == "FF"
+      doAssert toHex(1984'i64) == "00000000000007C0"
+      doAssert toHex(0'u64, 4) == "0000"
+    doAssert toOctal('a') == "141"
+    doAssert toOctal('1') == "061"
+    doAssert toOctal('\0') == "000"
+    doAssert toOctal('\255') == "377"
+    doAssert toBin(1, 1) == "1"
+    doAssert toBin(0, 1) == "0"
+    doAssert toOct(7, 1) == "7"
+
+  block: # normalize and capitalizeAscii
+    doAssert normalize("ABC") == "abc"
+    doAssert normalize("AB") == "ab"
+    doAssert normalize("Foo_bar") == "foobar"
+    doAssert normalize("Foo_bar").len == 6
+    doAssert normalize("a_b_c") == "abc"
+    doAssert normalize("_") == ""
+    doAssert capitalizeAscii("") == ""
+    doAssert capitalizeAscii("a") == "A"
+    doAssert capitalizeAscii("ab") == "Ab"
+    doAssert capitalizeAscii("foo") == "Foo"
+
+  block: # fromBin, fromOct, fromHex and the parse funcs: valid input and rejection
+    doAssert fromBin[int]("1") == 1
+    doAssert fromBin[int]("0b_101") == 5
+    rejectParse fromBin[int]("")
+    rejectParse fromBin[int]("102")
+    doAssert fromOct[int]("1") == 1
+    doAssert fromOct[int]("0o17") == 15
+    rejectParse fromOct[int]("")
+    rejectParse fromOct[int]("178")
+    doAssert fromHex[int]("1") == 1
+    doAssert fromHex[int]("0xFF") == 255
+    rejectParse fromHex[int]("")
+    rejectParse fromHex[int]("12g")
+    doAssert parseInt("-0042") == -42
+    rejectParse parseInt("")
+    doAssert parseBiggestInt("12") == 12
+    rejectParse parseBiggestInt("")
+    doAssert parseUInt("12") == 12u
+    doAssert parseUInt("5") == 5u
+    rejectParse parseUInt("")
+    rejectParse parseUInt("12a")
+    rejectParse parseBiggestUInt("")
+    doAssert parseBool("yes")
+    doAssert parseBool("ON")
+    doAssert not parseBool("no")
+    doAssert not parseBool("off")
+    rejectParse parseBool("maybe")
+    rejectParse parseHexStr("\xFF\xFF")
+
 static: main()
 main()
