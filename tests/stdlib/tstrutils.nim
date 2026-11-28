@@ -1177,5 +1177,107 @@ bar
     rejectParse parseBool("maybe")
     rejectParse parseHexStr("\xFF\xFF")
 
+  block: # PrintableChars
+    doAssert PrintableChars == Letters + Digits + PunctuationChars + Whitespace
+    doAssert 'a' in PrintableChars and '5' in PrintableChars
+    doAssert '!' in PrintableChars and ' ' in PrintableChars and '\t' in PrintableChars
+    doAssert '\0' notin PrintableChars
+
+  block: # split with a separator that ends past the end of the string
+    doAssert "a".split("a\0") == @["a"]
+    doAssert "a".split("a\0\0") == @["a"]
+
+  block: # the split, rsplit and splitWhitespace iterators without maxsplit
+    var r: seq[string]
+    for x in "a,b,c".split(','): r.add x
+    doAssert r == @["a", "b", "c"]
+    r = @[]
+    for x in "a--b--c".split("--"): r.add x
+    doAssert r == @["a", "b", "c"]
+    r = @[]
+    for x in "a,b,c".rsplit(','): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in "a,b,c".rsplit({','}): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in "a--b--c".rsplit("--"): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in " a b c".splitWhitespace: r.add x
+    doAssert r == @["a", "b", "c"]
+
+  block: # intToStr, align and alignLeft with short input
+    doAssert intToStr(5) == "5"
+    doAssert intToStr(0) == "0"
+    doAssert align("a", 3) == "  a"
+    doAssert align("", 2) == "  "
+    doAssert alignLeft("a", 3) == "a  "
+
+  block: # startsWith, endsWith and continuesWith at the ends of the string
+    doAssert not "".startsWith('\0')
+    doAssert not "".startsWith('a')
+    doAssert "a".startsWith('a')
+    doAssert not "".endsWith('a')
+    doAssert "a".endsWith('a')
+    doAssert "abracadabra".continuesWith("ca", 4)
+    doAssert not "abracadabra".continuesWith("ca", 5)
+    doAssert not "ab".continuesWith("b\0", 1)
+
+  block: # removePrefix and removeSuffix with a set on short strings
+    var s = ""
+    s.removePrefix({'a'})
+    doAssert s == ""
+    s = "a"
+    s.removeSuffix({'a'})
+    doAssert s == ""
+
+  block: # addSep
+    var s = "a"
+    s.addSep()
+    doAssert s == "a, "
+    var e = ""
+    e.addSep()
+    doAssert e == ""
+    var p = "["
+    p.addSep(startLen = 1)
+    doAssert p == "["
+
+  block: # find with a SkipTable, and the defaults of find and rfind
+    let t = initSkipTable("ab")
+    doAssert find(t, "abab", "ab") == 0
+    doAssert find(t, "xxab", "ab") == 2
+    doAssert "abc".find('a') == 0
+    doAssert "abc".find({'a'}) == 0
+    doAssert "xxA".find({'A'}, 0, 0) == -1
+    doAssert "abc".rfind({'a'}) == 0
+    doAssert "abc".contains({'a'})
+    doAssert not "abc".contains({'z'})
+
+  block: # count with one character, and countLines with CR and CRLF
+    doAssert count("abca", {'a'}) == 2
+    doAssert count("abca", "a") == 2
+    doAssert countLines("\c\l") == 2
+    doAssert countLines("\c\c") == 3
+    doAssert countLines("a\c\lb") == 2
+    doAssert countLines("a\c") == 2
+
+  block: # insertSep when the leading non-digits are not a prefix
+    doAssert insertSep("a1bc") == "a_1bc"
+
+  block: # float formatting: default precision, -0.0, trimZeros and formatEng
+    disableVm:
+      doAssert formatBiggestFloat(0.5, ffDecimal) == "0.5000000000000000"
+      doAssert formatFloat(0.5, ffDecimal) == "0.5000000000000000"
+      doAssert formatBiggestFloat(-0.0, ffDecimal, 1) == "-0.0"
+      doAssert formatBiggestFloat(100.0, ffDecimal, 1) == "100.0"
+      when not defined(js): # js writes "1.50e+5"
+        doAssert formatBiggestFloat(1.5e5, ffScientific, 2) == "1.50e+05"
+      var x = ".5000"
+      x.trimZeros()
+      doAssert x == ".5"
+      doAssert formatEng(1.0 / 3.0) == "333.3333333333e-3"
+      doAssert formatEng(2e18, siPrefix = true) == "2 E"
+
 static: main()
 main()
