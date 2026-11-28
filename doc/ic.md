@@ -82,6 +82,13 @@ under the nimcache directory:
 Module configuration inputs
 ===========================
 
+Before semantic checking, the dependency scanner reads nifler's `(define ...)`
+entries in source order. Module-level `booldefine`, `intdefine`, `strdefine`
+and explicitly typed `define` constants on bool, int and string can select
+guarded imports using their literal defaults or command-line overrides.
+Included files share the enclosing module's declarations. Imported constants
+and unevaluated defaults can still require semantic discovery.
+
 A semantic `<suffix>.s.bif` contains a `configreads` record with a digest and
 the configuration queries made while checking the module. Regular
 `--genBif:on` builds write the record too. A `defined(feature)` query records

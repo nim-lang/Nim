@@ -30,6 +30,10 @@ type
     nimFile: string
     modname: string
 
+  GuardValueKind = enum
+    gvUnknown, gvBool, gvInt, gvString
+  GuardValue = tuple[kind: GuardValueKind, value: string]
+
   Node = ref object
     files: seq[FilePair]  # main file + includes
     deps: seq[int]        # indices into DepContext.nodes
@@ -42,6 +46,7 @@ type
                               ## real compile would reach this `import`, so it is
                               ## a "cannot open file" error unless it turns out
                               ## to be a `compiles` probe (see isCompilesProbe)
+    defines: Table[string, GuardValue] # module-level `{.*define.}` consts
     id: int
     deferred: bool        # reached only through undecidable `when` guards: no
                           # rules until sem confirms an import of it (see
@@ -62,9 +67,7 @@ type
     implicitNodeIds: seq[int] # node IDs of `--import`ed modules (conf.implicitImports);
                               # every ordinary module implicitly imports these, so each
                               # gets a dependency edge on them, exactly like system.nim
-    scanningMain: bool # currently scanning the project main module's deps;
-                       # makes `when isMainModule` conditions evaluate true
-                       # only there (every other module is imported)
+    current: Node       # the module whose deps file (or include) is being read
     speculating: int   # nesting depth of `when` guards the scanner could not
                        # decide; every import edge added while this is > 0 is
                        # recorded as speculative (see pruneDeadSpeculative)
@@ -389,6 +392,10 @@ proc evalCondIdent(c: DepContext; v: string): CondVal =
   ## Truth value of a bare identifier appearing in a `when` condition. Unknown
   ## idents are `cvUnknown` (kept), not `true` — so `when not SOMEIDENT:` no
   ## longer drops its import.
+  let key = nimIdentNormalize(v)
+  if key in c.current.defines:
+    let d = c.current.defines[key]
+    return if d.kind == gvBool: toCondVal(d.value == "true") else: cvUnknown
   case v
   of "true": cvTrue
   of "false": cvFalse
@@ -412,56 +419,63 @@ proc evalCondIdent(c: DepContext; v: string): CondVal =
     # `tools/grammar_nanny`, a node that gets a cg rule but is never linked,
     # so the merge stage can pick it as a shared def's owner -> undefined
     # symbols at link).
-    toCondVal(c.scanningMain)
+    toCondVal(c.current.id == 0)
   else: cvUnknown
 
-proc constIdentValue(c: DepContext; ident: string): string =
-  ## String value of a compile-time platform constant that appears in `when`
-  ## guards, or "" when unknown. Mirrors the compiler's magics so the scanner
-  ## evaluates e.g. `when hostOS == "standalone"` the SAME way the real compile
-  ## does. Without this the comparison is "unknown" → the conservative `true`,
-  ## which is WRONG once negated (`else:` branches emit `not (==)`), so a real
-  ## conditional `include`/`import` is dropped (e.g. system's `else: include
-  ## excpt`, hiding `import stacktraces`).
-  # Must match the compiler's magics EXACTLY, incl. case: `hostOS`/`hostCPU` etc.
-  # fold to the lower-cased platform name (see semfold.nim mHostOS/mHostCPU), and
-  # user code compares against lower-case literals (`when hostOS == "linux"`).
+proc constIdentValue(c: DepContext; ident: string): GuardValue =
+  let key = nimIdentNormalize(ident)
+  if key in c.current.defines: return c.current.defines[key]
+  result = (gvString, "")
   case ident
-  of "hostOS": result = toLowerAscii(platform.OS[c.config.target.targetOS].name)
-  of "hostCPU": result = toLowerAscii(platform.CPU[c.config.target.targetCPU].name)
-  of "buildOS": result = toLowerAscii(platform.OS[c.config.target.hostOS].name)
-  of "buildCPU": result = toLowerAscii(platform.CPU[c.config.target.hostCPU].name)
+  of "hostOS": result.value = toLowerAscii(platform.OS[c.config.target.targetOS].name)
+  of "hostCPU": result.value = toLowerAscii(platform.CPU[c.config.target.targetCPU].name)
+  of "buildOS": result.value = toLowerAscii(platform.OS[c.config.target.hostOS].name)
+  of "buildCPU": result.value = toLowerAscii(platform.CPU[c.config.target.hostCPU].name)
   of "appType":
     # semfold.getAppType
-    result =
+    result.value =
       if optGenDynLib in c.config.globalOptions: "lib"
       elif optGenStaticLib in c.config.globalOptions: "staticlib"
       elif optGenGuiApp in c.config.globalOptions: "gui"
       else: "console"
-  else: result = ""
+  of "true", "false": result = (gvBool, ident)
+  else: result.kind = gvUnknown
 
-proc readOperandValue(c: DepContext; s: var Stream): string =
-  ## Read one operand of an `==`/`!=` infix and return its string value (a string
-  ## literal verbatim, a platform-constant ident resolved, anything else ""), fully
-  ## consuming the operand (subtrees are skipped) so the caller stays in sync.
+proc readOperandValue(c: DepContext; s: var Stream): GuardValue =
   let t = next(s)
   case t.kind
-  of StringLit: result = pool.strings[t.litId]
+  of StringLit: result = (gvString, pool.strings[t.litId])
+  of IntLit: result = (gvInt, $s.lastInt)
   of Ident: result = constIdentValue(c, pool.strings[t.litId])
-  of ParLe:
-    result = ""
+  else:
     skipSubtree(s, t)
-  else: result = ""
+    result = default(GuardValue)
 
 proc evalCondCmp(c: DepContext; s: var Stream; isEq: bool): CondVal =
   ## Evaluate `a == b` / `a != b`. Both operands known → real result; otherwise
   ## `cvUnknown` (so a negated comparison keeps, not drops, the dependency).
   let v1 = readOperandValue(c, s)
   let v2 = readOperandValue(c, s)
-  if v1.len > 0 and v2.len > 0:
+  if v1.kind != gvUnknown and v1.kind == v2.kind:
     result = toCondVal((v1 == v2) == isEq)
   else:
     result = cvUnknown
+
+proc readDefinedName(s: var Stream): string =
+  ## The symbol of `defined(x)` or `defined(pkg.x)`; consumes the operand.
+  result = ""
+  let t = next(s)
+  case t.kind
+  of Ident: result = pool.strings[t.litId]
+  of ParLe:
+    if pool.tags[t.tagId] == "dot":
+      let left = readDefinedName(s)
+      let right = readDefinedName(s)
+      if left.len > 0 and right.len > 0: result = left & "." & right
+      discard next(s) # closing `)` of the dot
+    else:
+      skipSubtree(s, t)
+  else: discard
 
 proc evalCondExpr(c: DepContext; s: var Stream; t: PackedToken): CondVal
 
@@ -496,10 +510,8 @@ proc evalCondExpr(c: DepContext; s: var Stream; t: PackedToken): CondVal =
     else: discard
     case name
     of "defined":
-      let arg = next(s)
-      var sym = ""
-      if arg.kind == Ident: sym = pool.strings[arg.litId]
-      result = toCondVal(sym.len > 0 and isDefined(c.config, sym))
+      let sym = readDefinedName(s)
+      result = if sym.len > 0: toCondVal(isDefined(c.config, sym)) else: cvUnknown
     of "compileOption":
       # Same table the compiler's `compileOption` magic uses, so e.g.
       # `when compileOption("profiler"): import std/nimprof` is decided here
@@ -547,6 +559,52 @@ proc whenMarkerHolds(c: DepContext; s: var Stream): CondVal =
     if t.kind == ParRi: return
     if t.kind == EofToken: return
     result = condAnd(result, evalCondExpr(c, s, t))
+
+proc readDefine(c: DepContext; s: var Stream) =
+  ## (define (when ...)? name (kind "defineName"?) literal-or-dot)
+  var t = next(s)
+  var cond = cvTrue
+  if t.kind == ParLe and pool.tags[t.tagId] == "when":
+    cond = whenMarkerHolds(c, s)
+    t = next(s)
+  let ident = pool.strings[t.litId]
+  let kind = pool.tags[next(s).tagId]
+  var defineName = ident
+  t = next(s)
+  if t.kind == StringLit:
+    defineName = pool.strings[t.litId]
+    discard next(s) # close the kind
+  let literal = next(s)
+  var value = default(GuardValue)
+  case literal.kind
+  of StringLit: value = (gvString, pool.strings[literal.litId])
+  of IntLit: value = (gvInt, $s.lastInt)
+  of Ident: value = (gvBool, pool.strings[literal.litId]) # true or false
+  else: discard # non-literal default
+  discard next(s) # close the define
+  if cond == cvFalse: return
+
+  if c.speculating > 0 or cond == cvUnknown:
+    # This declaration or its enclosing include might not execute.
+    value = default(GuardValue)
+  elif c.config.symbols.hasKey(defineName):
+    let raw = c.config.symbols[defineName]
+    try:
+      case kind
+      of "booldefine": value = (gvBool, $parseBool(raw))
+      of "intdefine": value = (gvInt, $parseBiggestInt(raw))
+      of "strdefine": value = (gvString, raw)
+      else: value = default(GuardValue)
+    except ValueError:
+      value = default(GuardValue) # sem diagnoses invalid overrides
+  elif isDefined(c.config, defineName):
+    value = default(GuardValue) # platform symbol without a configured value
+
+  let key = nimIdentNormalize(ident)
+  # Multiple potentially live declarations can occur under elif guards.
+  # Leave the choice to sem when the deps file admits conflicting values.
+  if c.current.defines.mgetOrPut(key, value) != value:
+    c.current.defines[key] = default(GuardValue)
 
 proc parseImportPath(s: var Stream; t: var PackedToken): seq[string] =
   ## Parse an import path expression and return the list of module paths it
@@ -636,11 +694,9 @@ proc readDepsFile(c: var DepContext; pair: FilePair; current: Node) =
   if not fileExists(depsPath):
     return
 
-  # `current.id == 0` is the project main (rootNode); restored on exit so the
-  # flag is correct for each parent frame between its child recursions.
-  let prevScanningMain = c.scanningMain
-  c.scanningMain = current.id == 0
-  defer: c.scanningMain = prevScanningMain
+  let previous = c.current
+  c.current = current
+  defer: c.current = previous
 
   var s = nifstreams.open(depsPath)
   defer: nifstreams.close(s)
@@ -718,6 +774,8 @@ proc readDepsFile(c: var DepContext; pair: FilePair; current: Node) =
           elif t.kind == ParRi: dec depth
           if depth == 0: break
           t = next(s)
+      of "define":
+        readDefine(c, s)
       else:
         # Skip unknown node
         var depth = 1
@@ -945,7 +1003,7 @@ proc pruneDeadSpeculative(c: var DepContext) =
   ##   when figdrawTextBackend == "harfbuzzy":
   ##     import ./textrasters/glyphid_raster   # imports `pkg/harfbuzzy`
   ##
-  ## The value of that const needs sem, so `evalCondCmp` answers `cvUnknown`.
+  ## If the switch is imported, its value still needs sem in this module.
   ## Scheduling `glyphid_raster` anyway would fail on `pkg/harfbuzzy` despite
   ## the classic compiler never reading it. The same problem occurs if the
   ## speculative module exists but contains invalid code in this configuration.

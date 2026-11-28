@@ -30,7 +30,8 @@ const
 
   nimEnableCovariance* = defined(nimEnableCovariance)
 
-  icFormatVersion* = "54"
+  icFormatVersion* = "55"
+    ## v55: regenerate nifler deps files with module-level define records.
     ## v54: shared backend workspaces and per-stage configuration inputs.
     ## v53: semantic BIFs record module configuration observations.
     ## v51: the lowered `.t.bif` carries its module's `(offer)` names.
