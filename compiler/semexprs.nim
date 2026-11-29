@@ -2690,6 +2690,7 @@ proc semSizeof(c: PContext, n: PNode): PNode =
     #restoreOldStyleType(n[1])
   n.typ = getSysType(c.graph, n.info, tyInt)
   result = foldSizeOf(c.config, n, n)
+  if result == n: checkSizeOfType(c, n)
 
 proc semMagic(c: PContext, n: PNode, s: PSym, flags: TExprFlags; expectedType: PType = nil): PNode =
   # this is a hotspot in the compiler!
