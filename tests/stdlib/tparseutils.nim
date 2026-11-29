@@ -181,11 +181,15 @@ block: # skipWhitespace, skipUntil, skipWhile, parseUntil and parseWhile return 
   doAssert token == "12"
   doAssert skipUntil("abc", {'x'}) == 3
   doAssert skipUntil("abc", 'x') == 3
+  doAssert skipUntil("abc", {'a'}) == 0
+  doAssert skipUntil("abc", 'a') == 0
   doAssert skipWhile("abc", {'x'}) == 0
   doAssert parseUntil("abc", token, {'x'}) == 3
   doAssert token == "abc"
   doAssert parseUntil("abc", token, 'x') == 3
   doAssert token == "abc"
+  doAssert parseUntil("abc", token, 'a') == 0
+  doAssert token == ""
   doAssert parseWhile("abc", token, {'x'}) == 0
   doAssert token == ""
 
@@ -275,6 +279,8 @@ block: # parseSize: zero and binary units
   doAssert parseSize("0k", size) == 2
   doAssert size == 0
   doAssert parseSize("2 kib", size) == 5
+  doAssert size == 2048
+  doAssert parseSize("2k", size, alwaysBin = true) == 2
   doAssert size == 2048
 
 block: # interpolatedFragments: nested expressions, an empty input and malformed forms
