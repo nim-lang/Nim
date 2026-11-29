@@ -116,6 +116,19 @@ block: # parseIdent: returned length and string, openArray slices, a missing sta
   doAssert ident == "_name9"
   doAssert parseIdent("9name", ident) == 0
   doAssert ident == "_name9"
+  doAssert parseIdent("a") == "a"
+  doAssert parseIdent("ab!") == "ab"
+  doAssert parseIdent("a", ident) == 1
+  doAssert ident == "a"
+
+block: # parseChar on a string: default and explicit start positions
+  var c = 'z'
+  doAssert parseChar("abc", c) == 1
+  doAssert c == 'a'
+  doAssert parseChar("abc", c, 2) == 1
+  doAssert c == 'c'
+  doAssert parseChar("q", c) == 1
+  doAssert c == 'q'
 
 block: # parseChar on an empty slice leaves the output unchanged
   var empty: seq[char]
@@ -126,6 +139,8 @@ block: # parseChar on an empty slice leaves the output unchanged
 block: # skipIgnoreCase and skip: partial token, short input and openArray slices
   doAssert skipIgnoreCase("cApital", "CAP") == 3
   doAssert skipIgnoreCase("cApital", "cat") == 0
+  doAssert skipIgnoreCase("x", "A") == 0
+  doAssert skipIgnoreCase("", "a") == 0
   let input = ['A', 'B', 'C']
   let token = ['A', 'B', 'C']
   doAssert skip(input.toOpenArray(0, 1), token.toOpenArray(0, 1)) == 2
@@ -164,25 +179,61 @@ block: # skipWhitespace, skipUntil, skipWhile, parseUntil and parseWhile return 
   doAssert token == "a:"
   doAssert parseWhile(digits.toOpenArray(0, 1), token, {'0'..'9'}) == 2
   doAssert token == "12"
+  doAssert skipUntil("abc", {'x'}) == 3
+  doAssert skipUntil("abc", 'x') == 3
+  doAssert skipWhile("abc", {'x'}) == 0
+  doAssert parseUntil("abc", token, {'x'}) == 3
+  doAssert token == "abc"
+  doAssert parseUntil("abc", token, 'x') == 3
+  doAssert token == "abc"
+  doAssert parseWhile("abc", token, {'x'}) == 0
+  doAssert token == ""
 
 block: # captureBetween: unterminated capture, default second delimiter, delimiter at index 0
   doAssert captureBetween("x<one>y", '<', '>') == "one"
   doAssert captureBetween("x<one", '<', '>') == "one"
+  doAssert captureBetween("x<one>y", '<') == "one>y"
+  doAssert captureBetween("x<one\x01tail", '<') == "one\x01tail"
 
 block: # parseUInt and parseBiggestUInt: signs, zero, nonnumeric input and overflow
   var value = 23'u
   doAssert parseUInt("+12_3tail", value) == 5
   doAssert value == 123
   value = 23
+  doAssert parseUInt("0", value) == 1
+  doAssert value == 0
+  value = 23
+  doAssert parseUInt("x", value) == 0
+  doAssert value == 23
+  value = 23
   doAssertRaises(ValueError):
     discard parseUInt("-1", value)
   doAssert value == 23
+  var biggestValue = 23.BiggestUInt
+  doAssert parseBiggestUInt("0", biggestValue) == 1
+  doAssert biggestValue == 0
+  biggestValue = 23
+  doAssert parseBiggestUInt("+", biggestValue) == 0
+  doAssert biggestValue == 23
+  doAssert parseBiggestUInt("-", biggestValue) == 0
+  doAssert biggestValue == 23
+  doAssert parseBiggestUInt("", biggestValue) == 0
+  doAssert biggestValue == 23
+  doAssertRaises(ValueError):
+    discard parseBiggestUInt("99999999999999999999", biggestValue)
+  doAssert biggestValue == 23
 
 block: # interpolatedFragments: escaped dollars, variables and braced expressions in short inputs
   doAssert toSeq(interpolatedFragments("$$$name")) ==
     @[(ikDollar, "$"), (ikVar, "name")]
   doAssertRaises(ValueError):
     discard toSeq(interpolatedFragments("$"))
+  doAssert toSeq(interpolatedFragments("$$")) == @[(ikDollar, "$")]
+  doAssert toSeq(interpolatedFragments("$x")) == @[(ikVar, "x")]
+  doAssert toSeq(interpolatedFragments("${x}")) == @[(ikExpr, "x")]
+  doAssert toSeq(interpolatedFragments("${{x}y}")) == @[(ikExpr, "{x}y")]
+  doAssertRaises(ValueError):
+    discard toSeq(interpolatedFragments("${"))
 
 block: # parseBiggestInt and parseInt: signs, nonnumeric input and overflow
   var value: BiggestInt = 7
@@ -196,6 +247,8 @@ block: # parseBiggestInt and parseInt: signs, nonnumeric input and overflow
   doAssert value == 7
   var small = 0
   doAssert parseInt("-45", small) == 3
+  doAssert small == -45
+  doAssert parseInt("x", small) == 0
   doAssert small == -45
 
 block: # parseBiggestUInt accepts its maximum and rejects the next value
@@ -213,6 +266,9 @@ block: # parseSaturatedNatural: a sign, nonnumeric input and a large value
   doAssert value == 1234
   doAssert parseSaturatedNatural("x", value) == 0
   doAssert value == 1234
+  when sizeof(int) == 8:
+    doAssert parseSaturatedNatural("8500000000000000000", value) == 19
+    doAssert value == 8500000000000000000
 
 block: # parseSize: zero and binary units
   var size = -1'i64
