@@ -60,6 +60,183 @@ proc test() =
 test()
 static: test()
 
+block: # parseBin: underscores, start offset, maxLen and input without a binary digit
+  var value = 99
+  let prefix = ['0', 'b']
+  doAssert parseBin(prefix.toOpenArray(0, 0), value) == 1
+  doAssert value == 0
+  value = 99
+  doAssert parseBin("0b10_01x", value) == 7
+  doAssert value == 9
+  value = 99
+  doAssert parseBin("prefix101tail", value, 6) == 3
+  doAssert value == 5
+  doAssert parseBin("10101", value, maxLen = 3) == 3
+  doAssert value == 5
+  value = 99
+  doAssert parseBin("2", value) == 0
+  doAssert value == 99
+
+block: # parseOct: openArray slice, 0o prefix, maxLen and input without an octal digit
+  var value = 99
+  let prefix = ['0', 'o']
+  doAssert parseOct(prefix.toOpenArray(0, 0), value) == 1
+  doAssert value == 0
+  value = 99
+  doAssert parseOct("0o17x", value) == 4
+  doAssert value == 15
+  doAssert parseOct("765", value, maxLen = 2) == 2
+  doAssert value == 0o76
+  value = 99
+  doAssert parseOct("8", value) == 0
+  doAssert value == 99
+
+block: # parseHex: openArray slice, the # prefix and mixed letter case
+  var value = 0
+  let prefix = ['0', 'x']
+  var parsed = 99
+  doAssert parseHex(prefix.toOpenArray(0, 0), parsed) == 1
+  doAssert parsed == 0
+  doAssert parseHex("#aBc!", value) == 4
+  doAssert value == 0xABC
+
+block: # parseIdent: returned length and string, openArray slices, a missing start character
+  var ident = "unchanged"
+  doAssert parseIdent("_name9", ident) == 6
+  doAssert ident == "_name9"
+  let chars = ['a', 'b', 'c']
+  doAssert parseIdent(chars.toOpenArray(0, 1), ident) == 2
+  doAssert ident == "ab"
+  let adjacentChar = ['a']
+  doAssert parseIdent(adjacentChar.toOpenArray(0, -1), ident) == 0
+  doAssert ident == "ab"
+  doAssert parseIdent(adjacentChar.toOpenArray(0, -1)) == ""
+  doAssert parseIdent("9name") == ""
+  doAssert parseIdent("_name9!", ident) == 6
+  doAssert ident == "_name9"
+  doAssert parseIdent("9name", ident) == 0
+  doAssert ident == "_name9"
+
+block: # parseChar on an empty slice leaves the output unchanged
+  var empty: seq[char]
+  var c = 'x'
+  doAssert parseChar(empty, c) == 0
+  doAssert c == 'x'
+
+block: # skipIgnoreCase and skip: partial token, short input and openArray slices
+  doAssert skipIgnoreCase("cApital", "CAP") == 3
+  doAssert skipIgnoreCase("cApital", "cat") == 0
+  let input = ['A', 'B', 'C']
+  let token = ['A', 'B', 'C']
+  doAssert skip(input.toOpenArray(0, 1), token.toOpenArray(0, 1)) == 2
+  doAssert skipIgnoreCase(input.toOpenArray(0, 1), token.toOpenArray(0, 1)) == 2
+
+block: # skipWhitespace, skipUntil, skipWhile, parseUntil and parseWhile return the consumed length
+  doAssert skipWhitespace(" \tA") == 2
+  let blanks = [' ', ' ', ' ']
+  doAssert skipWhitespace(blanks.toOpenArray(0, 1)) == 2
+  doAssert skip("abc", "ab") == 2
+  doAssert skip("abc", "bc", 1) == 2
+  doAssert skipUntil("abc,def", {','}) == 3
+  doAssert skipUntil("abc,def", ',') == 3
+  doAssert skipWhile("111x", {'0'..'9'}) == 3
+  let prefix = ['a', 'b']
+  doAssert skipUntil(prefix.toOpenArray(0, 0), {','}) == 1
+  doAssert skipUntil(prefix.toOpenArray(0, 0), ',') == 1
+  let digits = ['1', '2', '3']
+  doAssert skipWhile(digits.toOpenArray(0, 1), {'0'..'9'}) == 2
+  var token = "old"
+  doAssert parseUntil("abc,def", token, {','}) == 3
+  doAssert token == "abc"
+  doAssert parseUntil("abc,def", token, ',') == 3
+  doAssert token == "abc"
+  doAssert parseUntil("abc::def", token, "::") == 3
+  doAssert token == "abc"
+  doAssert parseWhile("123x", token, {'0'..'9'}) == 3
+  doAssert token == "123"
+  let input = ['a', 'b', 'c']
+  doAssert parseUntil(input.toOpenArray(0, 1), token, ',') == 2
+  doAssert token == "ab"
+  doAssert parseUntil(input.toOpenArray(0, 1), token, {','}) == 2
+  doAssert token == "ab"
+  let partialDelimiter = ['a', ':', ':']
+  doAssert parseUntil(partialDelimiter.toOpenArray(0, 1), token, "::") == 2
+  doAssert token == "a:"
+  doAssert parseWhile(digits.toOpenArray(0, 1), token, {'0'..'9'}) == 2
+  doAssert token == "12"
+
+block: # captureBetween: unterminated capture, default second delimiter, delimiter at index 0
+  doAssert captureBetween("x<one>y", '<', '>') == "one"
+  doAssert captureBetween("x<one", '<', '>') == "one"
+
+block: # parseUInt and parseBiggestUInt: signs, zero, nonnumeric input and overflow
+  var value = 23'u
+  doAssert parseUInt("+12_3tail", value) == 5
+  doAssert value == 123
+  value = 23
+  doAssertRaises(ValueError):
+    discard parseUInt("-1", value)
+  doAssert value == 23
+
+block: # interpolatedFragments: escaped dollars, variables and braced expressions in short inputs
+  doAssert toSeq(interpolatedFragments("$$$name")) ==
+    @[(ikDollar, "$"), (ikVar, "name")]
+  doAssertRaises(ValueError):
+    discard toSeq(interpolatedFragments("$"))
+
+block: # parseBiggestInt and parseInt: signs, nonnumeric input and overflow
+  var value: BiggestInt = 7
+  doAssert parseBiggestInt("+12_3", value) == 5
+  doAssert value == 123
+  doAssert parseBiggestInt("x", value) == 0
+  doAssert value == 123
+  value = 7
+  doAssertRaises(ValueError):
+    discard parseBiggestInt("9223372036854775808", value)
+  doAssert value == 7
+  var small = 0
+  doAssert parseInt("-45", small) == 3
+  doAssert small == -45
+
+block: # parseBiggestUInt accepts its maximum and rejects the next value
+  var value = 7.BiggestUInt
+  doAssert parseBiggestUInt("18446744073709551615", value) == 20
+  doAssert value == BiggestUInt.high
+  value = 7
+  doAssertRaises(ValueError):
+    discard parseBiggestUInt("18446744073709551616", value)
+  doAssert value == 7
+
+block: # parseSaturatedNatural: a sign, nonnumeric input and a large value
+  var value = 77
+  doAssert parseSaturatedNatural("+1_234", value) == 6
+  doAssert value == 1234
+  doAssert parseSaturatedNatural("x", value) == 0
+  doAssert value == 1234
+
+block: # parseSize: zero and binary units
+  var size = -1'i64
+  doAssert parseSize("0k", size) == 2
+  doAssert size == 0
+  doAssert parseSize("2 kib", size) == 5
+  doAssert size == 2048
+
+block: # interpolatedFragments: nested expressions, an empty input and malformed forms
+  doAssert toSeq(interpolatedFragments("text${a{b}c}$$$name_2")) ==
+    @[(ikStr, "text"), (ikExpr, "a{b}c"), (ikDollar, "$"), (ikVar, "name_2")]
+  doAssert toSeq(interpolatedFragments("")) == @[]
+  doAssertRaises(ValueError):
+    discard toSeq(interpolatedFragments("$9"))
+  doAssertRaises(ValueError):
+    discard toSeq(interpolatedFragments("${missing"))
+
+block: # parseFloat: start offset and parsed length
+  var value = 0.0
+  doAssert parseFloat("32.57", value) == 5
+  doAssert value == 32.57
+  doAssert parseFloat("prefix45.5", value, 6) == 4
+  doAssert value == 45.5
+
 block:  # With this included, static: test() crashes the compiler (from a
         # VM problem with parseSize calling parseFloat).
   var sz: int64
