@@ -562,6 +562,8 @@ proc handleRange(c: PContext, f, a: PType, min, max: TTypeKind): TTypeRelation =
       # Make sure the conversion happens between types w/ same signedness
       (f.kind in {tyInt..tyInt64} and a[0].kind in {tyInt..tyInt64} or
        f.kind in {tyUInt8..tyUInt32} and a[0].kind in {tyUInt8..tyUInt32}) and
+      # the bounds can still be unresolved static expressions (#10690, #22922)
+      a.n[0].kind in {nkCharLit..nkUInt64Lit} and a.n[1].kind in {nkCharLit..nkUInt64Lit} and
       a.n[0].intVal >= firstOrd(nil, f) and a.n[1].intVal <= lastOrd(nil, f):
       # passing 'nil' to firstOrd/lastOrd here as type checking rules should
       # not depend on the target integer size configurations!
@@ -793,7 +795,17 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
     # Ensure types that are semantically equal also match at the backend level.
     # E.g. reject assigning proc(csize_t) to proc(uint) since these map to
     # different C types (size_t vs unsigned long long).
-    let fCheck = concreteType(c, f)
+    var fInst = f
+    if containsGenericType(f):
+      # typeRel's generic invocation shortcut (see the XXX in typeRel) reports
+      # isEqual for formals like `seq[Box[T]]`, so compare against the
+      # instantiated formal.
+      fInst =
+        if c.call != nil: generateTypeInstance(c.c, c.bindings, c.call.info, f)
+        else: nil
+      if fInst != nil and containsGenericType(fInst):
+        fInst = nil
+    let fCheck = if fInst != nil: concreteType(c, fInst) else: nil
     let aCheck = concreteType(c, a)
     # Note that `result` is equal; now check whether they have the same
     # backend type.
@@ -1201,6 +1213,17 @@ when false:
 template skipOwned(a) =
   if a.kind == tyOwned: a = a.skipTypes({tyOwned, tyGenericInst})
 
+proc varElemMismatch(ff, aa: PType): bool =
+  ## An element `var T` is a pointer, `T` is the value itself: `seq[var T]`
+  ## must not match `seq[T]` and vice versa (#26058). A generic parameter
+  ## can still bind to `var T`.
+  if ff.kind in {tyVar, tyLent}:
+    result = aa.kind != ff.kind
+  elif aa.kind in {tyVar, tyLent}:
+    result = ff.kind notin {tyGenericParam, tyAnything} + tyTypeClasses
+  else:
+    result = false
+
 proc typeRel(c: var TCandidate, f, aOrig: PType,
              flags: TTypeRelFlags = {}): TTypeRelation =
   # typeRel can be used to establish various relationships between types:
@@ -1324,6 +1347,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
   template considerPreviousT(body: untyped) =
     var prev = lookup(c.bindings, f)
     if prev == nil: body
+    elif prev == f: return isNone # bound to itself, see #13225
     else: return typeRel(c, prev, a, flags)
 
   if c.c.inGenericContext > 0 and not c.isNoCall and
@@ -1470,6 +1494,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
 
       if f.indexType.kind != tyGenericParam and aa.kind == tyEmpty:
         result = isGeneric
+      elif varElemMismatch(ff, aa):
+        return isNone
       else:
         result = typeRel(c, ff, aa, flags)
       if result < isGeneric:
@@ -1497,7 +1523,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     # varargs[untyped] is special too but handled earlier. So we only need to
     # handle varargs[typed]:
     if f.kind == tyVarargs:
-      if tfVarargs in a.flags:
+      # a {.varargs.} proc carries the flag too (#15607)
+      if tfVarargs in a.flags and a.kind != tyProc:
         return typeRel(c, f.base, a.elementType, flags)
       if f[0].kind == tyTyped: return
 
@@ -1537,6 +1564,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if a.kind == f.kind:
       if (f[0].kind != tyGenericParam) and (a.elementType.kind == tyEmpty):
         result = isSubtype
+      elif varElemMismatch(f[0], a.elementType):
+        result = isNone
       else:
         let ff = f[0]
         let aa = a.elementType
@@ -1696,7 +1725,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     else:
       result = isNone
   of tyGenericInst:
-    var prev = lookup(c.bindings, f)
+    # a concrete instance is not bound to the type it matched (#8605)
+    var prev = if f.isMetaType: lookup(c.bindings, f) else: nil
     let origF = f
     var f = if prev == nil: f else: prev
 
@@ -1718,6 +1748,11 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         for i in 1..<rootf.len-1:
           let ff = rootf[i]
           let aa = roota[i]
+          if (ff.kind in {tyVar, tyLent} or aa.kind in {tyVar, tyLent}) and
+              aa.kind != ff.kind:
+            # `A[var T]` is not `A[int]` (#5337, #11228)
+            result = isNone
+            break
           let res = typeRel(c, ff, aa, nextFlags)
           if res != isNone and res != isEqual: result = isGeneric
           if res notin {isEqual, isGeneric}:
@@ -1896,6 +1931,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       result = isNone
       let oldInheritancePenalty = c.inheritancePenalty
       var minInheritance = maxInheritancePenalty
+      var bestBranch: PType = nil
       for branch in f.kids:
         c.inheritancePenalty = -1
         let x = typeRel(c, branch, aOrig, flags)
@@ -1903,11 +1939,17 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           if  c.inheritancePenalty > -1:
             minInheritance = min(minInheritance, c.inheritancePenalty)
           result = x
+          bestBranch = branch
       c.inheritancePenalty = oldInheritancePenalty
       if result >= isIntConv:
         if minInheritance < maxInheritancePenalty:
           inc c.inheritancePenalty, minInheritance + ord(c.inheritancePenalty < 0)
         if result > isGeneric: result = isGeneric
+        if aOrig.isEmptyContainer and bestBranch != nil and
+            not bestBranch.isMetaType:
+          # `{}` or `[]` take the type of the branch they match (#6207)
+          if doBind: put(c, f, bestBranch)
+          return result
         bindingRet result
       else:
         result = isNone
@@ -2080,7 +2122,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
             if r == nil: r = f.n
-            if not exprStructuralEquivalent(r, aOrig.n) and
+            if not exprStructuralEquivalent(r, aOrig.n, ignoreIntLitWidth = true) and
                 not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
                   inferStaticParam(c, r, aOrig.n.intVal)):
               result = isNone
@@ -2123,7 +2165,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       if aOrig.kind == tyStatic:
         result = typeRel(c, prev.last, a, flags)
         if result != isNone and prev.n != nil:
-          if not exprStructuralEquivalent(prev.n, aOrig.n):
+          if not exprStructuralEquivalent(prev.n, aOrig.n, ignoreIntLitWidth = true):
             result = isNone
       else: result = isNone
     else:
@@ -2188,6 +2230,9 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     let instantiated = prepareTypesInBody(c.c, c.bindings, f.n)
     let reevaluated = c.c.semExpr(c.c, instantiated).typ
     dec c.c.inGenericContext
+    if reevaluated == nil:
+      # the expression has no type, e.g. a proc returning `typedesc` (#25152)
+      return isNone
     case reevaluated.kind
     of tyFromExpr:
       # not resolved
@@ -2197,13 +2242,15 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     of tyStatic:
       result = typeRel(c, reevaluated.base, a, flags)
       if result != isNone and reevaluated.n != nil:
-        if not exprStructuralEquivalent(aOrig.n, reevaluated.n):
+        if not exprStructuralEquivalent(aOrig.n, reevaluated.n,
+                                        ignoreIntLitWidth = true):
           result = isNone
     else:
       # bug #14136: other types are just like 'tyStatic' here:
       result = typeRel(c, reevaluated, a, flags)
       if result != isNone and reevaluated.n != nil:
-        if not exprStructuralEquivalent(aOrig.n, reevaluated.n):
+        if not exprStructuralEquivalent(aOrig.n, reevaluated.n,
+                                        ignoreIntLitWidth = true):
           result = isNone
   of tyNone:
     if a.kind == tyNone: result = isEqual
@@ -2353,16 +2400,31 @@ proc isLValue(c: PContext; n: PNode, isOutParam = false): bool {.inline.} =
   else:
     result = false
 
+proc allGenericParamsBound(m: TCandidate; routine: PSym): bool =
+  let params = routine.ast[genericParamsPos]
+  result = true
+  for i in 0..<params.len:
+    if params[i].kind == nkSym and params[i].typ.kind == tyGenericParam and
+        lookup(m.bindings, params[i].typ) == nil:
+      return false
+
 proc userConvMatch(c: PContext, m: var TCandidate, f, a: PType,
                    arg: PNode): PNode =
   result = nil
+  var convMatch = default(TCandidate)
   for i in 0..<c.converters.len:
     var src = c.converters[i].typ.firstParamType
     var dest = c.converters[i].typ.returnType
     # for generic type converters we need to check 'src <- a' before
     # 'f <- dest' in order to not break the unification:
     # see tests/tgenericconverter:
-    var convMatch = newCandidate(c, src)
+    # bug #26349: allocating a fresh candidate (and its binding table) for
+    # every converter is expensive. Only the bindings of `convMatch` are used
+    # after a match, so reuse it if the previous failed match left it empty:
+    if i == 0 or convMatch.bindings.currentLen != 0 or convMatch.state != csEmpty:
+      convMatch = newCandidate(c, src)
+    else:
+      convMatch.callee = src
     let srca = typeRel(convMatch, src, a)
     if srca notin {isEqual, isGeneric, isSubtype}: continue
 
@@ -2375,9 +2437,17 @@ proc userConvMatch(c: PContext, m: var TCandidate, f, a: PType,
 
     let destIsGeneric = containsGenericType(dest)
     if destIsGeneric:
+      # a generic param that only occurs in the result type cannot be
+      # inferred from the argument; this converter cannot apply (#2869)
+      if c.converters[i].isGenericRoutineStrict and
+          not allGenericParamsBound(convMatch, c.converters[i]):
+        continue
       dest = generateTypeInstance(c, convMatch.bindings, arg, dest)
     let fdest = typeRel(m, f, dest)
-    if fdest in {isEqual, isGeneric} and not (dest.kind == tyLent and f.kind in {tyVar}):
+    # a converter's seq/array/string result can be passed to an openArray (#2652)
+    let toOpenArray = fdest == isConvertible and f.kind == tyOpenArray
+    if (fdest in {isEqual, isGeneric} or toOpenArray) and
+        not (dest.kind == tyLent and f.kind in {tyVar}):
       if dest.kind in {tyVar, tyLent} and tfVarIsPtr notin dest.flags:
         # under IC the converter's return type can be loaded (Sealed) and
         # shared; flag a private copy instead of mutating it
@@ -2408,8 +2478,10 @@ proc userConvMatch(c: PContext, m: var TCandidate, f, a: PType,
 
       if dest.kind in {tyVar, tyLent}:
         result = newDeref(result)
-
-      inc(m.convMatches)
+      if toOpenArray:
+        result = implicitConv(nkHiddenStdConv, f, result, m, c)
+      else:
+        inc(m.convMatches)
       if not m.genericConverter:
         m.genericConverter = srca == isGeneric or destIsGeneric
       return result
@@ -2458,6 +2530,28 @@ template matchesVoidProc(t: PType): bool =
   (t.kind == tyProc and t.len == 1 and t.returnType == nil) or
     (t.kind == tyBuiltInTypeClass and t.elementType.kind == tyProc)
 
+proc isFreshOwnable(n: PNode): bool =
+  ## Expressions that produce a reference nobody else holds yet. These may
+  ## initialize an `owned` location even where the expression itself is not
+  ## typed as `owned` (modules without `--experimental:ownedRefs`, lambdas).
+  var n = n
+  while n.kind in {nkHiddenStdConv, nkHiddenSubConv, nkStmtListExpr} and n.len > 0:
+    n = n.lastSon
+  case n.kind
+  of nkObjConstr, nkLambda, nkDo, nkNilLit:
+    result = true
+  of nkSym:
+    result = n.sym.kind in routineKinds
+  of nkCall:
+    # `new(T)`:
+    if n[0].kind == nkSym and n[0].sym.name.s == "new":
+      let m = getModule(n[0].sym)
+      result = m != nil and sfSystemModule in m.flags
+    else:
+      result = false
+  else:
+    result = false
+
 proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
                         argSemantized, argOrig: PNode): PNode =
   result = nil
@@ -2495,7 +2589,9 @@ proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
       if evaluated != nil:
         # Don't build the type in-place because `evaluated` and `arg` may point
         # to the same object and we'd end up creating recursive types (#9255)
-        let typ = newTypeS(tyStatic, c, son = evaluated.typ)
+        # a `NimNode` value is plain AST without a type (#16456):
+        let typ = newTypeS(tyStatic, c,
+          son = if evaluated.typ != nil: evaluated.typ else: arg.typ)
         typ.n = evaluated
         arg = copyTree(arg) # fix #12864
         arg.typ = typ
@@ -2510,11 +2606,30 @@ proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
 
   let oldInheritancePenalty = m.inheritancePenalty
   var r = typeRel(m, f, a)
+  if r == isNone and a.kind != tyOwned:
+    # a fresh value has no other owner yet and so may become `owned`:
+    let fo = f.skipTypes({tyGenericInst, tyAlias, tySink})
+    if fo.kind == tyOwned and isFreshOwnable(arg):
+      if fo.skipModifier.skipTypes(abstractInst).kind == tyProc:
+        # keep the `owned` target visible as a conversion: once lambda lifting
+        # has produced the environment, injectdestructors checks that it is
+        # acyclic, which `owned` closures promise:
+        let inner = paramTypesMatchAux(m, fo.skipModifier, a, argSemantized, argOrig)
+        if inner != nil:
+          let t = if containsGenericType(fo): newTypeS(tyOwned, c, inner.typ) else: f
+          result = newTreeIT(nkHiddenSubConv, inner.info, t, newNodeI(nkEmpty, inner.info), inner)
+        return
+      r = typeRel(m, fo.skipModifier, a)
   # This special typing rule for macros and templates is not documented
   # anywhere and breaks symmetry. It's hard to get rid of though, my
   # custom seqs example fails to compile without this:
   if r != isNone and m.calleeSym != nil and
-    m.calleeSym.kind in {skMacro, skTemplate}:
+    m.calleeSym.kind in {skMacro, skTemplate} and
+      # `[]` and `@[]` need the conversion to the formal type that is
+      # applied below, otherwise they keep their `empty` element type (#2459)
+      not (argSemantized.typ != nil and argSemantized.typ.isEmptyContainer and
+        f.kind notin {tyTyped, tyUntyped, tyTypeDesc, tyStatic} and
+        not f.isMetaType):
     # XXX: duplicating this is ugly, but we cannot (!) move this
     # directly into typeRel using return-like templates
     incMatches(m, r)
@@ -2825,6 +2940,13 @@ proc prepareOperand(c: PContext; formal: PType; a: PNode, newlyTyped: var bool):
     # {tyTypeDesc, tyUntyped, tyTyped, tyError}:
     # a.typ == nil is valid
     result = a
+  elif a.kind == nkArgList and formal.kind notin {tyUntyped, tyTyped} and
+      not (formal.kind == tyVarargs and formal.elementType.kind in {tyUntyped, tyTyped}):
+    # the `varargs[untyped]` of a macro passed on (#11768)
+    let b = newNodeI(nkBracket, a.info)
+    for x in a: b.add x
+    result = c.semOperand(c, b, {efDetermineType})
+    newlyTyped = true
   elif a.typ.isNil:
     if formal.kind == tyIterable:
       let flags = {efDetermineType, efAllowStmt, efWantIterator, efWantIterable,
@@ -2845,6 +2967,15 @@ proc prepareOperand(c: PContext; formal: PType; a: PNode, newlyTyped: var bool):
     considerGenSyms(c, result)
     if result.kind != nkHiddenDeref and result.typ.kind in {tyVar, tyLent} and c.matchedConcept == nil:
       result = newDeref(result)
+    elif result.kind == nkBracket and result.typ.kind in {tyVarargs, tyOpenArray}:
+      # the typed `varargs` argument of a macro passed on: it is an array
+      # constructor (#11768)
+      let arr = newTypeS(tyArray, c)
+      rawAddSon(arr, makeRangeType(c, 0, result.len-1, result.info))
+      rawAddSon(arr, result.typ.elementType)
+      result = shallowCopy(result)
+      for i in 0..<a.len: result[i] = a[i]
+      result.typ = arr
     # Recovery for calls resolved too early as non-iterators.
     # TODO: retry only skIterator overloads instead of re-semming,
     # or preserve iterator-candidates info from the earlier semcheck.
@@ -2906,6 +3037,16 @@ proc findFirstArgBlock(m: var TCandidate, n: PNode): int =
         formalLast.sym.typ.kind notin {tyVoid, tyVarargs}:
       result = a2
     else: break
+
+proc isVoidParam(c: PContext; n: PNode): bool =
+  var s: PSym = nil
+  case n.kind
+  of nkSym: s = n.sym
+  of nkIdent:
+    var amb = false
+    s = searchInScopes(c, n.ident, amb)
+  else: discard
+  result = s != nil and s.kind == skParam and s.typ != nil and s.typ.kind == tyVoid
 
 proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var IntSet) =
   template noMatch() =
@@ -3049,8 +3190,12 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
           else:
             noMatch()
         else:
-          m.firstMismatch.kind = kExtraArg
-          noMatch()
+          if isVoidParam(c, n[a]):
+            # a `void` parameter passed on to an erased `void` param (#5043)
+            discard
+          else:
+            m.firstMismatch.kind = kExtraArg
+            noMatch()
       else:
         if m.callee.n[f].kind != nkSym:
           internalError(c.config, n[a].info, "matches")
@@ -3153,7 +3298,8 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   matchesAux(c, n, nOrig, m, marker)
   if m.state == csNoMatch: return
   # check that every formal parameter got a value:
-  for f in 1..<m.callee.n.len:
+  let firstFormal = if m.callee.kind != tyGenericBody: 1 else: 0
+  for f in firstFormal..<m.callee.n.len:
     let formal = m.callee.n[f].sym
     if not containsOrIncl(marker, formal.position):
       if formal.ast == nil:
@@ -3162,8 +3308,13 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
           # container node kind accordingly
           let cnKind = if formal.typ.isVarargsUntyped: nkArgList else: nkBracket
           var container = newNodeIT(cnKind, n.info, arrayConstr(c, n.info))
-          setSon(m.call, formal.position + 1,
-                 implicitConv(nkHiddenStdConv, formal.typ, container, m, c))
+          if cnKind == nkArgList:
+            # like a non-empty `varargs[untyped]`, so that templates splice
+            # it into a call (#9996)
+            setSon(m.call, formal.position + 1, container)
+          else:
+            setSon(m.call, formal.position + 1,
+                   implicitConv(nkHiddenStdConv, formal.typ, container, m, c))
         else:
           # no default value
           m.state = csNoMatch

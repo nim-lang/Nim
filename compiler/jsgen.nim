@@ -259,6 +259,9 @@ proc mangleName(m: BModule, s: PSym): Rope =
           x.add("HEX" & toHex(ord(c), 2))
         inc i
       result = rope(x)
+    if s.kind == skField and sfCapturedLocal in s.flags:
+      # captured locals may share a name, see `lowerings.addField`
+      result.add "_" & $s.position
     # From ES5 on reserved words can be used as object field names
     if s.kind != skField:
       if m.config.hcrOn:
@@ -574,16 +577,23 @@ proc binaryUintExpr(p: PProc, n: PNode, r: var TCompRes, op: string,
   gen(p, n[1], x)
   gen(p, n[2], y)
   let size = n[1].typ.skipTypes(abstractRange).size
+  # Math.imul is needed for 32-bit multiplication, as the exact product can
+  # exceed the 53-bit integer precision of a JS number
+  let mul32 = size == 4 and op == "*"
   when reassign:
     let (a, tmp) = maybeMakeTempAssignable(p, n[1], x)
     if size == 8 and optJsBigInt64 in p.config.globalOptions:
       r.res = "$1 = BigInt.asUintN(64, ($4 $2 $3))" % [a, rope op, y.rdLoc, tmp]
+    elif mul32:
+      r.res = "$1 = (Math.imul($4, $3) >>> 0)" % [a, rope op, y.rdLoc, tmp]
     else:
       let trimmer = unsignedTrimmer(size)
       r.res = "$1 = (($5 $2 $3) $4)" % [a, rope op, y.rdLoc, trimmer, tmp]
   else:
     if size == 8 and optJsBigInt64 in p.config.globalOptions:
       r.res = "BigInt.asUintN(64, ($1 $2 $3))" % [x.rdLoc, rope op, y.rdLoc]
+    elif mul32:
+      r.res = "(Math.imul($1, $3) >>> 0)" % [x.rdLoc, rope op, y.rdLoc]
     else:
       let trimmer = unsignedTrimmer(size)
       r.res = "(($1 $2 $3) $4)" % [x.rdLoc, rope op, y.rdLoc, trimmer]
@@ -1544,6 +1554,9 @@ proc genSymAddr(p: PProc, n: PNode, typ: PType, r: var TCompRes) =
   if s.loc.snippet == "": internalError(p.config, n.info, "genAddr: 3")
   case s.kind
   of skParam:
+    # `resExpr`: the address can be a branch of an `if` that produces a view
+    # (bug #26789), whose value `moveInto` only moves if it has a kind
+    r.kind = resExpr
     r.res = s.loc.snippet
     r.address = ""
     r.typ = etyNone
@@ -2440,7 +2453,7 @@ proc genMagic(p: PProc, n: PNode, r: var TCompRes) =
   of mChr: gen(p, n[1], r)
   of mArrToSeq:
     # only array literals doesn't need copy
-    if n[1].kind == nkBracket:
+    if n[1].kind == nkBracket and not isDefaultBroadcastArray(n[1], p.config):
       genJSArrayConstr(p, n[1], r)
     else:
       var x: TCompRes = default(TCompRes)
@@ -2617,6 +2630,11 @@ proc genArrayConstr(p: PProc, n: PNode, r: var TCompRes) =
   ## Constructs array or sequence.
   ## Nim array of uint8..uint32, int8..int32 maps to JS typed arrays.
   ## Nim sequence maps to JS array.
+  if isDefaultBroadcastArray(n, p.config):
+    # a single son stands for `lengthOrd` zeroed elements:
+    r.res = createVar(p, n.typ, false)
+    r.kind = resExpr
+    return
   var t = skipTypes(n.typ, abstractInst)
   let e = elemType(t)
   let jsTyp = arrayTypeForElemType(p.config, e)
@@ -3155,7 +3173,9 @@ proc gen(p: PProc, n: PNode, r: var TCompRes) =
   of nkPragma: genPragma(p, n)
   of nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef:
     var s = n[namePos].sym
-    if {sfExportc, sfCompilerProc} * s.flags == {sfExportc}:
+    # like the C backend, skip generic routines (#25229)
+    if n[genericParamsPos].kind == nkEmpty and
+        {sfExportc, sfCompilerProc} * s.flags == {sfExportc}:
       genSym(p, n[namePos], r)
       r.res = ""
   of nkGotoState, nkState:

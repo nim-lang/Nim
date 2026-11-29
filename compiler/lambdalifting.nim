@@ -123,7 +123,7 @@ discard """
 
 const
   upName* = ":up" # field name for the 'up' reference
-  paramName* = ":envP"
+  paramName* = closureEnvParamName
   envName* = ":env"
 
 proc createClosureIterStateType*(g: ModuleGraph; iter: PSym; idgen: IdGenerator): PType =
@@ -335,6 +335,7 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
 type
   DetectionPass = object
     processed, capturedVars: IntSet
+    capturedMacroParams: seq[PSym] # a macro body uses copies of its params
     ownerToType: Table[int, PType]
     somethingToDo: bool
     inTypeOf: bool
@@ -521,7 +522,10 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
       # variable 's' is actually captured:
       if interestingVar(s):
         if not c.capturedVars.contains(s.id):
-          if not c.inTypeOf: c.capturedVars.incl(s.id)
+          if not c.inTypeOf:
+            c.capturedVars.incl(s.id)
+            if s.kind == skParam and s.owner.kind == skMacro:
+              c.capturedMacroParams.add s
           let obj = c.getEnvTypeForOwner(ow, n.info).skipTypes({tyOwned, tyRef, tyPtr})
           #getHiddenParam(owner).typ.skipTypes({tyOwned, tyRef, tyPtr})
           discard addField(obj, s, c.graph.cache, c.idgen)
@@ -670,7 +674,14 @@ proc rawClosureCreation(owner: PSym;
 
     # add assignment statements for captured parameters:
     for i in 1..<owner.typ.n.len:
-      let local = owner.typ.n[i].sym
+      var local = owner.typ.n[i].sym
+      if owner.kind == skMacro:
+        # the body refers to the copy of the param that `addParamOrResult`
+        # created for it (#3855):
+        for p in d.capturedMacroParams:
+          if p.owner == owner and p.position == local.position:
+            local = p
+            break
       if local.id in d.capturedVars:
         let fieldAccess = indirectAccess(env, local, env.info)
         # add ``env.param = param``
@@ -905,7 +916,9 @@ proc semCaptureSym*(s, owner: PSym) =
     var o = start
     while o != nil and o.kind != skModule:
       if o == last: break
-      o.typ.callConv = ccClosure
+      # `o.typ` is still nil while the routine's own signature is checked,
+      # e.g. for a capturing lambda in a parameter default value (#26021)
+      if o.typ != nil: o.typ.callConv = ccClosure
       o = o.skipGenericOwner
 
   if interestingVar(s) and s.kind != skResult:
@@ -1021,7 +1034,16 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
   # static binding?
   var env: PSym = nil
   let op = call[0]
-  if op.kind == nkSym and op.sym.isIterator:
+  # bug #26805: a closure iterator nested in some routine can capture that
+  # routine's variables; its environment then needs an up reference that only
+  # the lifting pass of 'owner' can provide. For an 'owner' that is another
+  # inner routine this for loop is transformed before that pass ran (via
+  # 'transformBody' from 'detectCapturedVars', possibly even before the
+  # iterator's captures are known), so leave the closure creation to
+  # 'liftCapturedVars' by binding the iterator to a temporary.
+  let deferCreation = op.kind == nkSym and op.sym.isIterator and
+                      isInnerProc(op.sym) and op.sym.skipGenericOwner != owner
+  if op.kind == nkSym and op.sym.isIterator and not deferCreation:
     # createClosure()
     let iter = op.sym
 
@@ -1044,7 +1066,7 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
       for i in 0..<op.len-1:
         result.add op[i]
 
-  elif op.kind != nkSym: # might have side effects
+  elif op.kind != nkSym or deferCreation: # might have side effects
     # bug #25046
     # create a temp for the closure
     # var :closureTemp

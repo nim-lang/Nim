@@ -172,7 +172,7 @@ proc bitsize*(s: PSym): int {.inline.} =
 proc `bitsize=`*(s: PSym, val: int) {.inline.} =
   assert s.state != Sealed
   if s.state == Partial: loadSym(s)
-  s.bitsizeImpl = val
+  s.bitsizeImpl = int32 val
 
 proc alignment*(s: PSym): int {.inline.} =
   if s.state == Partial: loadSym(s)
@@ -181,7 +181,17 @@ proc alignment*(s: PSym): int {.inline.} =
 proc `alignment=`*(s: PSym, val: int) {.inline.} =
   assert s.state != Sealed
   if s.state == Partial: loadSym(s)
-  s.alignmentImpl = val
+  s.alignmentImpl = int32 val
+
+proc customPragmas*(s: PSym): PNode {.inline.} =
+  ## The custom pragmas of an object field as an `nkPragma`, or nil.
+  if s.state == Partial: loadSym(s)
+  result = s.customPragmasImpl
+
+proc `customPragmas=`*(s: PSym, val: PNode) {.inline.} =
+  assert s.state != Sealed
+  if s.state == Partial: loadSym(s)
+  s.customPragmasImpl = val
 
 proc magic*(s: PSym): TMagic {.inline.} =
   if s.state == Partial: loadSym(s)
@@ -1292,8 +1302,9 @@ proc copySym*(s: PSym; idgen: IdGenerator): PSym =
   result.constraintImpl = s.constraint
   if result.kind in {skVar, skLet, skField}:
     result.guardImpl = s.guard
-    result.bitsizeImpl = s.bitsize
-    result.alignmentImpl = s.alignment
+    result.bitsizeImpl = int32 s.bitsize
+    result.alignmentImpl = int32 s.alignment
+    result.customPragmasImpl = s.customPragmas
 
 proc createModuleAlias*(s: PSym, idgen: IdGenerator, newIdent: PIdent, info: TLineInfo;
                         options: TOptions): PSym =
@@ -1312,14 +1323,13 @@ proc initStrTable*(): TStrTable =
   result = TStrTable(counter: 0)
 
 proc initIdTable*[T](): TIdTable[T] =
+  # the storage is allocated on the first put; most binding tables (one per
+  # overload candidate) stay empty, bug #26349
   result = TIdTable[T](counter: 0)
-  newSeq(result.data, StartSize)
 
 proc resetIdTable*[T](x: var TIdTable[T]) =
   x.counter = 0
-  # clear and set to old initial size:
   setLen(x.data, 0)
-  setLen(x.data, StartSize)
 
 proc initObjectSet*(): TObjectSet =
   result = TObjectSet(counter: 0)
@@ -1468,6 +1478,7 @@ proc transitionToLet*(s: PSym) =
   s.guardImpl = obj.guardImpl
   s.bitsizeImpl = obj.bitsizeImpl
   s.alignmentImpl = obj.alignmentImpl
+  s.customPragmasImpl = obj.customPragmasImpl
 
 template copyNodeImpl(dst, src, processSonsStmt) =
   if src == nil: return
@@ -1604,6 +1615,7 @@ proc getStrOrChar*(a: PNode): string =
   case a.kind
   of nkStrLit..nkTripleStrLit: result = a.strVal
   of nkCharLit..nkUInt64Lit: result = $chr(int(a.intVal))
+  of nkNilLit: result = "" # e.g. `$cstring(nil)` folds like `getStr`
   else:
     raiseRecoverableError("cannot extract string from invalid AST node")
     #doAssert false, "getStrOrChar"
@@ -1906,9 +1918,13 @@ template canRaiseImpl*(fnArg: typed): bool =
     elif fn.kind == nkSym and fn.sym.magic == mEcho:
       markCanRaiseBranch 2
       res = true
-    elif fn.typ != nil and fn.typ.kind == tyProc and fn.typ.n != nil:
+    elif fn.typ != nil and (let t = fn.typ.skipTypes({tyGenericInst, tyAlias, tySink});
+        t.kind == tyProc and t.n != nil):
+      # `skipTypes`: a callee typed by a generic proc-type alias
+      # (`Cb[T] = proc (x: T)`) is a `tyGenericInst` wrapping the `tyProc`,
+      # bug #26342.
       markCanRaiseBranch 3
-      let effects = effectsOf(fn.typ)
+      let effects = effectsOf(t)
       if effects.kind == nkSym:
         # The historical shape: slot 0 used to be an `nkType` before the effects
         # moved in (see `newProcType`). Nothing to read, so nothing licenses a

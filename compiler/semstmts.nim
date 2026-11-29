@@ -901,6 +901,12 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
     # this can only happen for errornous var statements:
     if typ == nil: continue
 
+    if a[^1].kind == nkEmpty and typ.kind == tyTypeDesc and
+        c.p.owner.kind != skMacro and c.matchedConcept == nil and
+        c.inGenericContext == 0:
+      # `var a: typedesc` is as invalid as `var a = int` (#8654)
+      typFlags.incl taProcContextIsNotMacro
+
     if c.matchedConcept != nil:
       typFlags.incl taConcept
     typeAllowedCheck(c, a.info, typ, symkind, typFlags)
@@ -976,7 +982,7 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
         if sfCompileTime in v.flags:
           var x = newNodeI(result.kind, v.info)
           x.add result[i]
-          vm.setupCompileTimeVar(c.module, c.idgen, c.graph, x)
+          vm.setupCompileTimeVar(c.module, c.idgen, c.graph, x, c)
         if v.flags * {sfGlobal, sfThread} == {sfGlobal}:
           message(c.config, v.info, hintGlobalVar)
         if {sfGlobal, sfPure} <= v.flags:
@@ -1036,6 +1042,8 @@ proc semConst(c: PContext, n: PNode): PNode =
         typFlags.incl taConcept
       typeAllowedCheck(c, a.info, typ, skConst, typFlags)
     closeScope(c)
+    when defined(nimVmRoundtripCheck):
+      vmvalue.vmRoundtripCheck(c.config, def, typ)
 
     if a.kind == nkVarTuple:
       # generate new section from tuple unpacking and embed it into this one
@@ -1326,6 +1334,15 @@ proc semFor(c: PContext, n: PNode; flags: TExprFlags): PNode =
     result.typ = result.lastSon.typ
   closeScope(c)
 
+proc sumTypeObject(t: PType): PType =
+  ## The object type of the sum type `t`, seen through `var`, `ref`, etc.
+  ## nil if `t` is not a sum type.
+  let t = t.skipTypes(abstractInst + {tyVar, tyLent, tyRef, tyPtr} - {tyDistinct})
+  result = if t.kind == tyObject and tfSumType in t.flags: t else: nil
+
+proc semSumTypeCase(c: PContext; n: PNode; objType: PType;
+                    flags: TExprFlags; expectedType: PType): PNode
+
 proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   result = n
   checkMinSonsLen(n, 2, c.config)
@@ -1344,6 +1361,9 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
   else:
     popCaseContext(c)
     closeScope(c)
+    let objType = sumTypeObject(n[0].typ)
+    if objType != nil:
+      return semSumTypeCase(c, n, objType, flags, expectedType)
     return handleCaseStmtMacro(c, n, flags)
   template invalidOrderOfBranches(n: PNode) =
     localError(c.config, n.info, "invalid order of case branches")
@@ -1359,6 +1379,14 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
     of nkOfBranch:
       if hasElse: invalidOrderOfBranches(x)
       checkMinSonsLen(x, 2, c.config)
+      for j in 0..<x.len-1:
+        if isSumTypePattern(c, x[j]):
+          localError(c.config, x[j].info,
+            "a pattern requires a sum type, but the selector is of type '$1'" %
+              typeToString(n[0].typ))
+          popCaseContext(c)
+          closeScope(c)
+          return errorNode(c, n)
       semCaseBranch(c, n, x, i, covered)
       var last = x.len-1
       x[last] = semExprBranchScope(c, x[last], expectedType)
@@ -1392,8 +1420,10 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
     if covered == toCover(c, n[0].typ):
       hasElse = true
     elif n[0].typ.skipTypes(abstractRange).kind in {tyEnum, tyChar}:
-      localError(c.config, n.info, "not all cases are covered; missing: $1" %
-                 formatMissingEnums(c, n))
+      let missing = formatMissingEnums(c, n)
+      # nothing is missing if a duplicate label inflated `covered`:
+      if missing != "{}":
+        localError(c.config, n.info, "not all cases are covered; missing: $1" % missing)
     else:
       localError(c.config, n.info, "not all cases are covered")
   popCaseContext(c)
@@ -1412,6 +1442,165 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
         it[j] = fitNode(c, typ, it[j], it[j].info)
     result.typ = typ
 
+
+proc sumTypeBranchIdent(c: PContext; n: PNode): PIdent =
+  ## The branch name of a pattern head: `Branch`, `module.Branch` or a
+  ## symbol bound by a template or generic.
+  case n.kind
+  of nkIdent, nkAccQuoted: result = considerQuotedIdent(c, n)
+  of nkSym: result = n.sym.name
+  of nkSymChoices: result = n[0].sym.name
+  of nkOpenSym: result = sumTypeBranchIdent(c, n[0])
+  of nkDotExpr: result = sumTypeBranchIdent(c, n[1])
+  else: result = nil
+
+proc sumTypeDeclBranch(rc: PNode; e: PSym): PNode =
+  ## The `of` branch of the sum type's record case that declares `e`.
+  result = nil
+  for i in 1..<rc.len:
+    let b = rc[i]
+    for j in 0..<b.len-1:
+      if b[j].kind in nkIntLit..nkUInt64Lit and b[j].intVal == e.position: return b
+
+proc collectBranchFields(n: PNode; result: var seq[PSym]; nested: var bool) =
+  ## The fields of a branch in declaration order. A nested `case` ends them
+  ## after its discriminator: the fields of its branches and the fields
+  ## after it have no fixed position.
+  if nested: return
+  case n.kind
+  of nkSym: result.add n.sym
+  of nkRecList:
+    for it in n: collectBranchFields(it, result, nested)
+  of nkRecCase:
+    collectBranchFields(n[0], result, nested)
+    nested = true
+  else: discard
+
+proc isUnderscore(n: PNode): bool {.inline.} =
+  n.kind == nkIdent and n.ident.s == "_"
+
+proc semSumTypeCase(c: PContext; n: PNode; objType: PType;
+                    flags: TExprFlags; expectedType: PType): PNode =
+  ## `case x of Branch(a, b): body` is rewritten to an ordinary `case` over
+  ## the hidden discriminator of `x`. The bindings `a` and `b` become
+  ## templates that expand to the (otherwise inaccessible) fields of the
+  ## branch. If `x` is a mutable location they are views of the fields,
+  ## otherwise the fields are bound by value.
+  let rc = sumTypeCase(objType.n)
+  let enumType = rc[0].sym.typ
+  var sel = n[0]
+  var tmpDecl: PNode = nil
+  if not (sel.kind == nkSym or
+      (sel.kind == nkHiddenDeref and sel[0].kind == nkSym)):
+    # evaluate the selector only once:
+    # named after the selector so that error messages about the bindings
+    # read like the field access they stand for; it is never added to a scope:
+    let tmp = newSym(skLet, getIdent(c.cache, renderTree(sel, {renderNoComments})),
+                     c.idgen, getCurrOwner(c), sel.info)
+    var val = sel
+    let selType = sel.typ.skipTypes({tyVar, tyLent})
+    if selType.skipTypes(abstractInst).kind notin {tyRef, tyPtr} and
+        isAssignable(c.p.owner, sel) in {arLValue, arLocalLValue}:
+      # a mutable location: refer to it, the bindings are views. The
+      # temporary is a `var T` so that the views can neither be captured
+      # nor escape:
+      tmp.typ = makeVarType(c, selType)
+      val = newTreeIT(nkHiddenAddr, sel.info, tmp.typ, sel)
+      sel = newTreeIT(nkHiddenDeref, sel.info, selType, newSymNode(tmp))
+    else:
+      # an immutable location or a value: the bindings are bound by value
+      tmp.typ = selType
+      sel = newSymNode(tmp)
+    tmpDecl = newTreeI(nkLetSection, n.info,
+      newTreeI(nkIdentDefs, n.info, newSymNode(tmp), c.graph.emptyNode, val))
+
+  var r = newNodeI(nkCaseStmt, n.info)
+  r.add newTreeI(nkDotExpr, n[0].info, sel, newSymNode(rc[0].sym, n[0].info))
+  for i in 1..<n.len:
+    let x = n[i]
+    if x.kind != nkOfBranch:
+      r.add x
+      continue
+    var b = newNodeI(nkOfBranch, x.info)
+    var templates: seq[PNode] = @[]
+    for j in 0..<x.len-1:
+      let p = x[j]
+      let hasArgs = p.kind in nkCallKinds
+      let head = if hasArgs: p[0] else: p
+      let names = if head.kind == nkCurly: head.sons else: @[head]
+      if names.len == 0:
+        localError(c.config, head.info, "a set pattern needs at least one branch")
+      var declBranch: PNode = nil
+      for nameNode in names:
+        let ident = sumTypeBranchIdent(c, nameNode)
+        var e = if ident != nil: getSymFromList(enumType.n, ident) else: nil
+        if e != nil and nameNode.kind == nkDotExpr:
+          # `module.Branch`: the module must provide this very branch
+          let q = qualifiedLookUp(c, nameNode, {checkModule})
+          if q == nil or q.id != e.id: e = nil
+        if e == nil:
+          localError(c.config, nameNode.info, "undeclared sum type branch: " &
+            renderTree(nameNode, {renderNoComments}))
+          continue
+        let db = sumTypeDeclBranch(rc, e)
+        if declBranch == nil:
+          declBranch = db
+        elif db != declBranch:
+          localError(c.config, nameNode.info,
+            "branches in set pattern must come from the same `of` declaration")
+        b.add newIntTypeNode(e.position, enumType)
+        b[^1].info = nameNode.info
+      if hasArgs and p.len > 1 and declBranch != nil:
+        if x.len > 2:
+          localError(c.config, p.info,
+            "bindings require a single pattern in an `of` branch")
+          continue
+        var fields: seq[PSym] = @[]
+        var nested = false
+        collectBranchFields(declBranch[^1], fields, nested)
+        if p.len-1 > fields.len:
+          localError(c.config, p[fields.len+1].info,
+            if nested: "cannot bind the fields of a nested `case` or the fields after it"
+            else: "too many bindings for sum type branch")
+        var bound = initIntSet()
+        for k in 1..min(p.len-1, fields.len):
+          let a = p[k]
+          if isUnderscore(a): continue
+          if a.kind notin {nkIdent, nkAccQuoted, nkSym}:
+            localError(c.config, a.info, "identifier expected, but found: " &
+              renderTree(a, {renderNoComments}))
+            continue
+          if bound.containsOrIncl(considerQuotedIdent(c, a).id):
+            localError(c.config, a.info, "duplicate binding: " &
+              renderTree(a, {renderNoComments}))
+            continue
+          if not fieldVisible(c, fields[k-1]):
+            localError(c.config, a.info,
+              "the field '$1' is not accessible." % fields[k-1].name.s)
+            continue
+          # template a(): untyped = sel.field
+          let access = newTreeI(nkDotExpr, a.info, copyTree(sel),
+                                newSymNode(fields[k-1], a.info))
+          templates.add newTreeI(nkTemplateDef, a.info, a, c.graph.emptyNode,
+            c.graph.emptyNode,
+            newTreeI(nkFormalParams, a.info, newIdentNode(getIdent(c.cache, "untyped"), a.info)),
+            c.graph.emptyNode, c.graph.emptyNode, access)
+    if templates.len > 0:
+      var body = newNodeI(nkStmtList, x[^1].info)
+      for t in templates: body.add t
+      body.add x[^1]
+      b.add body
+    else:
+      b.add x[^1]
+    r.add b
+  result = semCase(c, r, flags, expectedType)
+  if tmpDecl != nil:
+    let typ = result.typ
+    if typ == nil or typ.kind == tyVoid:
+      result = newTreeI(nkStmtList, n.info, tmpDecl, result)
+    else:
+      result = newTreeIT(nkStmtListExpr, n.info, typ, tmpDecl, result)
+
 proc semRaise(c: PContext, n: PNode): PNode =
   result = n
   checkSonsLen(n, 1, c.config)
@@ -1422,7 +1611,7 @@ proc semRaise(c: PContext, n: PNode): PNode =
       typ = typ.skipTypes({tyAlias, tyGenericInst, tyOwned})
       if typ.kind != tyRef:
         localError(c.config, n.info, errExprCannotBeRaised)
-      if typ.len > 0 and not isException(typ.elementType):
+      elif typ.len > 0 and not isException(typ.elementType):
         localError(c.config, n.info, "raised object of type $1 does not inherit from Exception" % typeToString(typ))
 
 proc addGenericParamListToScope(c: PContext, n: PNode) =
@@ -1869,7 +2058,12 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
             # AtomicFlag* {.importc: "atomic_flag", header: "<stdatomic.h>", size: 1.} = object
             localError(c.config, pragmas[i].info, "size pragma only allowed for enum types and imported types")
 
-    if a[1].kind == nkEmpty:
+    if a[1].kind == nkEmpty and s.typ != nil and
+        s.typ.kind in {tyOr, tyAnd, tyNot} and typeClassContains(s.typ, s.typ):
+      # `type string = string | char` (#9772)
+      localError(c.config, s.info, "illegal recursion in type '" & s.name.s & "'")
+      s.typ = errorType(c)
+    elif a[1].kind == nkEmpty:
       var x = a[2]
       if x.kind in nkCallKinds and nfSem in x.flags:
         discard "already semchecked, see line marked with bug #10548"
@@ -2219,20 +2413,13 @@ proc bindDupHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
 proc bindTypeHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
   let t = s.typ
   var noError = false
-  template notRefc: bool =
-    # fixes refc with non-var destructor; cancel warnings (#23156)
-    c.config.backend == backendJs or
-      c.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc}
   let cond = case op
              of attachedWasMoved:
                t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
              of attachedTrace:
                t.len == 3 and t.returnType == nil and t.firstParamType.kind == tyVar and t[2].kind == tyPointer
              of attachedDestructor:
-               if notRefc:
-                 t.len == 2 and t.returnType == nil
-               else:
-                 t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
+               t.len == 2 and t.returnType == nil
              else:
                t.len >= 2 and t.returnType == nil
 
@@ -2245,12 +2432,8 @@ proc bindTypeHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
       localError(c.config, n.info, errGenerated,
         "signature for '=trace' must be proc[T: object](x: var T; env: pointer)")
     of attachedDestructor:
-      if notRefc:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
-      else:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T)")
+      localError(c.config, n.info, errGenerated,
+        "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
     else:
       localError(c.config, n.info, errGenerated,
         "signature for '" & s.name.s & "' must be proc[T: object](x: var T)")
@@ -2468,7 +2651,7 @@ proc deferrableBody(c: PContext; s: PSym): bool =
   ## enclosing unit, and one declared inside `compiles()`, a generic
   ## instantiation or a `static:` block belongs to whatever is driving that, so
   ## none of them is a unit of its own.
-  result = optDeferBodies in c.config.globalOptions and
+  result = (optDeferBodies in c.config.globalOptions or c.deferAllBodies) and
     s.kind in {skProc, skFunc, skMethod, skIterator} and
     s.magic == mNone and
     sfCompileTime notin s.flags and
@@ -2508,6 +2691,21 @@ proc runBodyTask(c: PContext; idx: int) =
     savedWarningAsErrors = c.config.warningAsErrors
     savedFeatures = c.features
     savedOwnerLen = c.graph.owners.len
+    # a unit can be demanded from anywhere, e.g. by the VM evaluating an array
+    # bound in the signature of a generic instance; the body is checked in
+    # the context it was declared in, at the top level:
+    savedCounters = (c.inGenericContext, c.inStaticContext, c.inUnrolledContext,
+      c.compilesContextId, c.inGenericInst, c.inTypeContext, c.inTypeofContext,
+      c.inConceptDecl, c.inParallelStmt)
+  c.inGenericContext = 0
+  c.inStaticContext = 0
+  c.inUnrolledContext = 0
+  c.compilesContextId = 0
+  c.inGenericInst = 0
+  c.inTypeContext = 0
+  c.inTypeofContext = 0
+  c.inConceptDecl = 0
+  c.inParallelStmt = 0
   let t = c.bodyTasks[idx]
   c.currentScope = t.scope
   c.p = t.procCon
@@ -2535,6 +2733,9 @@ proc runBodyTask(c: PContext; idx: int) =
     c.config.notes = savedNotes
     c.config.warningAsErrors = savedWarningAsErrors
     c.features = savedFeatures
+    (c.inGenericContext, c.inStaticContext, c.inUnrolledContext,
+      c.compilesContextId, c.inGenericInst, c.inTypeContext, c.inTypeofContext,
+      c.inConceptDecl, c.inParallelStmt) = savedCounters
 
 proc demandRoutineBody(c: PContext; prc: PSym) =
   ## §2.3's "run it inline": something needs a unit's body before the body pass
@@ -2599,9 +2800,11 @@ proc flushBodiesBeforeTopLevelStmt*(c: PContext; stmt: PNode) =
   ## boundary at module scope, where the only live state is the module's, and
   ## running a unit is safe. `vm.setupGlobalCtx` is reached from inside generic
   ## instantiations and template expansions, where it is not.
-  if c.bodyTasks.len > 0 and stmt.kind notin DeferrableNeighbours and
-      c.currentScope.depthLevel <= 2:
-    drainBodyTasks(c)
+  if stmt.kind notin DeferrableNeighbours and c.currentScope.depthLevel <= 2:
+    if c.bodyTasks.len > 0:
+      drainBodyTasks(c)
+    # a routine of the cycle group is just as observable:
+    for p in c.cyclePartners: drainBodyTasks(p)
 
 proc drainBeforeModulePass*(c: PContext) =
   ## About to compile another module from inside this one's header pass.
@@ -2615,7 +2818,7 @@ proc drainBeforeModulePass*(c: PContext) =
   ## today: everything declared above an `import` is fully semmed when it runs.
   ##
   ## Imports sit at the top of a module, so in practice this drains nothing.
-  if optDeferBodies in c.config.globalOptions:
+  if c.bodyTasks.len > 0:
     drainBodyTasks(c)
 
 proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
@@ -2678,6 +2881,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
   # potential forward declaration.
   setGenericParamsMisc(c, n)
 
+  # see the shared forward declaration symbol case below:
+  let fwdType = if sfForward in s.flags and n[bodyPos].kind != nkEmpty: s.typ
+                else: nil
   if n[paramsPos].kind != nkEmpty:
     semParamList(c, n[paramsPos], n[genericParamsPos], s)
   else:
@@ -2722,6 +2928,10 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     ## declarations if they share the same sym.
     ## See the "doubly-typed forward decls" case in tmacros_issues.nim
     proto = s
+    if fwdType != nil and fwdType.kind == tyProc and s.typ != nil:
+      # keep the calling convention of the forward declaration (#5030)
+      s.typ.callConv = fwdType.callConv
+      if tfExplicitCallConv in fwdType.flags: s.typ.incl tfExplicitCallConv
   let hasProto = proto != nil
 
   # set the default calling conventions
@@ -2908,6 +3118,17 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         openScope(c)
         n[bodyPos] = semGenericStmt(c, n[bodyPos])
         closeScope(c)
+        # an instance is checked outside of the `cast` sections that
+        # surround the generic routine, so they become part of its body:
+        var casts = newNodeI(nkPragma, n[bodyPos].info)
+        if c.inUncheckedAccess > 0:
+          casts.add newTreeI(nkCast, n.info, c.graph.emptyNode,
+            newIdentNode(getIdent(c.cache, "uncheckedAccess"), n.info))
+        if c.inUncheckedAssignSection > 0:
+          casts.add newTreeI(nkCast, n.info, c.graph.emptyNode,
+            newIdentNode(getIdent(c.cache, "uncheckedAssign"), n.info))
+        if casts.len > 0:
+          n[bodyPos] = newTreeI(nkPragmaBlock, n[bodyPos].info, casts, n[bodyPos])
         if s.magic == mNone:
           fixupInstantiatedSymbols(c, s)
       if s.kind == skMethod: semMethodPrototype(c, s, n)
@@ -3123,6 +3344,7 @@ proc semPragmaBlock(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   pragma(c, nil, pragmaList, exprPragmas, isStatement = true)
 
   var inUncheckedAssignSection = 0
+  var inUncheckedAccess = 0
   for p in pragmaList:
     if whichPragma(p) == wCast:
       case whichPragma(p[1])
@@ -3130,11 +3352,15 @@ proc semPragmaBlock(c: PContext, n: PNode; expectedType: PType = nil): PNode =
         discard "handled in sempass2"
       of wUncheckedAssign:
         inUncheckedAssignSection = 1
+      of wUncheckedAccess:
+        inUncheckedAccess = 1
       else:
         localError(c.config, p.info, "invalid pragma block: " & $p)
 
   inc c.inUncheckedAssignSection, inUncheckedAssignSection
+  inc c.inUncheckedAccess, inUncheckedAccess
   n[1] = semExpr(c, n[1], expectedType = expectedType)
+  dec c.inUncheckedAccess, inUncheckedAccess
   dec c.inUncheckedAssignSection, inUncheckedAssignSection
   result = n
   result.typ = n[1].typ
@@ -3157,7 +3383,7 @@ proc semStaticStmt(c: PContext, n: PNode): PNode =
   dec c.inStaticContext
   n[0] = a
   if c.config.errorCounter == oldErrorCount:
-    evalStaticStmt(c.module, c.idgen, c.graph, a, c.p.owner)
+    evalStaticStmt(c.module, c.idgen, c.graph, a, c.p.owner, c)
   when false:
     # for incremental replays, keep the AST as required for replays:
     result = n

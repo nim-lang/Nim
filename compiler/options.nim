@@ -9,7 +9,7 @@
 
 import
   lineinfos, platform,
-  prefixmatches, pathutils, nimpaths
+  prefixmatches, pathutils, nimpaths, pathcache
 
 import std/[tables, os, strutils, strtabs, sets]
 from std/terminal import isatty
@@ -29,7 +29,10 @@ const
 
   nimEnableCovariance* = defined(nimEnableCovariance)
 
-  icFormatVersion* = "47"
+  icFormatVersion* = "52"
+    ## v51: the lowered `.t.bif` carries its module's `(offer)` names.
+    ## v49: shared parsing, configuration semantics, and per-entry-point backend caches.
+    ## v48: track implementation dependencies for reused generic type instances.
     ## v46: every type definition wraps its sons in `(genericargs ...)`.
     ## v45: localPassC backend actions are keyed by their generated C file.
     ## v44: CacheCounter values live in the shared, file-locked `ic.counters`.
@@ -79,7 +82,7 @@ type                          # please make sure we have under 32 options
     optOptimizeSpeed, optOptimizeSize,
     optStackTrace, # stack tracing support
     optStackTraceMsgs, # enable custom runtime msgs via `setFrameMsg`
-    optLineTrace,             # line tracing support (includes stack tracing)
+    optLineTrace,             # line numbers in the stack trace of optStackTrace
     optByRef,                 # use pass by ref for objects
                               # (for interfacing with C)
     optProfiler,              # profiler turned on
@@ -143,6 +146,8 @@ type                          # please make sure we have under 32 options
                               # implementation
     optSpawnCodegen           # spawn a separate nim process for codegen
                               # to reclaim memory before C compilation
+    optMergeableCcode         # generated C code must be identical for all
+                              # targets so that niminst can merge it
     optOwnedRefs              # active if the Nim compiler knows about 'owned'.
     optMultiMethods
     optBenchmarkVM            # Enables cpuTime() in the VM
@@ -228,7 +233,7 @@ type
     cmdCompileToNif
     cmdNifC  # generate C code from NIF files
     cmdIc  # generate .build.nif for nifmake
-    cmdIcConfig # `nim ic`'s precompiled-config producer (writes ic_config.cfg.nif)
+    cmdIcConfig # `nim ic`'s precompiled-config producer (writes config snapshots)
     cmdTrack # `nim track --def/--usages`: IC frontend build + NIF scan for IDE queries
 
 const
@@ -258,7 +263,8 @@ type
   IdeCmd* = enum
     ideNone, ideSug, ideCon, ideDef, ideUse, ideDus, ideChk, ideChkFile, ideMod,
     ideHighlight, ideOutline, ideKnown, ideMsg, ideProject, ideGlobalSymbols,
-    ideRecompile, ideChanged, ideType, ideDeclaration, ideExpand, ideInlayHints
+    ideRecompile, ideChanged, ideType, ideDeclaration, ideExpand, ideInlayHints,
+    ideOutline2
 
   Feature* = enum  ## experimental features; DO NOT RENAME THESE!
     dotOperators,
@@ -290,6 +296,9 @@ type
     genericsOpenSym
     vtables
     typeBoundOps
+    ownedRefs
+      ## `owned ref T` / `owned proc` as a statically checked unique
+      ## ownership annotation on top of ARC/ORC/YRC (RFC #575).
 
   LegacyFeature* = enum
     allowSemcheckedAstModification,
@@ -448,6 +457,10 @@ type
     lastCmdTime*: float        # when caas is enabled, we measure each command
     symbolFiles*: SymbolFilesOption
     ic*: bool # whether ic is enabled
+    icParsedDir*: AbsoluteDir # shared source/dependency scans, selected by the IC driver
+    icSemDir*: AbsoluteDir    # imported-module semantics for the effective configuration
+    icMainSemDir*: AbsoluteDir # semantics for this entry point's import-cycle group
+    icMainModules*: seq[string] # module suffixes whose semantics live in icMainSemDir
     icGroup*: HashSet[string] # under `nim m`: absolute paths of the modules in
                               # this strongly-connected import group. They are all
                               # compiled from source in one process (so mutual
@@ -470,6 +483,12 @@ type
                               # `nim icconfig` process (see `cmdIcConfig`).
     icConfigOut*: string      # under `nim icconfig`: the path to write the
                               # precompiled config artifact to (set via `--o`).
+    slurpedFiles*: Table[int32, seq[string]]
+                              # under `nim m`: per module (keyed by its
+                              # position), the files `staticRead`/`slurp` read
+                              # while compiling it. Written to the module's
+                              # `.slurps.bif` sidecar so `nim ic` rebuilds the
+                              # module when such a file changes (#26614).
     icConfigSwitches*: seq[tuple[switch, arg: string]]
                               # the config-file (`passPP`) switches applied while
                               # loading config, in order. Recorded by every nim
@@ -520,6 +539,8 @@ type
     errorMax*: int
     maxLoopIterationsVM*: int ## VM: max iterations of all loops
     maxCallDepthVM*: int ## VM: max call depth
+    largeStackObjectSize*: BiggestInt ## C backend: report stack objects of at
+      ## least this many bytes; 0 = disabled
     isVmTrace*: bool
     configVars*: StringTableRef
     symbols*: StringTableRef ## We need to use a StringTableRef here as defined
@@ -533,6 +554,7 @@ type
     outDir*: AbsoluteDir
     jsonBuildFile*: AbsoluteFile
     prefixDir*, libpath*, nimcacheDir*: AbsoluteDir
+    pathCache: PathCache
     dllOverrides*, moduleOverrides*, cfileSpecificOptions*: StringTableRef
     projectName*: string # holds a name like 'nim'
     projectPath*: AbsoluteDir # holds a path like /home/alice/projects/nim/compiler/
@@ -607,6 +629,22 @@ proc setNoteDefaults*(conf: ConfigRef, note: TNoteKind, enabled = true) =
     conf.mainPackageNotes.op note
     conf.foreignPackageNotes.op note
   if enabled: fun(incl) else: fun(excl)
+
+const
+  IcProgressEnv* = "NIM_IC_PROGRESS"
+    ## Set by the `nim ic` driver while `nifmake` draws its progress bar. The
+    ## `nim m`/`nim nifc` children then do not print the per-module noise
+    ## (`.` per module, `CC: x.nim`) that would tear the bar apart. An
+    ## environment variable and not a switch: switches are part of the child
+    ## command lines and thus of the build files and the configuration key,
+    ## so a terminal and a redirected build would not share a cache.
+
+proc quietForIcProgress*(conf: ConfigRef) =
+  ## See `IcProgressEnv`. Warnings and errors are kept.
+  if getEnv(IcProgressEnv).len > 0:
+    for n in [hintProcessing, hintCC, hintLinking, hintExecuting, hintSuccessX,
+              hintConf, hintSuccess]:
+      setNoteDefaults(conf, n, false)
 
 proc setNote*(conf: ConfigRef, note: TNoteKind, enabled = true) =
   # see also `prepareConfigNotes` which sets notes
@@ -909,6 +947,7 @@ proc getPrefixDir*(conf: ConfigRef): AbsoluteDir =
         result = binParent
     else:
       result = binParent
+    conf.prefixDir = result
 
 proc setDefaultLibpath*(conf: ConfigRef) =
   # set default value (can be overwritten):
@@ -926,8 +965,35 @@ proc setDefaultLibpath*(conf: ConfigRef) =
         fileExists(parentNimLibPath / "system.nim"):
       conf.libpath = AbsoluteDir parentNimLibPath
 
+proc resetPathCache*(conf: ConfigRef) =
+  ## Start a fresh filesystem snapshot after evaluating configuration scripts.
+  conf.pathCache.reset()
+
+proc pathCacheEnabled(conf: ConfigRef): bool =
+  conf.cmd notin {cmdNone, cmdNimscript} and not conf.ideActive and
+    optWithinConfigSystem notin conf.globalOptions
+
+proc getCurrentDir*(conf: ConfigRef): string =
+  ## Use one working-directory lookup during a compilation, preserving config
+  ## scripts' and IDE sessions' ability to change it.
+  if conf.pathCacheEnabled:
+    conf.pathCache.getCurrentDir()
+  else:
+    os.getCurrentDir()
+
 proc canonicalizePath*(conf: ConfigRef; path: AbsoluteFile): AbsoluteFile =
-  result = AbsoluteFile path.string.expandFilename
+  if conf.pathCacheEnabled:
+    AbsoluteFile conf.pathCache.expandFilename(path.string)
+  else:
+    AbsoluteFile path.string.expandFilename
+
+proc relativeTo*(conf: ConfigRef; fullPath: AbsoluteFile; base: AbsoluteDir;
+                 sep = DirSep): RelativeFile =
+  ## Convert compiler paths without repeatedly querying the working directory.
+  if conf.pathCacheEnabled:
+    RelativeFile conf.pathCache.relativePath(fullPath.string, base.string, sep)
+  else:
+    relativeTo(fullPath, base, sep)
 
 proc setFromProjectName*(conf: ConfigRef; projectName: string) =
   try:
@@ -935,7 +1001,7 @@ proc setFromProjectName*(conf: ConfigRef; projectName: string) =
   except OSError:
     conf.projectFull = AbsoluteFile projectName
   let p = splitFile(conf.projectFull)
-  let dir = if p.dir.isEmpty: AbsoluteDir getCurrentDir() else: p.dir
+  let dir = if p.dir.isEmpty: AbsoluteDir conf.getCurrentDir() else: p.dir
   try:
     conf.projectPath = AbsoluteDir canonicalizePath(conf, AbsoluteFile dir)
   except OSError:
@@ -1003,6 +1069,32 @@ proc getNimcacheDir*(conf: ConfigRef): AbsoluteDir =
     else:
       AbsoluteDir(getOsCacheDir() / splitFile(conf.projectName).name &
         nimcacheSuffix(conf))
+
+proc getParsedCacheDir*(conf: ConfigRef): AbsoluteDir =
+  if conf.icParsedDir.isEmpty: getNimcacheDir(conf) else: conf.icParsedDir
+
+proc getSemanticCacheDir*(conf: ConfigRef): AbsoluteDir =
+  if conf.icSemDir.isEmpty: getNimcacheDir(conf) else: conf.icSemDir
+
+proc semanticFile*(conf: ConfigRef; suffix, ext: string): AbsoluteFile =
+  ## Locate a semantic input independently of the child's output directory.
+  let dir =
+    if not conf.icMainSemDir.isEmpty and suffix in conf.icMainModules:
+      conf.icMainSemDir
+    else:
+      getSemanticCacheDir(conf)
+  dir / RelativeFile(suffix & ext)
+
+iterator semanticFiles*(conf: ConfigRef): string =
+  ## Scan the active semantic modules, excluding imported versions of main's group.
+  for file in walkFiles(getSemanticCacheDir(conf).string / "*.s.bif"):
+    let suffix = file.extractFilename.changeFileExt("").changeFileExt("")
+    if conf.icMainSemDir.isEmpty or suffix notin conf.icMainModules:
+      yield file
+  if not conf.icMainSemDir.isEmpty:
+    for suffix in conf.icMainModules:
+      let file = semanticFile(conf, suffix, ".s.bif").string
+      if fileExists(file): yield file
 
 proc pathSubs*(conf: ConfigRef; p, config: string): string =
   let home = removeTrailingDirSep(os.getHomeDir())
@@ -1232,6 +1324,7 @@ proc parseIdeCmd*(s: string): IdeCmd =
   of "mod": ideMod
   of "highlight": ideHighlight
   of "outline": ideOutline
+  of "outline2": ideOutline2
   of "known": ideKnown
   of "msg": ideMsg
   of "project": ideProject
@@ -1264,6 +1357,7 @@ proc `$`*(c: IdeCmd): string =
   of ideChanged: "changed"
   of ideType: "type"
   of ideInlayHints: "inlayHints"
+  of ideOutline2: "outline2"
 
 proc floatInt64Align*(conf: ConfigRef): int16 =
   ## Returns either 4 or 8 depending on reasons.

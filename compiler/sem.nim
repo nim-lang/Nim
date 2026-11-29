@@ -27,6 +27,9 @@ import std/[strtabs, math, tables, intsets, strutils, packedsets]
 when not defined(leanCompiler):
   import spawn
 
+when defined(nimVmRoundtripCheck):
+  import vmvalue
+
 when defined(nimPreviewSlimSystem):
   import std/[
     formatfloat,
@@ -268,7 +271,9 @@ proc commonType*(c: PContext; x, y: PType): PType =
       if result == b: return y
       # bug #7906, tyRef/tyPtr + tyGenericInst of ref/ptr object ->
       # ill-formed AST, no need for additional tyRef/tyPtr
-      if k != tyNone and x.kind != tyGenericInst:
+      if k != tyNone and x.kind != tyGenericInst and
+          # the base can be an instance of a generic `ref object` (#7955)
+          result.skipTypes({tyGenericInst, tyAlias}).kind != k:
         let r = result
         result = newType(k, c.idgen, r.owner)
         result.addSonSkipIntLit(r, c.idgen)
@@ -464,7 +469,7 @@ proc tryConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
     c.graph.config.structuredErrorHook = nil
 
   try:
-    result = evalConstExpr(c.module, c.idgen, c.graph, e)
+    result = evalConstExpr(c.module, c.idgen, c.graph, e, c)
     if result == nil or result.kind == nkEmpty:
       result = nil
     else:
@@ -499,7 +504,7 @@ proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   result = getConstExpr(c.module, e, c.idgen, c.graph)
   if result == nil:
     #if e.kind == nkEmpty: globalError(n.info, errConstExprExpected)
-    result = evalConstExpr(c.module, c.idgen, c.graph, e)
+    result = evalConstExpr(c.module, c.idgen, c.graph, e, c)
     if result == nil or result.kind == nkEmpty:
       if e.info != n.info:
         pushInfoContext(c.config, n.info)
@@ -645,7 +650,7 @@ proc semMacroExpr(c: PContext, n, nOrig: PNode, sym: PSym,
 
   #if c.evalContext == nil:
   #  c.evalContext = c.createEvalContext(emStatic)
-  result = evalMacroCall(c.module, c.idgen, c.graph, c.templInstCounter, n, nOrig, sym)
+  result = evalMacroCall(c.module, c.idgen, c.graph, c.templInstCounter, n, nOrig, sym, c)
   if efNoSemCheck notin flags:
     result = semAfterMacroCall(c, n, result, sym, flags, expectedType)
   if c.config.macrosToExpand.hasKey(sym.name.s):
@@ -828,6 +833,15 @@ proc defaultNodeField(c: PContext, a: PNode, aTyp: PType, checkDefault: bool): P
 proc defaultNodeField(c: PContext, a: PNode, checkDefault: bool): PNode =
   result = defaultNodeField(c, a, a.typ, checkDefault)
 
+proc sumTypeBranchCandidates(c: PContext; n: PNode): seq[PSym]
+
+proc isSumTypePattern(c: PContext; n: PNode): bool =
+  ## Whether `n`, a pattern of an `of` branch, is `Branch(bindings)` or
+  ## `{A, B}(bindings)` of a sum type: the bindings are declarations then.
+  if n.kind notin nkCallKinds or n.len < 2: return false
+  let head = if n[0].kind == nkCurly and n[0].len > 0: n[0][0] else: n[0]
+  result = sumTypeBranchCandidates(c, head).len > 0
+
 include semtempl, semgnrc, semstmts, semexprs
 
 proc addCodeForGenerics(c: PContext, n: PNode) =
@@ -918,7 +932,7 @@ proc isEmptyTree(n: PNode): bool =
   of nkEmpty, nkCommentStmt: result = true
   else: result = false
 
-proc semStmtAndGenerateGenerics(c: PContext, n: PNode): PNode =
+proc importSystemOnce(c: PContext, n: PNode) =
   if c.topStmts == 0 and not isImportSystemStmt(c.graph, n):
     if sfSystemModule notin c.module.flags and not isEmptyTree(n):
       assert c.graph.systemModule != nil
@@ -927,6 +941,9 @@ proc semStmtAndGenerateGenerics(c: PContext, n: PNode): PNode =
       inc c.topStmts
   else:
     inc c.topStmts
+
+proc semStmtAndGenerateGenerics(c: PContext, n: PNode): PNode =
+  importSystemOnce(c, n)
   if sfNoForward in c.module.flags:
     result = semAllTypeSections(c, n)
   else:
@@ -938,7 +955,7 @@ proc semStmtAndGenerateGenerics(c: PContext, n: PNode): PNode =
   # top-level statements still see their callees' inferred effects — deferring
   # past that point would make every top-level call pessimistic, which is a
   # bigger change than this stage is trying to make.
-  if optDeferBodies in c.config.globalOptions:
+  if c.bodyTasks.len > 0:
     drainBodyTasks(c)
   when false:
     # Code generators are lazy now and can deal with undeclared procs, so these
@@ -994,6 +1011,295 @@ proc semWithPContext*(c: PContext, n: PNode): PNode =
         result = newNodeI(nkEmpty, n.info)
       #if c.config.ideActive: findSuggest(c, n)
 
+type
+  CyclePhase* = enum
+    ## The phases a module of an `import m {.cyclic.}` group runs through
+    ## before its remaining statements are checked by `semWithPContext`.
+    ## Every phase runs for all modules of the group before the next phase
+    ## starts, so the modules see each other's declarations regardless of
+    ## their order.
+    cpHeaderPragmas ## the pragma statements before the module's first import,
+                    ## like `{.deprecated.}` or `{.warning[X]: off.}`: they
+                    ## concern the imports of every module of the group
+    cpImports      ## the module's top-level imports
+    cpTypesLeft    ## registers the names of all top-level types
+    cpTypesRight   ## the type definitions themselves
+    cpTypesFinal   ## resolves the remaining forward type references
+    cpUnnamedImports ## converters, term rewriting patterns and pure enums of
+                     ## the other modules: they were imported before they
+                     ## were declared
+    cpDecls        ## the leading declarations of the module; their routine
+                   ## bodies are deferred
+    cpExports      ## the `export` statements among the leading declarations:
+                   ## they see the leading declarations of every module
+    cpFromImports  ## reports the names of `from m {.cyclic.} import x` that
+                   ## `m` did not declare
+
+proc demandCycleBody*(group: seq[PContext]; prc: PSym; forEffects: bool): bool =
+  ## Runs the deferred body of `prc` if it belongs to a module of the group.
+  ## A body that is already running is left alone and the result is true:
+  ## that is a recursion via the modules of the group, which effect tracking
+  ## treats like a call of a forward declared routine.
+  ## For effect tracking (`forEffects`) a routine with a forward declaration
+  ## is not run either while a preceding body of its module is checked: there
+  ## it is known by its forward declaration, like outside of a group.
+  result = false
+  for c in group:
+    let idx = c.bodyTaskIndex.getOrDefault(prc.itemId, -1)
+    if idx >= 0:
+      if forEffects and sfWasForwarded in prc.flags and
+          c.bodyTasks[idx].state == btPending:
+        for j in 0..<idx:
+          if c.bodyTasks[j].state == btRunning: return true
+      runBodyTask(c, idx)
+      result = c.bodyTasks[idx].state == btRunning
+      break
+
+proc hasPendingBodies(c: PContext): bool =
+  result = false
+  for t in c.bodyTasks:
+    if t.state == btPending: return true
+
+proc isCycleDecl(c: PContext; n: PNode): bool =
+  ## The declaration phase covers the module's leading declarations. It stops
+  ## at the first statement that does something else, as that statement could
+  ## depend on the order in which the modules of the group are checked.
+  ## A statement that was checked already, like a prerequisite of the
+  ## module's types, does not end them.
+  if nfSem in n.flags: return true
+  case n.kind
+  of nkCommentStmt, nkEmpty, nkPragma, nkExportStmt, nkExportExceptStmt,
+     nkProcDef, nkFuncDef, nkMethodDef, nkIteratorDef, nkConverterDef,
+     nkTemplateDef, nkMacroDef:
+    result = true
+  of nkImportStmt, nkImportExceptStmt, nkFromStmt, nkTypeSection:
+    result = nfSem in n.flags
+  of nkDiscardStmt:
+    # a `discard """..."""` comment:
+    result = n.len == 0 or n[0].kind in {nkEmpty, nkStrLit..nkTripleStrLit}
+  of nkConstSection:
+    # a constant can call a routine and the VM needs its body, so it must
+    # not see a deferred one:
+    result = not hasPendingBodies(c)
+    for p in c.cyclePartners:
+      if hasPendingBodies(p): result = false
+  else:
+    result = false
+
+proc isImportOnly(n: PNode): bool =
+  ## A statement that only imports modules, like
+  ## `when defined(windows): import winlean else: import posix`. The imports
+  ## of the modules of a cycle group precede their types, so such a `when`
+  ## statement belongs to them.
+  case n.kind
+  of nkImportStmt, nkImportExceptStmt, nkFromStmt, nkCommentStmt, nkEmpty:
+    result = true
+  of nkWhenStmt:
+    result = true
+    for b in n:
+      if not isImportOnly(b[^1]): return false
+  of nkStmtList:
+    result = n.len > 0
+    for it in n:
+      if not isImportOnly(it): return false
+  else: result = false
+
+proc collectIdents(c: PContext; n: PNode; result: var IntSet) =
+  case n.kind
+  of nkIdent: result.incl n.ident.id
+  of nkSym: result.incl n.sym.name.id
+  of nkAccQuoted: result.incl considerQuotedIdent(c, n).id
+  of nkCharLit..nkNilLit, nkEmpty, nkCommentStmt: discard
+  else:
+    for it in n: collectIdents(c, it, result)
+
+proc collectTypeUses(c: PContext; n: PNode; result: var IntSet) =
+  ## The identifiers a type section refers to; the names it declares (of
+  ## types, fields, parameters and enum values) are left out.
+  template name(x: PNode) =
+    # `x`, `x*`, `x {.p.}`: only the pragmas are uses
+    var it = x
+    if it.kind == nkPragmaExpr:
+      collectIdents(c, it[1], result)
+      it = it[0]
+  case n.kind
+  of nkTypeDef:
+    name(n[0])
+    for i in 1..<n.len: collectTypeUses(c, n[i], result)
+  of nkIdentDefs, nkConstDef:
+    for i in 0..<n.len-2: name(n[i])
+    collectTypeUses(c, n[^2], result)
+    collectTypeUses(c, n[^1], result)
+  of nkEnumTy:
+    for it in n:
+      if it.kind == nkEnumFieldDef:
+        name(it[0])
+        collectTypeUses(c, it[1], result)
+      else: name(it)
+  of nkIdent, nkSym, nkAccQuoted: collectIdents(c, n, result)
+  of nkCharLit..nkNilLit, nkEmpty, nkCommentStmt: discard
+  else:
+    for it in n: collectTypeUses(c, it, result)
+
+proc declaredNames(c: PContext; n: PNode; result: var IntSet) =
+  ## The names that the top-level statement `n` declares.
+  proc nameId(c: PContext; x: PNode; result: var IntSet) =
+    var x = x
+    if x.kind == nkPragmaExpr: x = x[0]
+    if x.kind == nkPostfix: x = x[1]
+    if x.kind in {nkIdent, nkSym, nkAccQuoted}:
+      result.incl considerQuotedIdent(c, x).id
+  case n.kind
+  of nkConstSection, nkVarSection, nkLetSection, nkTypeSection:
+    for d in n:
+      case d.kind
+      of nkConstDef, nkIdentDefs, nkTypeDef:
+        for i in 0..<max(1, d.len-2): nameId(c, d[i], result)
+      of nkVarTuple:
+        for i in 0..<d.len-2: nameId(c, d[i], result)
+      else: discard
+  of nkProcDef, nkFuncDef, nkIteratorDef, nkConverterDef, nkTemplateDef,
+     nkMacroDef:
+    nameId(c, n[namePos], result)
+  of nkPragma:
+    # `{.pragma: name.}`
+    for it in n:
+      if it.kind in {nkExprColonExpr, nkExprEqExpr} and
+          whichPragma(it) == wPragma:
+        nameId(c, it[1], result)
+  of nkWhenStmt:
+    for b in n: declaredNames(c, b[^1], result)
+  of nkStmtList, nkStmtListExpr:
+    for it in n: declaredNames(c, it, result)
+  else: discard
+
+proc prerequisites(c: PContext; n: PNode; forImports: bool): IntSet =
+  ## The indexes of the top-level statements that precede a type section and
+  ## declare something the module's type sections need: a constant, a
+  ## template, a user defined pragma, a `when` statement that declares a
+  ## type, etc. They are checked right before the type sections, in their
+  ## order, so that a type section can refer to them as it could outside
+  ## of a cycle group. Other statements keep their place.
+  ## With `forImports` the same for the conditions of the `when` statements
+  ## that only import modules.
+  result = initIntSet()
+  var used = initIntSet()
+  var last = -1
+  for i in 0..<n.len:
+    if forImports:
+      if n[i].kind == nkWhenStmt and isImportOnly(n[i]):
+        collectIdents(c, n[i], used)
+        last = i
+    elif n[i].kind == nkTypeSection:
+      collectTypeUses(c, n[i], used)
+      last = i
+  for i in countdown(last-1, 0):
+    let it = n[i]
+    if nfSem in it.flags: continue
+    case it.kind
+    of nkConstSection, nkVarSection, nkLetSection, nkPragma, nkWhenStmt,
+       nkProcDef, nkFuncDef, nkIteratorDef, nkConverterDef, nkTemplateDef,
+       nkMacroDef:
+      var decl = initIntSet()
+      declaredNames(c, it, decl)
+      for id in decl:
+        if id in used:
+          result.incl i
+          collectIdents(c, it, used)
+          break
+    else: discard
+
+proc semPrerequisite(c: PContext; n: var PNode) =
+  if nfSem notin n.flags:
+    c.deferAllBodies = true
+    n = semStmt(c, n, {})
+    n.flags.incl nfSem
+    c.deferAllBodies = false
+
+proc semCyclePhaseImpl(c: PContext; n: PNode; phase: CyclePhase) =
+  case phase
+  of cpHeaderPragmas:
+    importSystemOnce(c, n)
+    for i in 0..<n.len:
+      case n[i].kind
+      of nkPragma:
+        n[i] = semStmt(c, n[i], {})
+        n[i].flags.incl nfSem
+      of nkCommentStmt, nkEmpty: discard
+      of nkDiscardStmt:
+        # a `discard """..."""` comment:
+        if not (n[i].len == 0 or n[i][0].kind in {nkEmpty, nkStrLit..nkTripleStrLit}):
+          break
+      else: break
+  of cpImports:
+    let prereqs = prerequisites(c, n, true)
+    for i in 0..<n.len:
+      if i in prereqs:
+        semPrerequisite(c, n[i])
+      elif n[i].kind in {nkImportStmt, nkImportExceptStmt, nkFromStmt} or
+          (n[i].kind == nkWhenStmt and isImportOnly(n[i])):
+        # the result is flagged with `nfSem`, so the final pass skips it:
+        n[i] = semStmt(c, n[i], {})
+        n[i].flags.incl nfSem
+  of cpTypesLeft, cpTypesRight, cpTypesFinal:
+    let prereqs = if phase == cpTypesFinal: initIntSet() else: prerequisites(c, n, false)
+    var seenTypes = false
+    for i in 0..<n.len:
+      if i in prereqs:
+        # before the module's first type section the prerequisites run with
+        # the names of the types, which can use a user defined pragma; the
+        # others run with the type definitions that precede them:
+        if (phase == cpTypesLeft) == not seenTypes:
+          semPrerequisite(c, n[i])
+      elif n[i].kind == nkTypeSection:
+        seenTypes = true
+        inc c.inTypeContext
+        case phase
+        of cpTypesLeft:
+          n[i].flags.incl nfSem
+          typeSectionLeftSidePass(c, n[i])
+        of cpTypesRight: typeSectionRightSidePass(c, n[i])
+        else: typeSectionFinalPass(c, n[i])
+        dec c.inTypeContext
+  of cpUnnamedImports:
+    var partners: seq[PSym] = @[]
+    for p in c.cyclePartners: partners.add p.module
+    reimportUnnamed(c, partners)
+    resolveCycleFromImports(c, final = false)
+  of cpFromImports:
+    resolveCycleFromImports(c, final = true)
+  of cpDecls:
+    c.deferAllBodies = true
+    for i in 0..<n.len:
+      if not isCycleDecl(c, n[i]): break
+      if nfSem notin n[i].flags and
+          n[i].kind notin {nkExportStmt, nkExportExceptStmt}:
+        n[i] = semStmt(c, n[i], {})
+        n[i].flags.incl nfSem
+    c.deferAllBodies = false
+  of cpExports:
+    # every statement of the leading declarations is flagged with `nfSem`
+    # now, except for the exports:
+    for i in 0..<n.len:
+      if nfSem in n[i].flags: discard
+      elif n[i].kind in {nkExportStmt, nkExportExceptStmt}:
+        n[i] = semStmt(c, n[i], {})
+        n[i].flags.incl nfSem
+      else: break
+
+proc semCyclePhase*(c: PContext; n: PNode; phase: CyclePhase) =
+  if c.config.errorMax <= 1:
+    semCyclePhaseImpl(c, n, phase)
+  else:
+    let oldContextLen = msgs.getInfoContextLen(c.config)
+    let oldInGenericInst = c.inGenericInst
+    try:
+      semCyclePhaseImpl(c, n, phase)
+    except ERecoverableError:
+      recoverContext(c)
+      c.inGenericInst = oldInGenericInst
+      msgs.setInfoContextLen(c.config, oldContextLen)
+
 proc reportUnusedModules(c: PContext) =
   if c.config.cmd == cmdM: return
   for (s, info) in c.unusedImports:
@@ -1005,8 +1311,9 @@ proc closePContext*(graph: ModuleGraph; c: PContext, n: PNode): PNode =
   # module whose sem was cut short (an error, `ESuggestDone`) can still hold
   # units, and their scopes are detached from `PContext` — nothing else would
   # ever close them.
-  if optDeferBodies in c.config.globalOptions:
+  if c.bodyTasks.len > 0:
     drainBodyTasks(c)
+  if optDeferBodies in c.config.globalOptions:
     graph.demandRoutineBody = c.prevDemandRoutineBody
   if c.config.ideActive and not c.suggestionsMade:
     suggestSentinel(c)

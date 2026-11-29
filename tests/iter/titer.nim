@@ -160,3 +160,21 @@ block:
 static:
   for k in ubi():
     func e() {.closure.} = discard
+
+block: # bug #8775
+  proc iterGen(someEvalOnceArg: int): (iterator (): int {.closure.}) =
+    result = iterator (): int =
+      yield 1
+      yield 2
+      yield 3
+
+  var viaVar: seq[int]
+  let it = iterGen(42)
+  for x in it():
+    viaVar.add x
+  doAssert viaVar == @[1, 2, 3]
+
+  var viaCall: seq[int]
+  for x in iterGen(42)():
+    viaCall.add x
+  doAssert viaCall == @[1, 2, 3]
