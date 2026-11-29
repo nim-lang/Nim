@@ -533,7 +533,10 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
       elif op.kind in {nkPar, nkTupleConstr} and targetType.kind == tyTuple:
         op = fitNode(c, targetType, op, result.info)
     of convNotNeedeed:
-      if efNoSem2Check notin flags:
+      # `opExpected != nil` means the operand is a sum type constructor that
+      # was resolved using the conversion's own target type, so the type
+      # equality was produced by the conversion and it is not pointless:
+      if efNoSem2Check notin flags and opExpected == nil:
         message(c.config, n.info, hintConvFromXtoItselfNotNeeded, result.typ.typeToString)
     of convNotLegal:
       result = fitNode(c, result.typ, result[1], result.info)
