@@ -834,6 +834,9 @@ bar
       # bug #6589
       when not defined(js):
         doAssert formatFloat(123.456, ffScientific, precision = -1) == "1.234560e+02"
+        # a three digit exponent comes out untouched (the Windows fix-up of
+        # "e+005" reads the same characters)
+        doAssert formatFloat(1e100, ffScientific, 3) == "1.000e+100"
 
   block: # `%`
     doAssert "$# $3 $# $#" % ["a", "b", "c"] == "a c b c"
