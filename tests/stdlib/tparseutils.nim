@@ -197,6 +197,7 @@ block: # captureBetween: unterminated capture, default second delimiter, delimit
   doAssert captureBetween("x<one>y", '<', '>') == "one"
   doAssert captureBetween("x<one", '<', '>') == "one"
   doAssert captureBetween("x<one>y", '<') == "one>y"
+  doAssert captureBetween("<one>", '<', '>') == "one"
   doAssert captureBetween("x<one\x01tail", '<') == "one\x01tail"
 
 block: # parseUInt and parseBiggestUInt: signs, zero, nonnumeric input and overflow
