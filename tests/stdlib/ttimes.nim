@@ -1119,3 +1119,48 @@ block: # ttimes
           check back.year == year
           check back.month == month
           check back.monthday == monthday
+
+  block: # between preserves a matching monthday when ending in January
+    let startDt = dateTime(2016, mApr, 15, 0, 0, 0, 0, utc())
+    let endDt = dateTime(2018, mJan, 15, 0, 0, 0, 0, utc())
+    let interval = between(startDt, endDt)
+    check interval.years == 1
+    check interval.months == 9
+    check interval.days == 0
+    check startDt + interval == endDt
+
+  block: # leap day and weekday match the proleptic Gregorian calendar
+    check dateTime(2000, mFeb, 29, zone = utc()).isLeapDay
+    check not dateTime(2000, mFeb, 28, zone = utc()).isLeapDay
+    check not dateTime(2000, mMar, 1, zone = utc()).isLeapDay
+    check getDayOfWeek(1, mJan, 1900) == dMon
+    check getDayOfWeek(1, mJan, 2000) == dSat
+    check getDayOfWeek(1, mJan, 2100) == dFri
+
+  block: # TimeInterval arithmetic adds and subtracts every calendar field
+    let a = initTimeInterval(years = 2, months = 3, weeks = 4, days = 5,
+      hours = 6, minutes = 7, seconds = 8, milliseconds = 9,
+      microseconds = 10, nanoseconds = 11)
+    let b = initTimeInterval(years = 1, months = 2, weeks = 3, days = 4,
+      hours = 5, minutes = 6, seconds = 7, milliseconds = 8,
+      microseconds = 9, nanoseconds = 10)
+    let sum = a + b
+    check sum.years == 3
+    check sum.months == 5
+    check sum.weeks == 7
+    check sum.days == 9
+    check sum.hours == 11
+    check sum.minutes == 13
+    check sum.seconds == 15
+    check sum.milliseconds == 17
+    check sum.microseconds == 19
+    check sum.nanoseconds == 21
+    check sum - b == a
+
+  block: # hour format tokens distinguish midnight, noon and afternoon
+    let midnight = dateTime(2017, mApr, 15, 0, 1, 2, zone = utc())
+    let noon = dateTime(2017, mApr, 15, 12, 1, 2, zone = utc())
+    let afternoon = dateTime(2017, mApr, 15, 13, 1, 2, zone = utc())
+    check midnight.format("h hh H HH t tt") == "12 12 0 00 A AM"
+    check noon.format("h hh H HH t tt") == "12 12 12 12 P PM"
+    check afternoon.format("h hh H HH t tt") == "1 01 13 13 P PM"
