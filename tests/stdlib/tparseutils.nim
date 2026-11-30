@@ -142,3 +142,30 @@ block: # an exponent sign at the very end must not read past the input
 
   testTruncatedExponent()
   static: testTruncatedExponent()
+
+block: # digits that do not fit the slow path's buffer must not change the value
+  proc check(s: string, expected: BiggestFloat) =
+    var f = 1234.0
+    doAssert parseBiggestFloat(s, f) == s.len, s
+    doAssert f == expected, s & " -> " & $f
+
+  proc zeros(n: int): string =
+    result = newString(n)
+    for c in result.mitems: c = '0'
+
+  proc testLongMantissa() =
+    check "1." & zeros(494), 1.0
+    check "1." & zeros(495), 1.0
+    check "-1." & zeros(600), -1.0
+    check "1." & zeros(1000), 1.0
+    check "1" & zeros(600) & "e-500", 1e100
+    check "1" & zeros(600) & "e-900", 1e-300
+    check "0." & zeros(600) & "1e400", 1e-201 # leading zeros are free
+    check zeros(600) & "7", 7.0
+    check "1" & zeros(350), Inf
+    check "1" & zeros(900) & "e-1000", 1e-100
+    check "18446744073709551616e1000", Inf # 2^64 wraps the integer to 0
+    check "1." & zeros(600) & "e1", 10.0
+
+  testLongMantissa()
+  static: testLongMantissa()
