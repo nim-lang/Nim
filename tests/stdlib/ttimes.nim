@@ -1164,3 +1164,44 @@ block: # ttimes
     check midnight.format("h hh H HH t tt") == "12 12 0 00 A AM"
     check noon.format("h hh H HH t tt") == "12 12 12 12 P PM"
     check afternoon.format("h hh H HH t tt") == "1 01 13 13 P PM"
+
+  block: # negative subsecond durations keep one sign across their parts
+    let duration = initDuration(seconds = -1, nanoseconds = 1)
+    let parts = toParts(duration)
+    check parts[Seconds] == 0
+    check parts[Milliseconds] == -999
+    check parts[Microseconds] == -999
+    check parts[Nanoseconds] == -999
+    check duration.inSeconds == 0
+    check duration.inNanoseconds == -999_999_999
+
+  block: # fixed offsets preserve the same instant across date-time conversions
+    let east = dateTime(2000, mFeb, 29, 23, 30, 15, 123_456_789,
+      staticTz(hours = 5, minutes = 45))
+    let west = east.toTime.inZone(staticTz(hours = -3, minutes = -30))
+    check west.toTime == east.toTime
+    check west.utcOffset == -12_600
+    check west.nanosecond == 123_456_789
+
+  block: # Unix floating-point conversion preserves whole and fractional seconds
+    let positive = fromUnixFloat(1_234_567.25)
+    let negative = fromUnixFloat(-1_234_567.25)
+    check positive.toUnix == 1_234_567
+    check positive.nanosecond == 250_000_000
+    check negative.toUnix == -1_234_568
+    check negative.nanosecond == 750_000_000
+    check abs(positive.toUnixFloat - 1_234_567.25) < 0.000_000_001
+    check abs(negative.toUnixFloat - (-1_234_567.25)) < 0.000_000_001
+
+  block: # calendar intervals preserve time fields and fixed offsets
+    let startDt = dateTime(2019, mJan, 15, 8, 9, 10, 11,
+      staticTz(hours = 2))
+    let nextMonth = startDt + initTimeInterval(months = 1)
+    check nextMonth.year == 2019
+    check nextMonth.month == mFeb
+    check nextMonth.monthday == 15
+    check nextMonth.hour == startDt.hour
+    check nextMonth.minute == startDt.minute
+    check nextMonth.second == startDt.second
+    check nextMonth.nanosecond == startDt.nanosecond
+    check nextMonth.utcOffset == startDt.utcOffset
