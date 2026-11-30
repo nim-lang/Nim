@@ -343,6 +343,12 @@ template main() =
     u.path = "p"
     doAssert $u == "http://h/p"
 
+  block: # $ brackets an IPv6 hostname that ends in a slash
+    var u = initUri(isIpv6 = true)
+    u.scheme = "http"
+    u.hostname = "::1/"
+    doAssert $u == "http://[::1]"
+
   block: # / with a root path and with paths of one character
     doAssert (parseUri("http://h") / "/").path == "/"
     doAssert (parseUri("http://h/") / "/baz").path == "/baz"
