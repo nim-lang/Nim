@@ -7,7 +7,7 @@ discard """
 Note: Macro tests are in tests/stdlib/tjsonmacro.nim
 ]#
 
-import std/[json,parsejson,strutils]
+import std/[json,parsejson,strutils,tables]
 import std/private/jsutils
 from std/math import isNaN
 when not defined(js):
@@ -572,3 +572,143 @@ block: # `%` of an unsigned integer: a JInt up to high(int), a raw number above;
     doAssert $(%(cast[BiggestUInt](BiggestInt.high) + 1)) == "9223372036854775808"
   doAssert (%*{}).kind == JObject
   doAssert $(%*{}) == "{}"
+
+block: # `len` returns zero for scalar JSON nodes
+  for node in [newJNull(), newJBool(true), newJInt(1), newJFloat(1.5), newJString("x")]:
+    doAssert node.len == 0
+
+block: # `%` converts every entry of a Table into a JSON object field
+  let values = {"first": 1, "second": 2}.toTable
+  doAssert %values == %*{"first": 1, "second": 2}
+
+block: # `%*` unwraps a parenthesized single expression
+  doAssert %*(42) == %42
+
+block: # stream parsing preserves numeric kinds and closes the stream
+  when not defined(js):
+    let intStream = newStringStream("1")
+    doAssert parseJson(intStream).kind == JInt
+    doAssert intStream.data == ""
+
+    let rawFloat = parseJson(newStringStream("1.5"), rawFloats = true)
+    doAssert rawFloat.kind == JString
+    doAssert $rawFloat == "1.5"
+
+    var fragments: seq[JsonNode]
+    for node in parseJsonFragments(newStringStream("1 1.5")):
+      fragments.add node
+    doAssert fragments.len == 2
+    doAssert fragments[0].kind == JInt
+    doAssert fragments[1].kind == JFloat
+
+    let fragmentStream = newStringStream("1")
+    for node in parseJsonFragments(fragmentStream):
+      doAssert node.kind == JInt
+    doAssert fragmentStream.data == ""
+
+block: # parseFile keeps ordinary JSON numbers as numeric nodes
+  when not defined(js):
+    doAssert parsed["obj"]["1"].kind == JInt
+    doAssert parsed["obj"]["5"].kind == JInt
+    doAssert parsed["key2"][4].kind == JFloat
+
+block: # nested deserialization errors report the full array and object path
+  type Data = object
+    values: seq[bool]
+    flags: Table[string, bool]
+    fixed: array[2, bool]
+    ordered: OrderedTable[string, bool]
+
+  try:
+    discard parseJson("""{"values": [true, 1], "flags": {"bad": false}}""").to(Data)
+    doAssert false, "a non-boolean array element must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "values[1]" in exc.msg
+
+  try:
+    discard parseJson("""{"values": [true], "flags": {"bad": 1}}""").to(Data)
+    doAssert false, "a non-boolean table value must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "flags.bad" in exc.msg
+
+  try:
+    discard parseJson("""{"values": [], "flags": {}, "fixed": [true, 1]}""").to(Data)
+    doAssert false, "a non-boolean fixed-array element must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "fixed[1]" in exc.msg
+
+  try:
+    discard parseJson("""{"values": [], "flags": {}, "fixed": [false, false], "ordered": {"bad": 1}}""").to(Data)
+    doAssert false, "a non-boolean ordered-table value must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "ordered.bad" in exc.msg
+
+  type
+    VariantKind = enum hasName
+    VariantData = object
+      case kind: VariantKind
+      of hasName:
+        name: bool
+
+  try:
+    discard parseJson("""{"kind": "hasName", "name": 1}""").to(VariantData)
+    doAssert false, "a non-boolean variant field must fail deserialization"
+  except JsonKindError as exc:
+    doAssert ".name" in exc.msg
+    doAssert "kind.name" notin exc.msg
+
+block: # JsonNode mutators and iterators reject a node of the wrong kind
+  when compileOption("assertions"):
+    doAssertRaises(AssertionDefect): newJObject().add(newJInt(1))
+    doAssertRaises(AssertionDefect): newJArray().add("key", newJInt(1))
+    doAssertRaises(AssertionDefect): newJInt(1)["key"] = newJInt(2)
+    let nilNode: JsonNode = nil
+    doAssertRaises(AssertionDefect): discard nilNode["key"]
+    doAssertRaises(AssertionDefect): discard newJObject()[0]
+    doAssertRaises(AssertionDefect): discard nilNode[0]
+    doAssertRaises(AssertionDefect): discard newJArray().hasKey("key")
+    doAssertRaises(AssertionDefect): discard newJArray().contains("key")
+    doAssertRaises(AssertionDefect): discard newJObject().contains(newJInt(1))
+    doAssertRaises(AssertionDefect): newJArray().delete("key")
+
+    var arrayNode = newJObject()
+    doAssertRaises(AssertionDefect):
+      for value in arrayNode.items:
+        discard value
+    doAssertRaises(AssertionDefect):
+      for value in mitems(arrayNode):
+        discard value
+
+    var objectNode = newJArray()
+    doAssertRaises(AssertionDefect):
+      for key, value in pairs(objectNode):
+        discard (key, value)
+    doAssertRaises(AssertionDefect):
+      for key in keys(objectNode):
+        discard key
+    doAssertRaises(AssertionDefect):
+      for key, value in mpairs(objectNode):
+        discard (key, value)
+
+block: # the JavaScript parser preserves strings, arrays and numeric boundaries
+  when defined(js):
+    static:
+      let compileTimeNode = parseJson("[1]")
+      doAssert compileTimeNode[0].getInt == 1
+
+    let node = parseJson("""{"text": "word", "items": [3, 4], "flag": true}""")
+    doAssert $node["text"] == "\"word\""
+    doAssert node["items"] == %[3, 4]
+    doAssert node["flag"] == %true
+
+    let negativeZero = parseJson("-0")
+    doAssert negativeZero.kind == JFloat
+    doAssert 1.0 / negativeZero.fnum == -Inf
+
+    let largeInteger = parseJson("9007199254740992")
+    doAssert largeInteger.kind == JString
+    doAssert $largeInteger == "9007199254740992"
+
+block: # `%[]` is an empty JArray, not an empty JObject (#4399)
+  doAssert (%[]).kind == JArray
+  doAssert $(%[]) == "[]"
