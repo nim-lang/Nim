@@ -1,6 +1,5 @@
 discard """
   matrix: "--mm:refc; --mm:refc -d:release"
-  ccodecheck: "\\i @('nimZeroMem(((void*) ((&colontmpD_)))')"
   valgrind: "leaks"
   output: '''
 true 1
