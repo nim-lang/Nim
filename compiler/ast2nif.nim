@@ -3308,6 +3308,7 @@ proc loadSymFromCursor(c: var DecodeContext; s: PSym; n: var Cursor; thisModule:
                        localSyms: var Table[string, PSym]) =
   ## Loads a symbol definition. The cursor must be positioned AT the opening
   ## `(sd` TagLit; `into` consumes the whole sdef including its closing `)`.
+  s.infoImpl = c.infos.oldLineInfo(n.info, cursorPool(n))
   n.into:
     expect n, SymbolDef
     # ignore the symbol's name, we have already used it to create this PSym instance!
@@ -3448,7 +3449,6 @@ proc loadSym*(c: var DecodeContext; s: PSym) =
   extractLocalSymsFromTree(c, scanCursor, c.mods[symsModule].suffix, localSyms)
 
   # Now parse the symbol definition with all local symbols pre-registered
-  s.infoImpl = c.infos.oldLineInfo(n.info, cursorPool(n))
   # The `##` doc comment (if any) rides as a NIF comment on the sym def token;
   # capture it before advancing, then restore it onto the loaded AST so that
   # suggest's `extractDocComment` (findDocComment on `s.ast`) finds it.
@@ -4018,19 +4018,16 @@ proc loadInterface(c: var DecodeContext; module: FileIndex; hidden: bool;
           prof pIfaceExported
         strTableAdd(result, sym)
 
-proc buildHiddenInterface*(c: var DecodeContext; suffix: string;
-                           interfHidden: var TStrTable;
-                           resolveModule: ModuleResolver): bool {.discardable.} =
-  ## Build the full interface independently, on demand. Appending private
-  ## symbols to the public table would lose the full interface's own order.
-  let conf = c.infos.config
-  if fileExists(semanticFile(conf, suffix, ".s.bif").string):
-    let module = moduleId(c, suffix, {})
-    if not c.mods.hasKey(module): return false
-    interfHidden = loadInterface(c, module, true, resolveModule)
-    result = true
-  else:
-    result = false
+proc buildStoredInterface*(c: var DecodeContext; suffix: string; hidden: bool;
+                           tab: var TStrTable; resolveModule: ModuleResolver): bool =
+  ## Reopen the module by suffix: its graph and decoder indexes can differ.
+  result = false
+  if fileExists(semanticFile(c.infos.config, suffix, ".s.bif").string):
+    let module = moduleId(c, suffix)
+    if c.mods.hasKey(module):
+      timed tInterfTables:
+        tab = loadInterface(c, module, hidden, resolveModule)
+      result = true
 
 proc moduleSymbolStubs*(c: var DecodeContext; module: FileIndex): seq[PSym] =
   ## Stubs for every non-type symbol serialized in `module`'s NIF index. The
