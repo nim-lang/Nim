@@ -657,6 +657,45 @@ block: # nested deserialization errors report the full array and object path
     doAssert ".name" in exc.msg
     doAssert "kind.name" notin exc.msg
 
+block: # deserialization rejects values outside each destination JSON kind
+  type TestRef = ref object
+
+  doAssertRaises(JsonKindError): discard newJBool(true).to(string)
+  doAssertRaises(JsonKindError): discard newJBool(true).to(uint)
+  doAssertRaises(JsonKindError): discard newJBool(true).to(float)
+  doAssertRaises(JsonKindError): discard newJString("[]").to(seq[int])
+  doAssertRaises(JsonKindError): discard newJString("[]").to(array[1, int])
+  doAssertRaises(JsonKindError): discard newJArray().to(Table[string, int])
+  doAssertRaises(JsonKindError): discard newJArray().to(OrderedTable[string, int])
+  doAssertRaises(JsonKindError): discard newJInt(1).to(TestRef)
+
+block: # table conversion restores the field path between entries
+  type Data = object
+    values: Table[string, bool]
+    ordered: OrderedTable[string, bool]
+
+  let tableNode = parseJson("""{"values": {"first": true, "second": false}}""")
+  var keysInOrder: seq[string]
+  for key in keys(tableNode["values"]):
+    keysInOrder.add key
+  let firstKey = keysInOrder[0]
+  let badKey = keysInOrder[^1]
+  tableNode["values"][badKey] = newJInt(1)
+  try:
+    discard tableNode.to(Data)
+    doAssert false, "a non-boolean table entry must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "values." & badKey in exc.msg
+    doAssert "values." & firstKey & "." & badKey notin exc.msg
+
+  let orderedNode = parseJson("""{"values": {}, "ordered": {"first": true, "second": 1}}""")
+  try:
+    discard orderedNode.to(Data)
+    doAssert false, "a non-boolean ordered-table entry must fail deserialization"
+  except JsonKindError as exc:
+    doAssert "ordered.second" in exc.msg
+    doAssert "ordered.first.second" notin exc.msg
+
 block: # JsonNode mutators and iterators reject a node of the wrong kind
   when compileOption("assertions"):
     doAssertRaises(AssertionDefect): newJObject().add(newJInt(1))
