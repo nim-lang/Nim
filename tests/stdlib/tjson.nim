@@ -514,6 +514,7 @@ block: # `pretty`: nested containers, empty containers, the indent width
 }"""
   doAssert newJArray().pretty == "[]"
   doAssert parseJson("[1, 2]").pretty == "[\n  1,\n  2\n]"
+  doAssert parseJson("[[1]]").pretty == "[\n  [\n    1\n  ]\n]"
   doAssert parseJson("""[1.5, null, false, "s"]""").pretty == "[\n  1.5,\n  null,\n  false,\n  \"s\"\n]"
 
 block: # escapeJson of the control characters, quotes and backslashes; `copy` is deep
@@ -589,6 +590,8 @@ block: # stream parsing preserves numeric kinds and closes the stream
     let intStream = newStringStream("1")
     doAssert parseJson(intStream).kind == JInt
     doAssert intStream.data == ""
+
+    doAssert parseJson(newStringStream("1.5")).kind == JFloat
 
     let rawFloat = parseJson(newStringStream("1.5"), rawFloats = true)
     doAssert rawFloat.kind == JString
@@ -704,7 +707,9 @@ block: # JsonNode mutators and iterators reject a node of the wrong kind
     let nilNode: JsonNode = nil
     doAssertRaises(AssertionDefect): discard nilNode["key"]
     doAssertRaises(AssertionDefect): discard newJObject()[0]
+    doAssertRaises(AssertionDefect): discard newJArray()["key"]
     doAssertRaises(AssertionDefect): discard nilNode[0]
+    doAssertRaises(AssertionDefect): discard newJObject()[1..0]
     doAssertRaises(AssertionDefect): discard newJArray().hasKey("key")
     doAssertRaises(AssertionDefect): discard newJArray().contains("key")
     doAssertRaises(AssertionDefect): discard newJObject().contains(newJInt(1))
@@ -739,6 +744,7 @@ block: # the JavaScript parser preserves strings, arrays and numeric boundaries
     doAssert $node["text"] == "\"word\""
     doAssert node["items"] == %[3, 4]
     doAssert node["flag"] == %true
+    doAssert parseJson("null").kind == JNull
 
     let negativeZero = parseJson("-0")
     doAssert negativeZero.kind == JFloat
@@ -751,3 +757,7 @@ block: # the JavaScript parser preserves strings, arrays and numeric boundaries
 block: # `%[]` is an empty JArray, not an empty JObject (#4399)
   doAssert (%[]).kind == JArray
   doAssert $(%[]) == "[]"
+
+block: # `%*{:}` is an empty JObject from an empty table constructor
+  doAssert (%*{:}).kind == JObject
+  doAssert $(%*{:}) == "{}"
