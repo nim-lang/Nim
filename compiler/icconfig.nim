@@ -340,6 +340,34 @@ proc produceIcConfig*(conf: ConfigRef) =
   createDir(parentDir(outPath))
   writeIcConfig(conf, outPath)
 
+proc nimcacheProblem(cacheDir: string): string =
+  ## Why the artifact cannot live in `cacheDir`, or "" when it can. Probed
+  ## up front: a producer that dies on a read-only cache would be
+  ## indistinguishable from one that died on a config error.
+  result = ""
+  try:
+    createDir(cacheDir)
+    let probe = cacheDir / ("write-probe." & $getCurrentProcessId())
+    writeFile(probe, "")
+    removeFile(probe)
+  except OSError, IOError:
+    result = "the nimcache '" & cacheDir & "' cannot be written: " &
+      getCurrentExceptionMsg().replace('\n', ' ')
+
+proc readIfThere(path: string): string =
+  result = if fileExists(path): readFile(path) else: ""
+  removeFile(path)
+
+proc runProducer(args: seq[string]; stem: string): tuple[code: int, stdout, stderr: string] =
+  ## Run this compiler as the config producer of a non-IC command, keeping its
+  ## stdout and stderr apart: what the config printed or failed with is given
+  ## back to the user on the stream it was written to.
+  let outFile = stem & ".out"
+  let errFile = stem & ".err"
+  let code = execCmd(quoteShellCommand(@[getAppFilename()] & args) &
+    " >" & quoteShell(outFile) & " 2>" & quoteShell(errFile))
+  result = (code, readIfThere(outFile), readIfThere(errFile))
+
 proc ensureIcConfig*(conf: ConfigRef) =
   ## Driver-side (`cmdIc`). Make sure an up-to-date precompiled config exists,
   ## (re)producing it in a *separate* process when missing or stale, then point
@@ -353,16 +381,24 @@ proc ensureIcConfig*(conf: ConfigRef) =
   # The spelling without `.nim` may not exist, or may name a compiled binary.
   conf.setFromProjectName(addFileExt(conf.projectFull, NimExt).string)
   let cacheDir = getNimcacheDir(conf).string
-  # Start from a clean cache when the on-disk NIF format stamp is absent or stale
-  # (see `icFormatVersion`). This must happen HERE, before the config artifact is
-  # produced — `commandIc` performs the same check later, but by then the artifact
-  # would already live in the cache and the wipe would delete it.
-  createDir(cacheDir)
   # The producer re-runs the ORIGINAL command (only `--icConfigOut` is added),
   # so that `getCommand()`, `-d:` and everything else a config file can look at
   # is what the real run sees. `nim ic`/`track` keep their own `icconfig`
   # command: their producer never needed to see `ic`.
   let isIc = conf.cmd in {cmdIc, cmdTrack} or isIcDriver(conf)
+  if not isIc:
+    # An ordinary command works without a nimcache (`nim check` writes nothing
+    # there), so an unusable one must not be what makes it fail: load the
+    # config the plain way and say why.
+    let problem = nimcacheProblem(cacheDir)
+    if problem.len > 0:
+      rawMessage(conf, hintUser, "precompiled config not used: " & problem)
+      return
+  # Start from a clean cache when the on-disk NIF format stamp is absent or stale
+  # (see `icFormatVersion`). This must happen HERE, before the config artifact is
+  # produced — `commandIc` performs the same check later, but by then the artifact
+  # would already live in the cache and the wipe would delete it.
+  createDir(cacheDir)
   if isIc:
     let versionFile = cacheDir / "ic.version"
     let stamp = if fileExists(versionFile): readFile(versionFile) else: ""
@@ -420,6 +456,9 @@ proc ensureIcConfig*(conf: ConfigRef) =
   # follow that spelling (`/var/...` where the others say `/private/var/...`).
   # One snapshot name must have one content.
   if rest.len > 0: rest[0] = conf.projectFull.string
+  # The replay says which config files it stands for (`hintConf`); the
+  # producer's own hints about them would show twice.
+  if not isIc: pargs.add "--hint:Conf:off"
   for a in rest: pargs.add a
   # The config also depends on the command line: `config.nims` can read
   # `-d:` values (`const mode {.strdefine.}`) and branch on them. Remember the
@@ -445,17 +484,51 @@ proc ensureIcConfig*(conf: ConfigRef) =
     var spawnArgs = pargs
     for a in spawnArgs.mitems:
       if a == "--icConfigOut:" & outPath: a = "--icConfigOut:" & tmpPath
-    let p = startProcess(getAppFilename(), args = spawnArgs,
-                         options = {poStdErrToStdOut})
-    let outp = p.outputStream.readAll()
-    let code = p.waitForExit()
-    p.close()
-    if code != 0 or not fileExists(tmpPath):
-      removeFile(tmpPath)
-      rawMessage(conf, errGenerated,
-        "failed to produce precompiled config (exit code " & $code & "):\n" & outp)
-      return
-    moveFile(tmpPath, outPath)
-    writeFile(argsPath, argsContent)
-    setLastModificationTime(outPath, started)
+    var printed = false
+    if isIc:
+      let p = startProcess(getAppFilename(), args = spawnArgs,
+                           options = {poStdErrToStdOut})
+      let outp = p.outputStream.readAll()
+      let code = p.waitForExit()
+      p.close()
+      if code != 0 or not fileExists(tmpPath):
+        removeFile(tmpPath)
+        rawMessage(conf, errGenerated,
+          "failed to produce precompiled config (exit code " & $code & "):\n" & outp)
+        return
+    else:
+      # The producer ran the config once, with the user's command line. What it
+      # printed (`echo`, `exec`, warnings) or failed with is what the plain load
+      # would have shown, so show it, on the streams it was written to, and
+      # stop with its exit code on failure: loading the config again would run
+      # its side effects a second time.
+      let produced = runProducer(spawnArgs, tmpPath)
+      if produced.stdout.len > 0: stdout.write produced.stdout
+      if produced.stderr.len > 0: stderr.write produced.stderr
+      flushFile(stdout)
+      flushFile(stderr)
+      if produced.code != 0:
+        removeFile(tmpPath)
+        quit(produced.code)
+      if not fileExists(tmpPath):
+        rawMessage(conf, errGenerated, "the precompiled config producer wrote no artifact")
+        return
+      # A config that printed something has an effect a replay would not
+      # repeat: the artifact serves this run only (no `.args` stamp to match).
+      printed = produced.stdout.len > 0 or produced.stderr.len > 0
+    proc publish() =
+      moveFile(tmpPath, outPath)
+      if printed: removeFile(argsPath)
+      else: writeFile(argsPath, argsContent)
+      setLastModificationTime(outPath, started)
+    if isIc:
+      publish()
+    else:
+      try:
+        publish()
+      except OSError, IOError:
+        removeFile(tmpPath)
+        rawMessage(conf, hintUser, "precompiled config not used: cannot store it in '" &
+          cacheDir & "': " & getCurrentExceptionMsg().replace('\n', ' '))
+        return
   conf.icPreparsedConfig = outPath

@@ -254,13 +254,17 @@ proc loadConfigs*(cfg: RelativeFile; cache: IdentCache; conf: ConfigRef; idgen: 
   # `config.nims` in the VM. A missing/format-incompatible artifact returns false:
   # fall through to a normal parse (this is also the path the `nim icconfig`
   # producer itself takes, since it runs with no `icPreparsedConfig`).
-  if conf.icPreparsedConfig.len > 0 and applyIcConfig(conf, conf.icPreparsedConfig):
+  if conf.icPreparsedConfig.len > 0:
+    if applyIcConfig(conf, conf.icPreparsedConfig):
+      if conf.icProject.len == 0:
+        # not an IC child: say which config files the artifact stands for, as a
+        # normal load would (`showHintConf` below)
+        for filename in conf.configFiles:
+          rawMessage(conf, hintConf, filename.string)
+      return
     if conf.icProject.len == 0:
-      # not an IC child: say which config files the artifact stands for, as a
-      # normal load would (`showHintConf` below)
-      for filename in conf.configFiles:
-        rawMessage(conf, hintConf, filename.string)
-    return
+      rawMessage(conf, hintUser, "precompiled config not used: '" &
+        conf.icPreparsedConfig & "' is missing or was written by another compiler")
   template readConfigFile(path) =
     let configPath = path
     conf.currentConfigDir = configPath.splitFile.dir.string
