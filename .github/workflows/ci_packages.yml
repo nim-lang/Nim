@@ -82,14 +82,20 @@ jobs:
           url=https://github.com/ccache/ccache/releases/download/v$v
           bin="$RUNNER_TEMP/ccache-bin"
           mkdir -p "$bin" "$RUNNER_TEMP/ccache"
+          # A release download can fail transiently (GitHub has answered with HTTP 618). Retry,
+          # and if it still fails, build without ccache rather than fail the job.
+          fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$url/$1"; }
+          skip() { echo "::warning::could not download ccache $v; building without it"; exit 0; }
           case "$RUNNER_OS" in
             Linux)
-              curl -fsSL "$url/ccache-$v-linux-x86_64-glibc.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+              fetch ccache-$v-linux-x86_64-glibc.tar.xz || skip
+              tar -xJf "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc.tar.xz" -C "$RUNNER_TEMP"
               cp "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc/ccache" "$bin/"
               # clang too: some packages (e.g. taskpools) compile their tests with it
               for c in gcc g++ cc c++ clang clang++; do ln -s ccache "$bin/$c"; done ;;
             macOS)
-              curl -fsSL "$url/ccache-$v-darwin.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+              fetch ccache-$v-darwin.tar.gz || skip
+              tar -xzf "$RUNNER_TEMP/ccache-$v-darwin.tar.gz" -C "$RUNNER_TEMP"
               cp "$RUNNER_TEMP/ccache-$v-darwin/ccache" "$bin/"
               for c in clang clang++ cc c++; do ln -s ccache "$bin/$c"; done ;;
           esac
@@ -100,8 +106,10 @@ jobs:
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           "$bin/ccache" --max-size=2G
           "$bin/ccache" --version | head -1
+          echo "CCACHE_INSTALLED=1" >> "$GITHUB_ENV"
 
       - name: 'ccache: restore'
+        if: env.CCACHE_INSTALLED == '1'
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/ccache
@@ -162,12 +170,12 @@ jobs:
         run: . ci/funs.sh && nimInternalBuildKochAndRunCI
 
       - name: 'ccache: statistics'
-        if: always()
+        if: always() && env.CCACHE_INSTALLED == '1'
         run: ccache --show-stats
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
       - name: 'ccache: save'
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
