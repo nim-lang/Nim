@@ -140,7 +140,7 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
     # What the script saw of the environment is an input of the config; see
     # `options.icConfigProbes`.
     conf.icConfigProbes.add ("env", name,
-      if os.existsEnv(name): os.getEnv(name) else: "\0")
+      if os.existsEnv(name): os.getEnv(name) else: EnvAbsent)
   cbconf getEnv:
     probeEnv(a.getString 0)
     setResult(a, os.getEnv(a.getString 0, a.getString 1))

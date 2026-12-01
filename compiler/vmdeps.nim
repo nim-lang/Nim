@@ -18,8 +18,13 @@ when defined(nimPreviewSlimSystem):
 proc opSlurp*(file: string, info: TLineInfo, module: PSym; conf: ConfigRef): string =
   try:
     var filename = parentDir(toFullPath(conf, info)) / file
-    if not fileExists(filename):
+    let besideScript = fileExists(filename)
+    # a config script's `staticRead`: the text it got, and whether the file
+    # beside the script (which wins over the search path) existed, are inputs
+    conf.noteConfigProbe("file", filename, if besideScript: "1" else: "0")
+    if not besideScript:
       filename = findFile(conf, file).string
+    conf.noteConfigProbe("hash", filename, "")
     result = readFile(filename)
     # we produce a fake include statement for every slurped filename, so that
     # the module dependencies are accurate:

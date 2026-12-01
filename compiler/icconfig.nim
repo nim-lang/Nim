@@ -111,7 +111,7 @@ proc writeIcConfig*(conf: ConfigRef; outfile: string) =
         b.addTree "pr"
         b.addStrLit pr.kind
         b.addStrLit pr.key
-        b.addStrLit pr.val
+        b.addStrLit (if pr.kind == "hash": fileHash(pr.key) else: pr.val)
         b.endTree()
     b.withTree "switches":
       for sw in conf.icConfigSwitches:
@@ -252,14 +252,13 @@ proc applyIcConfig*(conf: ConfigRef; infile: string): bool =
   endRead(c)
   result = sawMeta and version == IcConfigVersion
 
-const EnvAbsent* = "\0"
-
 proc probeChanged(kind, key, val: string): bool =
   ## Re-ask a recorded probe; true when the answer is not the recorded one.
   case kind
   of "file": result = (if fileExists(key): "1" else: "0") != val
   of "dir": result = (if dirExists(key): "1" else: "0") != val
   of "env": result = (if existsEnv(key): getEnv(key) else: EnvAbsent) != val
+  of "hash": result = fileHash(key) != val
   else: result = true # "volatile" and anything unknown: cannot be vouched for
 
 proc sourcesChanged*(configFile: string): bool =

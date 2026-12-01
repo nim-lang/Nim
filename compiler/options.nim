@@ -495,7 +495,8 @@ type
     icConfigProbes*: seq[tuple[kind, key, val: string]]
                               # what the config files/NimScript looked at while
                               # loading: `kind` is "file" (existence, "1"/"0"),
-                              # "env" (value, "\0" when unset) or "volatile" (an
+                              # "env" (value, "\0" when unset), "hash" (the text of
+                              # a file the script read) or "volatile" (an
                               # input that cannot be re-checked cheaply). Serialised
                               # into the artifact so a later run can tell whether it
                               # would load the same config.
@@ -974,6 +975,17 @@ proc setDefaultLibpath*(conf: ConfigRef) =
     if not fileExists(conf.libpath.string / "system.nim") and
         fileExists(parentNimLibPath / "system.nim"):
       conf.libpath = AbsoluteDir parentNimLibPath
+
+const EnvAbsent* = "\0"
+  ## what an "env" probe records for a variable that is not set
+
+proc noteConfigProbe*(conf: ConfigRef; kind, key, val: string) =
+  ## Record an input of the config script that is being evaluated (see
+  ## `icConfigProbes`; for a "hash" probe `val` is filled in when the artifact
+  ## is written). The VM operations behind it also serve ordinary compile-time
+  ## code, whose reads are not inputs of the config, hence the guard.
+  if optWithinConfigSystem in conf.globalOptions:
+    conf.icConfigProbes.add (kind, key, val)
 
 proc resetPathCache*(conf: ConfigRef) =
   ## Start a fresh filesystem snapshot after evaluating configuration scripts.
