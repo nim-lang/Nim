@@ -1119,8 +1119,13 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # globals too — they collide just the same. A module-level global has a
     # single claimant → its sole emitter is the owner merge keeps.
     let cname = stripCnifMarks(s.loc.snippet)
-    res.addDeclWithVisibility(Extern):
-      res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    if sfCodegenDecl in s.flags:
+      res.addDeclWithVisibility(Extern):
+        res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    else:
+      # The declaration must carry the qualifiers of the definition below
+      # (`volatile`): C rejects two declarations that differ in them.
+      res.addVar(p.module, s, name = s.loc.snippet, typ = typ, visibility = Extern)
     res.add(cnifDefDirective(cname, "d", icNifName(p.module, s)))
     res.addVar(p.module, s,
       name = s.loc.snippet, typ = typ, visibility = vis,
