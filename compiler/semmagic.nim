@@ -580,6 +580,20 @@ proc checkDefault(c: PContext, n: PNode): PNode =
   if constructed.requiresInit:
     message(c.config, n.info, warnUnsafeDefault, typeToString(constructed))
 
+proc isEmptyOrNone(t: PType, closure: RootRef): bool =
+  result = t.kind in {tyEmpty, tyNone}
+
+proc checkSizeOfType(c: PContext; n: PNode) =
+  ## Reports a `sizeof`/`alignof` call that could not be folded and whose
+  ## type has no layout: the backend cannot generate code for unbound
+  ## generic parameters, type classes or the `empty` type of `[]` (#22431).
+  ## Inside generic bodies the type is only known after instantiation.
+  if c.inGenericContext == 0:
+    let t = n[1].typ.skipTypes({tyTypeDesc, tyStatic})
+    if t.containsGenericType or iterOverType(t, isEmptyOrNone, nil):
+      localError(c.config, n.info, "cannot evaluate '$1' of a non concrete type: '$2'" %
+        [n[0].sym.name.s, typeToString(t)])
+
 proc magicsAfterOverloadResolution(c: PContext, n: PNode,
                                    flags: TExprFlags; expectedType: PType = nil): PNode =
   ## This is the preferred code point to implement magics.
@@ -596,8 +610,10 @@ proc magicsAfterOverloadResolution(c: PContext, n: PNode,
     result = semTypeOf(c, n)
   of mSizeOf:
     result = foldSizeOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mAlignOf:
     result = foldAlignOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mOffsetOf:
     result = foldOffsetOf(c.config, n, n)
   of mArrGet:
