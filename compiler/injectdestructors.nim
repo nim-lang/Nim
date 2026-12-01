@@ -983,7 +983,7 @@ const
 proc usesSym(n: PNode; s: PSym): bool =
   case n.kind
   of nkSym: result = n.sym == s
-  of nkNone..pred(nkSym), succ(nkSym)..nkNilLit: result = false
+  of nkNone..pred(nkSym), succ(nkSym)..nkNilLit, nkTypeOfExpr: result = false
   else:
     result = false
     for child in n:
