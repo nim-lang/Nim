@@ -568,7 +568,10 @@ block: # `==`: nil, nodes of different kinds, arrays, objects
 block: # `%` of an unsigned integer: a JInt up to high(int), a raw number above; `%*{}`
   when not defined(js):
     doAssert (%(cast[uint](int.high))).kind == JInt
-    doAssert $(%(cast[uint](int.high) + 1)) == "9223372036854775808"
+    when sizeof(int) == 8:
+      doAssert $(%(cast[uint](int.high) + 1)) == "9223372036854775808"
+    else:
+      doAssert $(%(cast[uint](int.high) + 1)) == "2147483648"
     doAssert (%(cast[BiggestUInt](BiggestInt.high))).kind == JInt
     doAssert $(%(cast[BiggestUInt](BiggestInt.high) + 1)) == "9223372036854775808"
   doAssert (%*{}).kind == JObject
