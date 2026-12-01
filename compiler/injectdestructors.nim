@@ -1527,6 +1527,14 @@ proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrC
       newSymNode(createMagic(c.graph, c.idgen, "not", mNot)), same)
     result = newTree(nkIfStmt, newTree(nkElifBranch, notSame, result))
 
+proc isOwningRefVar(n: PNode): bool =
+  ## `n` is a variable that holds a counted reference of its own: the object
+  ## it points to stays alive while the destination is destroyed (bug #26850).
+  ## A parameter or a cursor borrows it, as does any other path.
+  result = n.kind == nkSym and n.typ.skipTypes(abstractInst).kind == tyRef and
+    sfCursor notin n.sym.flags and
+    (n.sym.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(n.sym))
+
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopyFlag] = {}): PNode =
   var ri = ri
   var isEnsureMove = 0
@@ -1627,7 +1635,8 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
         # Rule 3: `=sink`(x, z); wasMoved(z)
         let snk = c.genSink(s, dest, ri, flags)
         result = newTree(nkStmtList, snk, c.genWasMoved(ri))
-      elif ri2.kind == nkDerefExpr and IsDecl notin flags and c.inEnsureMove == 0 and isEnsureMove == 0:
+      elif ri2.kind == nkDerefExpr and IsDecl notin flags and c.inEnsureMove == 0 and isEnsureMove == 0 and
+          not isOwningRefVar(ri2[0]):
         # `x = x.next[]`: the source can be kept alive only by `dest`, so
         # `=copy(dest, src)` could free it while it copies it field by
         # field. Copy into a temporary first: `=sink(dest, =dup(src))`
