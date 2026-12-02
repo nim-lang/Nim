@@ -986,6 +986,11 @@ proc usesSym(n: PNode; s: PSym): bool =
   case n.kind
   of nkSym: result = n.sym == s
   of nkNone..pred(nkSym), succ(nkSym)..nkNilLit, nkTypeOfExpr: result = false
+  of nkAsgn, nkFastAsgn, nkSinkAsgn:
+    # `s = x` overwrites `s` without reading it, as in `return result = x`
+    # (bug #26821):
+    result = (if n[0].kind == nkSym and n[0].sym == s: false else: usesSym(n[0], s)) or
+      usesSym(n[1], s)
   else:
     result = false
     for child in n:
