@@ -373,8 +373,17 @@ proc runProducer(args: seq[string]; stem: string): tuple[code: int, stdout, stde
   ## back to the user on the stream it was written to.
   let outFile = stem & ".out"
   let errFile = stem & ".err"
-  let code = execCmd(quoteShellCommand(@[getAppFilename()] & args) &
-    " >" & quoteShell(outFile) & " 2>" & quoteShell(errFile))
+  let command = quoteShellCommand(@[getAppFilename()] & args)
+  when defined(windows):
+    # `execCmd` hands the line to CreateProcess, without a shell: a `>` would
+    # reach the producer as a program argument ("arguments can only be given
+    # if the '--run' option is selected"). `cmd /s` strips only the outer
+    # quotes, so the quoted paths inside survive.
+    proc target(file: string): string = "\"" & file.replace('/', '\\') & "\""
+    let code = execCmd("cmd.exe /d /s /c \"" & command & " >" & target(outFile) &
+      " 2>" & target(errFile) & "\"")
+  else:
+    let code = execCmd(command & " >" & quoteShell(outFile) & " 2>" & quoteShell(errFile))
   result = (code, readIfThere(outFile), readIfThere(errFile))
 
 proc wantsPrecompiledConfig*(conf: ConfigRef): bool =
