@@ -196,7 +196,9 @@ proc seedsOnlyExportcRoutines*(conf: ConfigRef): bool =
 proc isConcreteRoutine*(s: PSym): bool =
   ## A concrete runtime routine with a body: a proc, func, converter, method or
   ## closure iterator that the backend can generate on its own, whether or not
-  ## anything uses it. The structural half of `isSeedableRoutine`.
+  ## anything uses it. Shared by `isSeedableRoutine` and the routine walk of
+  ## `nim check` (`pipelines.checkLowering`), so that both agree on what a
+  ## routine the backend generates is.
   (s.kind in {skProc, skFunc, skConverter, skMethod} or
    (s.kind == skIterator and s.typ != nil and s.typ.callConv == ccClosure)) and
   s.magic == mNone and
