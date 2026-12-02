@@ -1482,6 +1482,51 @@ proc ownsData(c: var Con; s: var Scope; orig: PNode; flags: set[MoveOrCopyFlag])
   else:
     result = nil
 
+proc isMovableLocation(n: PNode; owner: PSym; viaRef: var bool): bool =
+  ## `n` is a field path into a local, or into the object that a local,
+  ## non-cursor `ref` points to. Destroying another location cannot free it.
+  ## That is not true for other derefs: in `head = move(head.next[])` the
+  ## destination owns the source.
+  case n.kind
+  of nkSym:
+    let s = n.sym
+    result = s.owner == owner and {sfGlobal, sfThread, sfCursor} * s.flags == {} and
+      (s.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(s))
+  of nkDotExpr, nkCheckedFieldExpr:
+    result = isMovableLocation(n[0], owner, viaRef)
+  of nkDerefExpr, nkHiddenDeref:
+    viaRef = true
+    result = n[0].kind == nkSym and n[0].typ.skipTypes(abstractInst).kind == tyRef and
+      isMovableLocation(n[0], owner, viaRef)
+  else:
+    result = false
+
+proc isPlainPath(n: PNode): bool =
+  var n = n
+  while n.kind in {nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref}: n = n[0]
+  result = n.kind == nkSym
+
+proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrCopyFlag]): PNode =
+  ## `dest = move(src)` as `=sink(dest, src); wasMoved(src)`. The default
+  ## lowering moves `src` into a temporary first, a stack copy of the whole
+  ## value. Returns nil when the rewrite is not known to be safe.
+  var viaRef = false
+  if not isMovableLocation(src, c.owner, viaRef) or not canBeMoved(c, dest.typ) or
+      aliases(dest, src) != no or aliases(src, dest) != no:
+    return nil
+  result = newTree(nkStmtList, c.genSink(s, dest, src, flags), c.genWasMoved(src))
+  if viaRef:
+    # `dest` can be `src` itself, as in `x[] = move(y[])` with `x == y`
+    if not isPlainPath(dest): return nil
+    let ptrT = makePtrType(c, src.typ)
+    let boolT = getSysType(c.graph, dest.info, tyBool)
+    let same = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(getSysMagic(c.graph, dest.info, "==", mEqRef)),
+      newTreeIT(nkAddr, dest.info, ptrT, dest), newTreeIT(nkAddr, src.info, ptrT, src))
+    let notSame = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(createMagic(c.graph, c.idgen, "not", mNot)), same)
+    result = newTree(nkIfStmt, newTree(nkElifBranch, notSame, result))
+
 proc isOwningRefVar(n: PNode): bool =
   ## `n` is a variable that holds a counted reference of its own: the object
   ## it points to stays alive while the destination is destroyed (bug #26850).
@@ -1514,6 +1559,11 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
     let ri2 = if ri.kind == nkWhen: ri[1][0] else: ri
     case ri2.kind
     of nkCallKinds:
+      if ri2.len == 2 and ri2[0].kind == nkSym and ri2[0].sym.magic == mMove and
+          IsDecl notin flags and isEnsureMove == 0:
+        let src = if ri2[1].kind in {nkHiddenAddr, nkAddr}: ri2[1][0] else: ri2[1]
+        result = genMoveOutOf(c, s, dest, src, flags)
+        if result != nil: return
       result = c.genSink(s, dest, p(ri, c, s, consumed), flags)
     of nkBracketExpr:
       if isFullyUnpackedTuple(ri[0]):
