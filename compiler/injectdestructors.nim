@@ -310,10 +310,12 @@ proc genDestroy(c: var Con; dest: PNode): PNode =
 
 proc canBeMoved(c: Con; t: PType): bool {.inline.} =
   let t = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  # `findOp` also consults the canonical type: an instance like `Box[seq[int]]`
+  # created by a generic instantiation may not carry the hooks itself (#26821).
   if optOwnedRefs in c.graph.config.globalOptions:
-    result = t.kind != tyRef and getAttachedOp(c.graph, t, attachedSink) != nil
+    result = t.kind != tyRef and findOp(c, t, attachedSink) != nil
   else:
-    result = getAttachedOp(c.graph, t, attachedSink) != nil
+    result = findOp(c, t, attachedSink) != nil
 
 proc isNoInit(dest: PNode): bool {.inline.} =
   result = dest.kind == nkSym and sfNoInit in dest.sym.flags
@@ -980,14 +982,22 @@ const
   exprBranchKinds = {nkStmtListExpr, nkBlockExpr, nkIfExpr, nkCaseStmt,
                      nkTryStmt, nkPragmaBlock}
 
-proc usesSym(n: PNode; s: PSym): bool =
+proc readsSym(n: PNode; s: PSym): bool =
+  ## Whether `n` might read `s`.
   case n.kind
   of nkSym: result = n.sym == s
   of nkNone..pred(nkSym), succ(nkSym)..nkNilLit, nkTypeOfExpr: result = false
+  of nkAsgn, nkFastAsgn, nkSinkAsgn:
+    if n[0].kind == nkSym and n[0].sym == s:
+      # `s = x` replaces `s` as a whole, it does not read it. Typical case:
+      # `return result = x` in a branch (bugs #26821, #26836).
+      result = readsSym(n[1], s)
+    else:
+      result = readsSym(n[0], s) or readsSym(n[1], s)
   else:
     result = false
     for child in n:
-      if usesSym(child, s): return true
+      if readsSym(child, s): return true
 
 proc aliasesTarget(dest, ri: PNode): bool =
   ## Whether ``ri`` might read the location ``dest``. If so, the assignment
@@ -1001,7 +1011,7 @@ proc aliasesTarget(dest, ri: PNode): bool =
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
       root = root[1]
     else: break
-  result = root.kind != nkSym or usesSym(ri, root.sym)
+  result = root.kind != nkSym or readsSym(ri, root.sym)
 
 proc distributeAsgn(asgnKind: TNodeKind; dest, ri: PNode; c: var Con; s: var Scope): PNode =
   ## Distributes an assignment ``dest = ri`` into the leaf expressions of
