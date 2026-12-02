@@ -14,7 +14,11 @@ type Run = tuple[stdout, stderr: string, code: int]
 proc run(args: seq[string]; input = ""; cwd = proj): Run =
   let errFile = dir / "stderr.txt"
   removeFile errFile
-  let cmd = quoteShellCommand(@[nim] & args) & " 2>" & quoteShell(errFile)
+  var cmd = quoteShellCommand(@[nim] & args) & " 2>" & quoteShell(errFile)
+  when defined(windows):
+    # no shell on this path (CreateProcess): without `cmd` the redirection
+    # would be an argument of nim
+    cmd = "cmd.exe /d /s /c \"" & cmd & "\""
   let (output, code) = execCmdEx(cmd, workingDir = cwd, input = input,
                                  options = {poUsePath})
   result = (output, (if fileExists(errFile): readFile(errFile) else: ""), code)
