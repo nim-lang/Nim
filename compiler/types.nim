@@ -289,7 +289,7 @@ proc searchTypeForAux(t: PType, predicate: TTypePredicate,
     if t.baseClass != nil:
       result = searchTypeForAux(t.baseClass.skipTypes(skipPtrs), predicate, marker)
     if not result: result = searchTypeNodeForAux(t.n, predicate, marker)
-  of tyGenericInst, tyDistinct, tyAlias, tySink:
+  of tyGenericInst, tyDistinct, tyAlias, tySink, tyInferred:
     result = searchTypeForAux(skipModifier(t), predicate, marker)
   of tyArray, tySet, tyTuple:
     for a in t.kids:
