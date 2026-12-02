@@ -12,6 +12,8 @@ let proj = dir / "proj"
 let cache = dir / "nc"
 let binary = dir / "prog".addFileExt(ExeExt)
 proc slashed(path: string): string = path.replace("\\", "/")
+# `echo` is a built-in of cmd, not a program: the commands below run it through cmd on Windows
+const echo7 = when defined(windows): "cmd.exe /d /c echo 7" else: "echo 7"
 var failures: seq[string] = @[]
 proc build(name, expected: string) =
   let args = @[nim, "c", "--hints:off", "--warnings:off", "--skipUserCfg",
@@ -89,9 +91,9 @@ echo cfgValue
   createDir(dir / "sdir")
   build("staticDirExists after a change", "1")
   # a command's output cannot be asked again: never reuse the artifact
-  volatileConfig "gorge", head & "switch(\"define\", \"cfgValue=\" & gorge(\"echo 7\").strip)\n"
-  volatileConfig "staticExec", head & "switch(\"define\", \"cfgValue=\" & staticExec(\"echo 7\").strip)\n"
-  volatileConfig "gorgeEx", head & "switch(\"define\", \"cfgValue=\" & gorgeEx(\"echo 7\").output.strip)\n"
+  volatileConfig "gorge", head & "switch(\"define\", \"cfgValue=\" & gorge(\"" & echo7 & "\").strip)\n"
+  volatileConfig "staticExec", head & "switch(\"define\", \"cfgValue=\" & staticExec(\"" & echo7 & "\").strip)\n"
+  volatileConfig "gorgeEx", head & "switch(\"define\", \"cfgValue=\" & gorgeEx(\"" & echo7 & "\").output.strip)\n"
   volatileConfig "staticWalkDir", "import std/staticos\nconst n = staticWalkDir(\"" & slashed(dir) & "\", true).len\nswitch(\"define\", \"cfgValue=7\")\ndiscard n\n"
   volatileConfig "envPairs", "import std/envvars\nvar n = 0\nfor k, v in envPairs(): inc n\nswitch(\"define\", \"cfgValue=7\")\ndiscard n\n"
   # a file the config writes

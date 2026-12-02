@@ -8,6 +8,8 @@ discard """
 # stderr, same exit code.
 import std/[assertions, os, osproc, strutils, tempfiles]
 const nim = getCurrentCompilerExe()
+# `echo` is a built-in of cmd, not a program: the config runs it through cmd on Windows
+const execEcho = when defined(windows): "cmd.exe /d /c echo exec-marker" else: "echo exec-marker"
 let dir = createTempDir("nim_precompiled_fallback_", "")
 let proj = dir / "proj"
 type Run = tuple[stdout, stderr: string, code: int]
@@ -40,7 +42,7 @@ try:
   # a config that prints, runs a command and then fails: the error, its
   # position and the exit code are the plain load's, and what the config did
   # happens once, in the same order
-  config "echo \"config-echo\"\nexec \"echo exec-marker\"\nraise newException(ValueError, \"config failed\")\n"
+  config "echo \"config-echo\"\nexec \"" & execEcho & "\"\nraise newException(ValueError, \"config failed\")\n"
   let failing = both(@["c", "--out:" & dir / "prog", "main.nim"])
   same "failing config", failing
   doAssert failing.on.code != 0, failing.on.stderr
