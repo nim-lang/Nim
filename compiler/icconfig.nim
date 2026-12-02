@@ -261,12 +261,15 @@ proc probeChanged(kind, key, val: string): bool =
   of "hash": result = fileHash(key) != val
   else: result = true # "volatile" and anything unknown: cannot be vouched for
 
-proc sourcesChanged*(configFile: string): bool =
+proc checkArtifact(configFile: string; changesProcess: var bool): bool =
   ## True when the precompiled config at `configFile` is missing, malformed,
   ## written by an incompatible version, or any recorded config *source* file is
   ## newer than it (or has vanished) — i.e. the artifact must be regenerated.
   ## Mirrors nifler's `sourcesChanged`: the source list lives inside the artifact
   ## so this needs no out-of-band knowledge of which `nim.cfg`s were read.
+  ## `changesProcess` is set when the config script changed the process
+  ## ("process" probe: working directory, environment), which a replay cannot
+  ## do for the process that replays it.
   if not fileExists(configFile): return true
   let modtime = getLastModificationTime(configFile)
   var pool = newPool()
@@ -302,8 +305,10 @@ proc sourcesChanged*(configFile: string): bool =
               inc c
             else:
               skip c
-          if parts.len == 3 and probeChanged(parts[0], parts[1], parts[2]):
-            depsChanged = true
+          if parts.len == 3:
+            if parts[0] == "process": changesProcess = true
+            if probeChanged(parts[0], parts[1], parts[2]):
+              depsChanged = true
         else:
           skip c
     elif c.kind == TagLit and c.cursorTagId == sourcesTag:
@@ -328,6 +333,10 @@ proc sourcesChanged*(configFile: string): bool =
       skip c
   endRead(c)
   result = depsChanged or version != IcConfigVersion
+
+proc sourcesChanged*(configFile: string): bool =
+  var changesProcess = false
+  result = checkArtifact(configFile, changesProcess)
 
 proc produceIcConfig*(conf: ConfigRef) =
   ## The `cmdIcConfig` command. By the time it runs, the normal pipeline has
@@ -485,6 +494,7 @@ proc ensureIcConfig*(conf: ConfigRef) =
     for a in spawnArgs.mitems:
       if a == "--icConfigOut:" & outPath: a = "--icConfigOut:" & tmpPath
     var printed = false
+    var changesProcess = false
     if isIc:
       let p = startProcess(getAppFilename(), args = spawnArgs,
                            options = {poStdErrToStdOut})
@@ -503,19 +513,29 @@ proc ensureIcConfig*(conf: ConfigRef) =
       # stop with its exit code on failure: loading the config again would run
       # its side effects a second time.
       let produced = runProducer(spawnArgs, tmpPath)
-      if produced.stdout.len > 0: stdout.write produced.stdout
-      if produced.stderr.len > 0: stderr.write produced.stderr
-      flushFile(stdout)
-      flushFile(stderr)
-      if produced.code != 0:
-        removeFile(tmpPath)
-        quit(produced.code)
-      if not fileExists(tmpPath):
-        rawMessage(conf, errGenerated, "the precompiled config producer wrote no artifact")
-        return
-      # A config that printed something has an effect a replay would not
-      # repeat: the artifact serves this run only (no `.args` stamp to match).
-      printed = produced.stdout.len > 0 or produced.stderr.len > 0
+      if produced.code == 0 and fileExists(tmpPath):
+        discard checkArtifact(tmpPath, changesProcess)
+      if changesProcess:
+        # The config changed this process's working directory or environment
+        # (`cd`, `putEnv`): only a run of the config in the process itself
+        # does that, so it is loaded the plain way below, which prints again
+        # what the producer printed. The artifact is stored like any other, but
+        # never stamped, and its "process" probe makes every later run stale.
+        printed = true
+      else:
+        if produced.stdout.len > 0: stdout.write produced.stdout
+        if produced.stderr.len > 0: stderr.write produced.stderr
+        flushFile(stdout)
+        flushFile(stderr)
+        if produced.code != 0:
+          removeFile(tmpPath)
+          quit(produced.code)
+        if not fileExists(tmpPath):
+          rawMessage(conf, errGenerated, "the precompiled config producer wrote no artifact")
+          return
+        # A config that printed something has an effect a replay would not
+        # repeat: the artifact serves this run only (no `.args` stamp to match).
+        printed = produced.stdout.len > 0 or produced.stderr.len > 0
     proc publish() =
       moveFile(tmpPath, outPath)
       if printed: removeFile(argsPath)
@@ -530,5 +550,8 @@ proc ensureIcConfig*(conf: ConfigRef) =
         removeFile(tmpPath)
         rawMessage(conf, hintUser, "precompiled config not used: cannot store it in '" &
           cacheDir & "': " & getCurrentExceptionMsg().replace('\n', ' '))
+        return
+      if changesProcess:
+        rawMessage(conf, hintUser, "precompiled config not used: a config script changes the working directory or the environment")
         return
   conf.icPreparsedConfig = outPath

@@ -49,6 +49,13 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
     # artifact must never be reused (`icconfig.probeChanged`).
     conf.icConfigProbes.add ("volatile", what, "")
 
+  template processInput(what: string) =
+    # The script changed this process (working directory, environment). A
+    # replay cannot repeat that in the process that replays it, so a command
+    # that precompiles the config loads it the plain way instead
+    # (`icconfig.ensureIcConfig`); `nim ic` treats it as volatile.
+    conf.icConfigProbes.add ("process", what, "")
+
   template cbconf(name, body) {.dirty.} =
     result.registerCallback "stdlib.system." & astToStr(name),
       proc (a: VmArgs) =
@@ -94,7 +101,7 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
     proc (a: VmArgs) = setResult(a, errorMsg)
 
   cbos setCurrentDir:
-    volatileInput "setCurrentDir"
+    processInput "setCurrentDir"
     os.setCurrentDir getString(a, 0)
   cbos getCurrentDir:
     setResult(a, os.getCurrentDir())
@@ -148,10 +155,10 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
     probeEnv(a.getString 0)
     setResult(a, os.existsEnv(a.getString 0))
   cbconf putEnv:
-    volatileInput "putEnv"
+    processInput "putEnv"
     os.putEnv(a.getString 0, a.getString 1)
   cbconf delEnv:
-    volatileInput "delEnv"
+    processInput "delEnv"
     os.delEnv(a.getString 0)
   cbconf dirExists:
     conf.icConfigProbes.add ("dir", a.getString 0,

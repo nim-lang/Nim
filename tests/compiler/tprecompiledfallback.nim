@@ -55,6 +55,14 @@ try:
     doAssert r.code == 0, r.stderr
     doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
 
+  # a config that changes the process (`putEnv`, `cd`) has to run in the process
+  # that compiles: what it set is seen by compile-time code
+  config "putEnv(\"NIM_TPCF_VALUE\", \"7\")\n"
+  writeFile(proj / "env.nim", "import std/envvars\nconst v = getEnv(\"NIM_TPCF_VALUE\")\necho v\n")
+  let changed = both(@["c", "-r", "--out:" & dir / "prog-env", "env.nim"])
+  same "putEnv", changed
+  doAssert changed.on.stdout.strip == "7", $changed
+
   # a nimcache that cannot be created: `nim check` writes nothing there, so the
   # precompiled config must not be what makes it fail. The load is the plain
   # one, and the user is told why the artifact was not used.
