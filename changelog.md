@@ -328,6 +328,16 @@ parameter and result types, not just their source-level shape. Use
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
 
+- `nim c`, `nim cpp`, `nim objc`, `nim js` and `nim check` now replay a
+  precompiled configuration from the nimcache instead of running every
+  `config.nims` through the NimScript VM again: the configuration is evaluated
+  once, in a separate process, and recorded together with what it depended on
+  (config files, files and environment variables it read, the command line, the
+  compiler). A configuration that prints, runs commands or writes files is
+  evaluated on every run, one that changes the working directory or the
+  environment is run by the compiler process itself, as before. Use `--precompiledConfig:off` to load the
+  configuration the old way. See also `nim ic`, which already works this way.
+
 ## Tool changes
 
 - Added `--raw` flag when generating JSON docs to not render markup.

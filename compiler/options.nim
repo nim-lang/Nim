@@ -483,15 +483,22 @@ type
                               # `nim icconfig` process (see `cmdIcConfig`).
     icConfigOut*: string      # under `nim icconfig`: the path to write the
                               # precompiled config artifact to (set via `--o`).
+    icConfigOfPlainCommand*: bool
+                              # `icPreparsedConfig` was produced for the command
+                              # the user typed (`nim c`), not for `nim ic`: if
+                              # config files then turn `--ic:on`, the `nim ic`
+                              # driver needs an artifact of its own kind.
     slurpedFiles*: Table[int32, seq[string]]
                               # under `nim m`: per module (keyed by its
                               # position), the files `staticRead`/`slurp` read
                               # while compiling it. Written to the module's
                               # `.slurps.bif` sidecar so `nim ic` rebuilds the
                               # module when such a file changes (#26614).
-    precompiledConfig*: bool  # `--precompiledConfig:on`: any command (not only the
-                              # `nim ic` driver) loads its configuration through the
-                              # precompiled-config artifact (see `ensureIcConfig`).
+    precompiledConfig*: bool  # `--precompiledConfig:on|off`, default on: the commands
+                              # `icconfig.wantsPrecompiledConfig` accepts (not only
+                              # the `nim ic` driver) load their configuration
+                              # through the precompiled-config artifact (see
+                              # `ensureIcConfig`).
     icConfigProbes*: seq[tuple[kind, key, val: string]]
                               # what the config files/NimScript looked at while
                               # loading: `kind` is "file" (existence, "1"/"0"),
@@ -758,6 +765,7 @@ proc newConfigRef*(): ConfigRef =
     headerFile: "", features: {}, legacyFeatures: {},
     configVars: newStringTable(modeStyleInsensitive),
     symbols: newStringTable(modeStyleInsensitive),
+    precompiledConfig: true,
     packageCache: newPackageCache(),
     searchPaths: @[],
     lazyPaths: @[],

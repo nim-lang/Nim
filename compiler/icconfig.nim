@@ -377,6 +377,20 @@ proc runProducer(args: seq[string]; stem: string): tuple[code: int, stdout, stde
     " >" & quoteShell(outFile) & " 2>" & quoteShell(errFile))
   result = (code, readIfThere(outFile), readIfThere(errFile))
 
+proc wantsPrecompiledConfig*(conf: ConfigRef): bool =
+  ## Whether this process, the one the user started, loads its config through
+  ## the precompiled artifact instead of evaluating it. Only the compile and
+  ## check commands of a project file: the other commands either have nothing to
+  ## precompile (`--version`, `dump`) or run or rewrite the config themselves
+  ## (`nim e`, `--eval`, standard input, a `.nims` project), where the producer
+  ## would run it and the real run would then not.
+  conf.precompiledConfig and conf.icConfigOut.len == 0 and
+    conf.icPreparsedConfig.len == 0 and
+    conf.cmd in {cmdCompileToC, cmdCompileToCpp, cmdCompileToOC, cmdCompileToJS,
+                 cmdCheck} and
+    conf.projectName.len > 0 and not conf.projectIsStdin and
+    not conf.projectIsCmd and not conf.projectFull.string.endsWith(".nims")
+
 proc ensureIcConfig*(conf: ConfigRef) =
   ## Driver-side (`cmdIc`). Make sure an up-to-date precompiled config exists,
   ## (re)producing it in a *separate* process when missing or stale, then point
@@ -554,4 +568,5 @@ proc ensureIcConfig*(conf: ConfigRef) =
       if changesProcess:
         rawMessage(conf, hintUser, "precompiled config not used: a config script changes the working directory or the environment")
         return
+  conf.icConfigOfPlainCommand = not isIc
   conf.icPreparsedConfig = outPath

@@ -29,7 +29,7 @@ import
   pathutils, modulegraphs
 
 from ast2nif import registerNifAstTags
-from icconfig import ensureIcConfig, produceIcConfig
+from icconfig import ensureIcConfig, produceIcConfig, wantsPrecompiledConfig
 
 from std/browsers import openDefaultBrowser
 from nodejs import findNodeJs
@@ -121,8 +121,7 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
   # driver runs on the exact same config its children will. See icconfig.nim.
   when not defined(nimKochBootstrap):
     if conf.cmd in {cmdIc, cmdTrack} or isIcDriver(conf) or
-        (conf.precompiledConfig and conf.icConfigOut.len == 0 and
-         conf.icPreparsedConfig.len == 0):
+        wantsPrecompiledConfig(conf):
       ensureIcConfig(conf)
 
   var graph = newModuleGraph(cache, conf)
