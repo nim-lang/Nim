@@ -310,10 +310,12 @@ proc genDestroy(c: var Con; dest: PNode): PNode =
 
 proc canBeMoved(c: Con; t: PType): bool {.inline.} =
   let t = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  # `findOp` also consults the canonical type: an instance like `Box[seq[int]]`
+  # created by a generic instantiation may not carry the hooks itself (#26821).
   if optOwnedRefs in c.graph.config.globalOptions:
-    result = t.kind != tyRef and getAttachedOp(c.graph, t, attachedSink) != nil
+    result = t.kind != tyRef and findOp(c, t, attachedSink) != nil
   else:
-    result = getAttachedOp(c.graph, t, attachedSink) != nil
+    result = findOp(c, t, attachedSink) != nil
 
 proc isNoInit(dest: PNode): bool {.inline.} =
   result = dest.kind == nkSym and sfNoInit in dest.sym.flags
