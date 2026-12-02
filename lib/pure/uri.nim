@@ -168,16 +168,15 @@ iterator decodeQuery*(data: string, sep = '&'): tuple[key, value: string] =
     assert toSeq(decodeQuery("foo=1;bar=2=3", ';')) == @[("foo", "1"), ("bar", "2=3")]
     assert toSeq(decodeQuery("&a&=b&=&&")) == @[("", ""), ("a", ""), ("", "b"), ("", ""), ("", "")]
 
-  proc parseData(data: string, i: int, field: var string, sep: char): int =
+  proc parseData(data: string, i: int, field: var string, until: set[char]): int =
     result = i
     while result < data.len:
       let c = data[result]
       case c
       of '%': add(field, decodePercent(data, result))
       of '+': add(field, ' ')
-      of '&': break
       else:
-        if c == sep: break
+        if c in until: break
         else: add(field, data[result])
       inc(result)
 
@@ -187,19 +186,19 @@ iterator decodeQuery*(data: string, sep = '&'): tuple[key, value: string] =
   # decode everything in one pass:
   while i < data.len:
     setLen(name, 0) # reuse memory
-    i = parseData(data, i, name, '=')
+    i = parseData(data, i, name, {'=', sep})
     setLen(value, 0) # reuse memory
     if i < data.len and data[i] == '=':
       inc(i) # skip '='
       when defined(nimLegacyParseQueryStrict):
-        i = parseData(data, i, value, '=')
+        i = parseData(data, i, value, {'=', sep})
       else:
-        i = parseData(data, i, value, sep)
+        i = parseData(data, i, value, {sep})
     yield (name, value)
     if i < data.len:
       when defined(nimLegacyParseQueryStrict):
-        if data[i] != '&':
-          uriParseError("'&' expected at index '$#' for '$#'" % [$i, data])
+        if data[i] != sep:
+          uriParseError("'$#' expected at index '$#' for '$#'" % [$sep, $i, data])
       inc(i)
 
 func parseAuthority(authority: string, result: var Uri) =
@@ -353,8 +352,8 @@ func removeDotSegments(path: string): string =
       if i+2 < path.len and path[i+1] == '.' and path[i+2] == '/':
         if collection.len > 0:
           discard collection.pop()
-          i.inc 3
-          continue
+        i.inc 3
+        continue
       elif i + 1 < path.len and path[i+1] == '/':
         i.inc 2
         continue
@@ -487,11 +486,18 @@ func `/`*(x: Uri, path: string): Uri =
 
 func `?`*(u: Uri, query: openArray[(string, string)]): Uri =
   ## Concatenates the query parameters to the specified URI object.
+  ## If the URI already has a query string, the new parameters are appended.
   runnableExamples:
     let foo = parseUri("https://example.com") / "foo" ? {"bar": "qux"}
     assert $foo == "https://example.com/foo?bar=qux"
+    let bar = parseUri("https://example.com/foo?existing=1") ? {"bar": "qux"}
+    assert $bar == "https://example.com/foo?existing=1&bar=qux"
   result = u
-  result.query = encodeQuery(query)
+  let newQuery = encodeQuery(query)
+  if newQuery.len > 0:
+    if result.query.len > 0:
+      result.query.add('&')
+    result.query.add(newQuery)
 
 func `$`*(u: Uri): string =
   ## Returns the string representation of the specified URI object.

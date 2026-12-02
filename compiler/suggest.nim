@@ -833,7 +833,6 @@ proc suggestModuleNames(c: PContext, n: PNode) =
     var suggest = Suggest(
       section: ideSug,
       qualifiedPath: @[path],
-      name: addr path,
       filePath: path,
       line: n.info.line.int,
       column: n.info.col.int,
@@ -844,6 +843,7 @@ proc suggestModuleNames(c: PContext, n: PNode) =
              else: PrefixMatch.None,
       symkind: byte skModule
     )
+    suggest.name = addr suggest.qualifiedPath[0]
     suggestions.add(suggest)
 
   let importCtx = extractImportContextFromAst(n, c.config.m.trackPos.col)
@@ -911,7 +911,7 @@ proc suggestDecl*(c: PContext, n: PNode; s: PSym) =
   defer:
     if attached: dec(c.inTypeContext)
   # If user is typing out an enum field, then don't provide suggestions
-  if s.kind == skEnumField and c.config.cmd == cmdIdeTools and exactEquals(c.config.m.trackPos, n.info):
+  if s.kind == skEnumField and c.config.ideActive and exactEquals(c.config.m.trackPos, n.info):
     suggestQuit()
   suggestExpr(c, n)
 

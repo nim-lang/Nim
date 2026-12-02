@@ -12,7 +12,8 @@
 import
   ast, msgs, options, idents, lookups,
   semdata, modulepaths, sigmatch, lineinfos,
-  modulegraphs, wordrecg
+  modulegraphs, wordrecg, renderer
+from astalgo import enumOrSumTypeEnum
 from std/strutils import `%`, startsWith, replace
 from std/sequtils import addUnique
 import std/[sets, tables, intsets]
@@ -89,8 +90,8 @@ proc rawImportSymbol(c: PContext, s, origin: PSym; importSet: var IntSet) =
   else:
     importSet.incl s.id
   if s.kind == skType:
-    var etyp = s.typ
-    if etyp.kind in {tyBool, tyEnum}:
+    var etyp = enumOrSumTypeEnum(s.typ)
+    if etyp != nil:
       for j in 0..<etyp.n.len:
         var e = etyp.n[j].sym
         if e.kind != skEnumField:
@@ -171,6 +172,7 @@ proc addImport(c: PContext; im: sink ImportedModule) =
         of importSet:
           # merge the import sets:
           c.imports[i].imported.incl im.imported
+          c.imports[i].importedNames.incl im.importedNames
       of importExcept:
         case im.mode
         of importAll:
@@ -199,6 +201,30 @@ template addUnnamedIt(c: PContext, fromMod: PSym; filter: untyped) {.dirty.} =
   for it in mitems c.graph.ifaces[fromMod.position].pureEnums:
     if filter:
       importPureEnumFields(c, it, it.typ)
+
+proc reimportUnnamed*(c: PContext; partners: openArray[PSym]) =
+  ## The modules of a cycle group import each other before they declare
+  ## anything, so the converters, patterns and pure enums that are not
+  ## reachable by name have to be imported again once they exist.
+  for im in c.imports:
+    var isPartner = false
+    for p in partners:
+      if im.m.position == p.position: isPartner = true
+    if isPartner and im.mode != importSet:
+      let iface = addr c.graph.ifaces[im.m.position]
+      for it in iface.converters:
+        if sfExported in it.flags and
+            (im.mode == importAll or it.name.id notin im.exceptSet):
+          addConverter(c, it)
+      for it in iface.patterns:
+        if sfExported in it.flags and
+            (im.mode == importAll or it.name.id notin im.exceptSet):
+          addPattern(c, it)
+      for it in iface.pureEnums:
+        if im.mode == importAll or it.name.id notin im.exceptSet:
+          for field in it.typ.n:
+            if field.kind == nkSym and not strTableContains(c.pureEnumFields, field.sym):
+              importPureEnumField(c, field.sym)
 
 proc importAllSymbolsExcept(c: PContext, fromMod: PSym, exceptSet: IntSet) =
   c.addImport ImportedModule(m: fromMod, mode: importExcept, exceptSet: exceptSet)
@@ -251,8 +277,8 @@ proc importModuleAs(c: PContext; n: PNode, realModule: PSym, importHidden, track
   c.importModuleMap[result.id] = realModule.id
   c.importModuleLookup.mgetOrPut(result.name.id, @[]).addUnique realModule.id
 
-proc transformImportAs(c: PContext; n: PNode): tuple[node: PNode, importHidden: bool] =
-  result = (nil, false)
+proc transformImportAs(c: PContext; n: PNode): tuple[node: PNode, importHidden, cyclic: bool] =
+  result = (nil, false, false)
   var ret = default(typeof(result))
   proc processPragma(n2: PNode): PNode =
     let (result2, kws) = splitPragmas(c, n2)
@@ -260,12 +286,14 @@ proc transformImportAs(c: PContext; n: PNode): tuple[node: PNode, importHidden: 
     for ai in kws:
       case ai
       of wImportHidden: ret.importHidden = true
-      else: globalError(c.config, n.info, "invalid pragma, expected: " & ${wImportHidden})
+      of wCyclic: ret.cyclic = true
+      else: globalError(c.config, n.info, "invalid pragma, expected: " & ${wImportHidden} & " or " & ${wCyclic})
 
   if n.kind == nkInfix and considerQuotedIdent(c, n[0]).s == "as":
     ret.node = newNodeI(nkImportAs, n.info)
     ret.node.add n[1].processPragma
-    ret.node.add n[2]
+    # `import m as alias {.all.}` is `import m {.all.} as alias`:
+    ret.node.add n[2].processPragma
   else:
     ret.node = n.processPragma
   return ret
@@ -274,10 +302,28 @@ proc myImportModule(c: PContext, n: var PNode, importStmtResult: PNode): PSym =
   let transf = transformImportAs(c, n)
   n = transf.node
   let f = checkModuleName(c.config, n)
+  if f != InvalidFileIdx and f == c.module.fileIdx:
+    localError(c.config, n.info, "module '$1' cannot import itself" % c.module.name.s)
+    return nil
+  if f != InvalidFileIdx and transf.cyclic and c.graph.getModule(f) == nil and
+      not c.graph.loadsFromNif(f):
+    # the cycle group is formed before sem runs (see `pipelines.cyclicImportTargets`),
+    # so this import was not visible to it:
+    localError(c.config, n.info, "'.cyclic' imports must be unconditional top-level statements")
   if f != InvalidFileIdx:
     addImportFileDep(c, f)
     let L = c.graph.importStack.len
-    let recursion = c.graph.importStack.find(f)
+    var recursion = c.graph.importStack.find(f)
+    var viaGroup = false
+    if recursion < 0 and f in c.graph.cycleGroups:
+      # all modules of a cycle group are checked together, but only the one
+      # whose phase is running is on the import stack: an import of another
+      # module of a group that is being checked is a recursion too.
+      for i in 0..<L:
+        if c.graph.inSameCycleGroup(c.graph.importStack[i], f):
+          recursion = i
+          viaGroup = true
+          break
     c.graph.importStack.add f
     #echo "adding ", toFullPath(f), " at ", L+1
     if recursion >= 0:
@@ -286,10 +332,30 @@ proc myImportModule(c: PContext, n: var PNode, importStmtResult: PNode): PSym =
         if i > recursion: err.add "\n"
         err.add toFullPath(c.config, c.graph.importStack[i]) & " imports " &
                 toFullPath(c.config, c.graph.importStack[i+1])
-      c.recursiveDep = err
+      if viaGroup:
+        err.add "\n" & toFullPath(c.config, f) & " and " &
+          toFullPath(c.config, c.graph.importStack[recursion]) &
+          " belong to the same cycle group"
+      if not transf.cyclic:
+        c.recursiveDep = err
+      if c.graph.inSameCycleGroup(c.module.fileIdx, f):
+        discard "the cycle is declared by the other side"
+      elif transf.cyclic:
+        # `f` was entered by a plain import and is being checked already, so
+        # it cannot join a cycle group anymore:
+        localError(c.config, n.info, "'.cyclic' import of a module that imports this " &
+          "module without '.cyclic'; annotate that import with '{.cyclic.}' too:\n" & err)
+      else:
+        message(c.config, n.info, warnImplicitCyclicImport,
+          "import cycle without '.cyclic'; this is deprecated, annotate the " &
+          "imports on both sides of the cycle, like 'import " &
+          n.renderTree & " {.cyclic.}':\n" & err)
 
     let trackUnusedImport = warnUnusedImportX in c.config.notes
     discard pushOptionEntry(c)
+    # the imported module starts with the options this module started with,
+    # not with the ones a `{.push.}` around the import set (bug #26431):
+    c.config.options = c.optionStack[0].options
     let realModule = c.graph.importModuleCallback(c.graph, c.module, f)
     result = importModuleAs(c, n, realModule, transf.importHidden, trackUnusedImport)
     popOptionEntry(c)
@@ -314,6 +380,9 @@ proc myImportModule(c: PContext, n: var PNode, importStmtResult: PNode): PSym =
         suggestMod(n[0], realModule)
       elif n.kind == nkInfix:
         suggestMod(n[2], s)
+      elif n.kind == nkPrefix:
+        # `./foo`, `../foo` and the expanded `./[foo, bar]` form (bug #26307)
+        suggestMod(n[1], s)
       else:
         suggestSym(c.graph, n.info, s, c.graph.usageSym, false)
     suggestMod(n, result)
@@ -375,11 +444,44 @@ proc evalFrom*(c: PContext, n: PNode): PNode =
     addDecl(c, m)               # add symbol to symbol table of module
 
     var im = ImportedModule(m: m, mode: importSet, imported: initIntSet())
-    for i in 1..<n.len:
-      if n[i].kind != nkNilLit:
-        importSymbol(c, n[i], m, im.imported)
+    var isPartner = false
+    for p in c.cyclePartners:
+      if p.module.position == m.position: isPartner = true
+    if isPartner:
+      # a module of the cycle group: it has not declared anything yet, so the
+      # names are imported as names; `resolveCycleFromImports` imports the
+      # symbols once they exist.
+      im.importedNames = initIntSet()
+      for i in 1..<n.len:
+        if n[i].kind != nkNilLit:
+          let (x, kws) = splitPragmas(c, n[i])
+          if kws.len > 0:
+            globalError(c.config, x.info, "unexpected pragma")
+          im.importedNames.incl considerQuotedIdent(c, x).id
+      c.cycleFromImports.add n
+    else:
+      for i in 1..<n.len:
+        if n[i].kind != nkNilLit:
+          importSymbol(c, n[i], m, im.imported)
     c.addImport im
     afterImport(c, m)
+
+proc resolveCycleFromImports*(c: PContext; final: bool) =
+  ## Imports the symbols of the `from m {.cyclic.} import x` statements whose
+  ## module `m` belongs to the cycle group, after `m` declared its types and
+  ## again after its leading declarations: this imports the fields of enums
+  ## and registers converters. `final` reports names that do not exist.
+  for n in c.cycleFromImports:
+    let m = n[0].sym
+    var idx = -1
+    for i in 0..high(c.imports):
+      if c.imports[i].m == m and c.imports[i].mode == importSet: idx = i
+    if idx < 0: continue
+    for i in 1..<n.len:
+      if n[i].kind != nkNilLit:
+        let (x, _) = splitPragmas(c, n[i])
+        if final or someSym(c.graph, m, considerQuotedIdent(c, x)) != nil:
+          importSymbol(c, x, m, c.imports[idx].imported)
 
 proc evalImportExcept*(c: PContext, n: PNode): PNode =
   result = newNodeI(nkImportStmt, n.info)

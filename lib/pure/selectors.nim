@@ -19,7 +19,7 @@
 ## and user events.
 ##
 ## Fully supported OS: MacOSX, FreeBSD, OpenBSD, NetBSD, Linux (except
-## for Android).
+## for Android), illumos.
 ##
 ## Partially supported OS: Windows (only sockets and user events),
 ## Solaris (files, sockets, handles and user events).
@@ -28,6 +28,9 @@
 ## By default, the implementation is chosen based on the target
 ## platform; you can pass `-d:nimIoselector=value` to override it.
 ## Accepted values are "epoll", "kqueue", "poll", and "select".
+## illumos defaults to native epoll emulation; Solaris defaults to poll.
+## The poll and select backends do not support timer, signal, or process
+## notifications, regardless of the target platform.
 ##
 ## TODO: `/dev/poll`, `event ports` and filesystem events.
 
@@ -38,13 +41,17 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 const hasThreadSupport = compileOption("threads") and defined(threadsafe)
+const nimIoselector {.strdefine.} = ""
 
-const ioselSupportedPlatform* = defined(macosx) or defined(freebsd) or
-                                defined(netbsd) or defined(openbsd) or
-                                defined(dragonfly) or defined(nuttx) or
-                                (defined(linux) and not defined(android) and not defined(emscripten))
-  ## This constant is used to determine whether the destination platform is
-  ## fully supported by `ioselectors` module.
+const ioselSupportedPlatform* =
+  nimIoselector in ["", "epoll", "kqueue"] and
+  (defined(macosx) or defined(freebsd) or defined(netbsd) or
+   defined(openbsd) or defined(dragonfly) or defined(nuttx) or
+   defined(illumos) or
+   (defined(linux) and not defined(android) and not defined(emscripten)))
+  ## Whether the destination platform and selected backend provide full
+  ## selector support. Explicit poll or select overrides disable timer,
+  ## signal, and process notifications even on otherwise supported platforms.
 
 const bsdPlatform = defined(macosx) or defined(freebsd) or
                     defined(netbsd) or defined(openbsd) or
@@ -330,11 +337,11 @@ else:
     doAssert(timeout >= -1, "Cannot select with a negative value, got: " & $timeout)
 
   when defined(linux) or defined(windows) or defined(macosx) or defined(bsd) or
-       defined(solaris) or defined(zephyr) or defined(freertos) or defined(nuttx) or defined(haiku):
+       defined(sunos) or defined(zephyr) or defined(freertos) or defined(nuttx) or defined(haiku):
     template maxDescriptors*(): int =
       ## Returns the maximum number of active file descriptors for the current
       ## process. This involves a system call. For now `maxDescriptors` is
-      ## supported on the following OSes: Windows, Linux, OSX, BSD, Solaris.
+      ## supported on the following OSes: Windows, Linux, OSX, BSD, Solaris, illumos.
       when defined(windows):
         16_700_000
       elif defined(zephyr) or defined(freertos):
@@ -345,8 +352,6 @@ else:
         if res >= 0:
           res = int(fdLim.rlim_cur) - 1
         res
-
-  const nimIoselector {.strdefine.} = ""
 
   when nimIoselector != "":
     when nimIoselector == "epoll":
@@ -365,8 +370,10 @@ else:
     include ioselects/ioselectors_kqueue
   elif defined(windows):
     include ioselects/ioselectors_select
+  elif defined(illumos):
+    include ioselects/ioselectors_epoll
   elif defined(solaris):
-    include ioselects/ioselectors_poll # need to replace it with event ports
+    include ioselects/ioselectors_poll # TODO: use event ports
   elif defined(genode):
     include ioselects/ioselectors_select # TODO: use the native VFS layer
   elif defined(nintendoswitch):

@@ -16,7 +16,7 @@ const
 
 type
   DIR* {.importc: "DIR", header: "<dirent.h>",
-          incompleteStruct.} = object
+          incompleteStruct, byref.} = object
     ## A type representing a directory stream.
 
 type
@@ -371,7 +371,7 @@ when hasSpawnH:
                                  header: "<spawn.h>", final, pure.} = object
 
 
-when not defined(macos) and not defined(macosx): # freebsd
+when not (defined(macos) or defined(macosx) or defined(openbsd)):
   type
     Mqd* {.importc: "mqd_t", header: "<mqueue.h>", final, pure.} = object
     MqAttr* {.importc: "struct mq_attr",
@@ -572,7 +572,7 @@ when defined(macosx):
     MSG_NOSIGNAL* = 0'i32
   var
     SO_NOSIGPIPE* {.importc, header: "<sys/socket.h>".}: cint
-elif defined(solaris):
+elif defined(sunos):
   # Solaris doesn't have MSG_NOSIGNAL
   const
     MSG_NOSIGNAL* = 0'i32

@@ -606,6 +606,9 @@ proc handleHexChar(L: var Lexer, xi: var int; position: range[0..4]) =
     if position <= 1: invalid()
     # do not progress the bufpos here.
     if position == 0: inc(L.bufpos)
+  of nimlexbase.EndOfFile, CR, LF:
+    # never step over the end of the buffer or a line end:
+    invalid()
   else:
     invalid()
     # Need to progress for `nim check`
@@ -709,14 +712,24 @@ proc getEscapedChar(L: var Lexer, tok: var Token) =
     if L.buf[L.bufpos] == '{':
       inc(L.bufpos)
       var start = L.bufpos
-      while L.buf[L.bufpos] != '}':
+      # stop at anything that cannot belong to the escape so that an
+      # unterminated `\u{` never runs past the end of the buffer:
+      while L.buf[L.bufpos] notin {'}', '"', '\'', CR, LF, nimlexbase.EndOfFile}:
         handleHexChar(L, xi, 0)
-      if start == L.bufpos:
+        # saturate so that long digit sequences cannot wrap around:
+        if xi > 0x10FFFF: xi = 0x110000
+      let stop = L.bufpos
+      if start == stop:
         lexMessage(L, errGenerated,
           "Unicode codepoint cannot be empty")
-      inc(L.bufpos)
+      if L.buf[L.bufpos] == '}':
+        inc(L.bufpos)
+      else:
+        lexMessage(L, errGenerated,
+          "missing closing '}' for Unicode escape sequence")
       if xi > 0x10FFFF:
-        let hex = ($L.buf)[start..L.bufpos-2]
+        var hex = newStringOfCap(stop - start)
+        for i in start..<stop: hex.add L.buf[i]
         lexMessage(L, errGenerated,
           "Unicode codepoint must be lower than 0x10FFFF, but was: " & hex)
     else:
@@ -735,17 +748,11 @@ proc getEscapedChar(L: var Lexer, tok: var Token) =
   else: lexMessage(L, errGenerated, "invalid character constant")
 
 proc handleCRLF(L: var Lexer, pos: int): int =
-  template registerLine =
-    let col = L.getColNumber(pos)
-
-  case L.buf[pos]
-  of CR:
-    registerLine()
-    result = nimlexbase.handleCR(L, pos)
-  of LF:
-    registerLine()
-    result = nimlexbase.handleLF(L, pos)
-  else: result = pos
+  result =
+    case L.buf[pos]
+    of CR: nimlexbase.handleCR(L, pos)
+    of LF: nimlexbase.handleLF(L, pos)
+    else: pos
 
 type
   StringMode = enum
@@ -845,8 +852,8 @@ proc getCharacter(L: var Lexer; tok: var Token) =
 
 const
   UnicodeOperatorStartChars = {'\226', '\194', '\195'}
-    # the allowed unicode characters ("∙ ∘ × ★ ⊗ ⊘ ⊙ ⊛ ⊠ ⊡ ∩ ∧ ⊓ ± ⊕ ⊖ ⊞ ⊟ ∪ ∨ ⊔")
-    # all start with one of these.
+    # the allowed unicode characters ("∙ ∘ × ★ ☆ ⊗ ⊘ ⊙ ⊛ ⊠ ⊡ ∩ ∧ ⊓ ⟑ ⟇ ⩓ ⩔ ■ □
+    # ± ⊕ ⊖ ⊞ ⊟ ∪ ∨ ⊔") all start with one of these.
 
 type
   UnicodeOprPred = enum
@@ -878,7 +885,18 @@ proc unicodeOprLen(buf: cstring; pos: int): (int8, UnicodeOprPred) =
       elif buf[pos+2] == '\159': result = 3.a # ⊟
       elif buf[pos+2] == '\160': result = 3.m # ⊠
       elif buf[pos+2] == '\161': result = 3.m # ⊡
-    elif buf[pos+1] == '\152' and buf[pos+2] == '\133': result = 3.m # ★
+    elif buf[pos+1] == '\150':
+      if buf[pos+2] == '\160': result = 3.m # ■
+      elif buf[pos+2] == '\161': result = 3.m # □
+    elif buf[pos+1] == '\152':
+      if buf[pos+2] == '\133': result = 3.m # ★
+      elif buf[pos+2] == '\134': result = 3.m # ☆
+    elif buf[pos+1] == '\159':
+      if buf[pos+2] == '\135': result = 3.m # ⟇
+      elif buf[pos+2] == '\145': result = 3.m # ⟑
+    elif buf[pos+1] == '\169':
+      if buf[pos+2] == '\147': result = 3.m # ⩓
+      elif buf[pos+2] == '\148': result = 3.m # ⩔
   of '\194':
     if buf[pos+1] == '\177': result = 2.a # ±
   of '\195':

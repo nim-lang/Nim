@@ -13,7 +13,14 @@
 
 template isLiteral(s): bool = (s.p == nil) or (s.p.cap and strlitFlag) == strlitFlag
 
-template contentSize(cap): int = cap + 1 + sizeof(NimStrPayloadBase)
+proc contentSize(cap: int): int {.inline.} =
+  ## `cap + 1 + sizeof(NimStrPayloadBase)`; checked even under
+  ## `--overflowChecks:off` as a wrapped around result means a too small
+  ## block that is then written to. Callers must not compute `cap` with
+  ## wrapping arithmetic: signed overflow is undefined behavior in C.
+  if cap < 0 or cap > high(int) - 1 - sizeof(NimStrPayloadBase):
+    nimSizeOverflow()
+  result = cap + 1 + sizeof(NimStrPayloadBase)
 
 template frees(s) =
   if not isLiteral(s):
@@ -49,22 +56,21 @@ template reallocPayload0(p: pointer; oldLen, newLen: int): ptr NimStrPayload =
 proc resize(old: int): int {.inline.} =
   if old <= 0: result = 4
   elif old <= high(int16): result = old * 2
+  elif old > high(int) - old div 2: result = high(int) # saturate; the size check reports it
   else: result = old div 2 + old # for large arrays * 3/2 is better
 
 proc prepareAdd(s: var NimStringV2; addLen: int) {.compilerRtl.} =
-  let newLen = s.len + addLen
+  var newLen: int
+  if nimAddInt(s.len, addLen, addr newLen): nimSizeOverflow()
   if isLiteral(s):
     let oldP = s.p
     # can't mutate a literal, so we need a fresh copy here:
     s.p = allocPayload(newLen)
     s.p.cap = newLen
     if s.len > 0:
-      # we are about to append, so there is no need to copy the \0 terminator:
       copyMem(unsafeAddr s.p.data[0], unsafeAddr oldP.data[0], min(s.len, newLen))
-    elif oldP == nil:
-      # In the case of `newString(0) & ""`, since `src.len == 0`, `appendString`
-      # will not set the `\0` terminator, so we set it here.
-      s.p.data[0] = '\0'
+    # An empty append does not write a terminator in `appendString`.
+    s.p.data[s.len] = '\0'
   else:
     let oldCap = s.p.cap and not strlitFlag
     if newLen > oldCap:
@@ -260,5 +266,15 @@ template readRawData*(s: string; start = 0): ptr UncheckedArray[char] =
   ## Returns a pointer to `s[start]` for read-only raw access.
   ## Template ensures no copy of `s`; ptr is valid while `s` is alive.
   rawDataImpl(cast[ptr NimStringV2](unsafeAddr s), start)
+
+template readRawDataStable*(s: var string; start = 0): ptr UncheckedArray[char] =
+  ## Like `readRawData`, but the returned pointer additionally survives moves and
+  ## copies of `s` (while `s` stays alive and is not reassigned). For this string
+  ## implementation the char data already lives in a heap payload at an address
+  ## independent of the `string` value itself, so no promotion is needed and this
+  ## is identical to `readRawData`. Takes `s` by `var` to match the `--strings:sso`
+  ## version (which promotes a small inline string to the heap), so code written
+  ## against `readRawDataStable` compiles unchanged under either implementation.
+  rawDataImpl(cast[ptr NimStringV2](addr s), start)
 
 {.pop.}

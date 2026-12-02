@@ -22,7 +22,7 @@ import std / tables
 
 import
   options, ast, astalgo, trees, msgs,
-  idents, renderer, types, semfold, magicsys, cgmeth,
+  idents, renderer, types, semfold, magicsys, cgmeth, parampatterns,
   lowerings, liftlocals,
   modulegraphs, lineinfos
 
@@ -59,6 +59,7 @@ type
     flags: TransformFlags
     graph: ModuleGraph
     idgen: IdGenerator
+    callee: PNode # the callee being transformed, see `methodAsValue`
 
 proc newTransNode(a: PNode): PNode {.inline.} =
   result = shallowCopy(a)
@@ -90,11 +91,21 @@ proc getCurrOwner(c: PTransf): PSym =
   if c.transCon != nil: result = c.transCon.owner
   else: result = c.module
 
+proc freshOwnedSym(c: PTransf; s, owner: PSym): PNode =
+  # We need to copy the symbol here because we might need to change its owner and
+  # we don't want to mess with the original symbol which might be used in other places.
+  # This can happen for example for iterators which are transformed multiple times when
+  # they are used in different contexts.
+  var fresh = copySym(s, c.idgen)
+  if fresh.kind notin routineKinds:
+    incl(fresh.flagsImpl, sfFromGeneric)
+  setOwner(fresh, owner)
+  result = newSymNode(fresh)
+
 proc newTemp(c: PTransf, typ: PType, info: TLineInfo): PNode =
   let r = newSym(skTemp, getIdent(c.graph.cache, genPrefix), c.idgen, getCurrOwner(c), info)
   r.typ = typ #skipTypes(typ, {tyGenericInst, tyAlias, tySink})
   incl(r.flagsImpl, sfFromGeneric)
-  let owner = getCurrOwner(c)
   result = newSymNode(r)
 
 proc transform(c: PTransf, n: PNode, noConstFold = false): PNode
@@ -136,8 +147,21 @@ proc resolveBorrowedRoutineSym(c: PTransf; s: PSym; info: TLineInfo): PSym =
     result = nil
     internalError(c.graph.config, info, "wrong AST for borrowed symbol")
 
+proc methodAsValue(c: PTransf, n: PNode): PNode =
+  ## A base method that is not called but used as a proc value must
+  ## dispatch too (#4320); calls are handled by `methodCall`.
+  result = nil
+  let s = n.sym
+  if n != c.callee and sfDispatcher notin s.flags:
+    let disp = getDispatcher(s)
+    if disp != nil and sameType(disp.typ, s.typ):
+      result = newSymNode(disp, n.info)
+
 proc transformSymAux(c: PTransf, n: PNode): PNode =
   let s = n.sym
+  if s.kind == skMethod:
+    let disp = methodAsValue(c, n)
+    if disp != nil: return disp
   if s.typ != nil and s.typ.callConv == ccClosure:
     if s.kind in routineKinds:
       discard transformBody(c.graph, c.idgen, s, {useCache}+c.flags)
@@ -185,11 +209,39 @@ proc transformSym(c: PTransf, n: PNode): PNode =
   result = transformSymAux(c, n)
 
 proc freshVar(c: PTransf; v: PSym): PNode =
-  let owner = getCurrOwner(c)
-  var newVar = copySym(v, c.idgen)
-  incl(newVar.flagsImpl, sfFromGeneric)
-  setOwner(newVar, owner)
-  result = newSymNode(newVar)
+  result = freshOwnedSym(c, v, getCurrOwner(c))
+
+proc introduceNewRoutineHeaderSyms(c: PTransf; n: PNode; oldOwner, newOwner: PSym) =
+  # We need to introduce new symbols for the parameters and result of a routine when
+  # we copy it for inlining or closure generation.
+  # Otherwise, we would have multiple nodes referring to the same parameter symbols which
+  # can lead to problems when we need to change the owner of these symbols.
+  case n.kind
+  of nkSym:
+    if n.sym.owner == oldOwner:
+      c.transCon.mapping[n.sym.itemId] = freshOwnedSym(c, n.sym, newOwner)
+  of nkEmpty..pred(nkSym), succ(nkSym)..nkNilLit:
+    discard
+  else:
+    for i in 0..<n.len:
+      introduceNewRoutineHeaderSyms(c, n[i], oldOwner, newOwner)
+
+proc copyRoutineTypeHeader(c: PTransf; oldProc, newProc: PSym) =
+  # We need to copy the routine type header to ensure that
+  # modifications to the newProc do not affect the oldProc.
+  if oldProc.typ != nil and oldProc.typ.kind == tyProc and oldProc.typ.n != nil:
+    newProc.typ = copyType(oldProc.typ, c.idgen, newProc)
+    newProc.typ.n = newNodeI(oldProc.typ.n.kind, oldProc.typ.n.info)
+    if oldProc.typ.n.len > 0:
+      newProc.typ.n.add copyTree(oldProc.typ.n[0])
+      for i in 1..<oldProc.typ.n.len:
+        let oldParam = oldProc.typ.n[i].sym
+        var newParam = getOrDefault(c.transCon.mapping, oldParam.itemId)
+        if newParam == nil:
+          newParam = freshOwnedSym(c, oldParam, newProc)
+          c.transCon.mapping[oldParam.itemId] = newParam
+        doAssert newParam.kind == nkSym
+        newProc.typ.addParam newParam.sym
 
 proc transformVarSection(c: PTransf, v: PNode): PNode =
   result = newTransNode(v)
@@ -334,15 +386,27 @@ proc introduceNewLocalVars(c: PTransf, n: PNode): PNode =
     # (bug #2604). We need to patch this environment here too:
     let a = n[1]
     if a.kind == nkSym:
-      n[1] = transformSymAux(c, a)
-    return n
+      # do not patch `n` in place: the loop body that contains it is
+      # duplicated for every `yield` of an inline iterator (#6269)
+      result = newTransNode(n)
+      result[0] = n[0]
+      result[1] = transformSymAux(c, a)
+    else:
+      result = n
   of nkLambdaKinds, nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef: # todo optimize nosideeffects?
     result = newTransNode(n)
-    let x = newSymNode(copySym(n[namePos].sym, c.idgen))
-    c.transCon.mapping[n[namePos].sym.itemId] = x
+    let oldProc = n[namePos].sym
+    let x = freshOwnedSym(c, oldProc, oldProc.owner)
+    c.transCon.mapping[oldProc.itemId] = x
+    introduceNewRoutineHeaderSyms(c, n[paramsPos], oldProc, x.sym)
+    if resultPos < n.len and n[resultPos] != nil:
+      introduceNewRoutineHeaderSyms(c, n[resultPos], oldProc, x.sym)
+    copyRoutineTypeHeader(c, oldProc, x.sym)
     result[namePos] = x # we have to copy proc definitions for iters
     for i in 1..<n.len:
       result[i] = introduceNewLocalVars(c, n[i])
+    if x.sym.typ != nil and x.sym.typ.kind == tyProc:
+      result[paramsPos] = x.sym.typ.n
     result[namePos].sym.ast = result
   else:
     result = newTransNode(n)
@@ -554,6 +618,9 @@ proc transformConv(c: PTransf, n: PNode): PNode =
   # numeric types need range checks:
   var dest = skipTypes(n.typ, abstractVarRange)
   var source = skipTypes(n[1].typ, abstractVarRange)
+  while source.isResolvedUserTypeClass:
+    # the type that matched the concept (#10506)
+    source = skipTypes(source.last, abstractVarRange)
   case dest.kind
   of tyInt..tyInt64, tyEnum, tyChar, tyUInt8..tyUInt32:
     # we don't include uint and uint64 here as these are no ordinal types ;-)
@@ -675,7 +742,7 @@ type
     paDirectMapping, paFastAsgn, paFastAsgnTakeTypeFromArg
     paVarAsgn, paComplexOpenarray, paViaIndirection
 
-proc putArgInto(arg: PNode, formal: PType): TPutArgInto =
+proc putArgInto(arg: PNode, formal: PType; borrowedFirstArg = false): TPutArgInto =
   # This analyses how to treat the mapping "formal <-> arg" in an
   # inline context.
   if formal.kind == tyTypeDesc: return paDirectMapping
@@ -725,6 +792,13 @@ proc putArgInto(arg: PNode, formal: PType): TPutArgInto =
   else:
     if skipTypes(formal, abstractInst).kind in {tyVar, tyLent}: result = paVarAsgn
     else: result = paFastAsgn
+
+  if borrowedFirstArg and result == paDirectMapping and parampatterns.exprRoot(arg) == nil and
+           parampatterns.isAssignable(nil, arg) == arNone:
+    # Inline iterators like `items(array)` borrow from the first argument.
+    # If that argument is just a transient expression, materialize it so the
+    # lifted closure keeps the backing storage alive across yields.
+    result = paFastAsgnTakeTypeFromArg
 
 proc findWrongOwners(c: PTransf, n: PNode) =
   if n.kind == nkVarSection:
@@ -824,13 +898,16 @@ proc transformFor(c: PTransf, n: PNode): PNode =
   if iter.kind != skIterator: return result
   # generate access statements for the parameters (unless they are constant)
   pushTransCon(c, newC)
+  let borrowedIterResult =
+    iter.typ != nil and iter.typ.returnType != nil and
+    skipTypes(iter.typ.returnType, abstractInst).kind in {tyLent, tyVar}
   for i in 1..<call.len:
     var arg = transform(c, call[i])
     let ff = skipTypes(iter.typ, abstractInst)
     # can happen for 'nim check':
     if i >= ff.n.len: return result
     var formal = ff.n[i].sym
-    let pa = putArgInto(arg, formal.typ)
+    let pa = putArgInto(arg, formal.typ, borrowedIterResult and i == 1)
     case pa
     of paDirectMapping:
       newC.mapping[formal.itemId] = arg
@@ -991,15 +1068,23 @@ proc transformCall(c: PTransf, n: PNode): PNode =
           inc(j)
       result.add(a)
     if result.len == 2: result = result[1]
+  elif magic == mNBindSym and n.len > 2:
+    # dynamic bindSym: (ident, rule, ..., info node, callback index);
+    # the arguments are regular code that the VM runs (#11496)
+    result = newTransNode(n)
+    for i in 0..<n.len:
+      result[i] = if i in 1..n.len-3: transform(c, n[i]) else: n[i]
   elif magic in {mNBindSym, mTypeOf, mRunnableExamples}:
     # for bindSym(myconst) we MUST NOT perform constant folding:
     result = n
   elif magic == mProcCall:
     # but do not change to its dispatcher:
+    c.callee = n[1][0]
     result = transformSons(c, n[1])
   elif magic == mStrToStr:
     result = transform(c, n[1])
   else:
+    c.callee = n[0]
     let s = transformSons(c, n)
     # bugfix: check after 'transformSons' if it's still a method call:
     # use the dispatcher for the call:
@@ -1096,14 +1181,53 @@ proc commonOptimizations*(g: ModuleGraph; idgen: IdGenerator; c: PSym, n: PNode)
     else:
       result = n
 
-proc transformDerefBlock(c: PTransf, n: PNode): PNode =
-  # We transform (block: x)[] to (block: x[])
-  let e0 = n[0]
-  result = shallowCopy(e0)
-  result.typ = n.typ
-  for i in 0 ..< e0.len - 1:
-    result[i] = e0[i]
-  result[e0.len-1] = newTreeIT(nkHiddenDeref, n.info, n.typ, e0[e0.len-1])
+const
+  derefLeavesKinds = {nkStmtListExpr, nkBlockExpr, nkBlockStmt, nkIfExpr,
+                      nkCaseStmt, nkTryStmt, nkPragmaBlock}
+
+proc isViewConstruct(n: PNode): bool {.inline.} =
+  ## An expression-based control flow construct of type ``var T``/``lent T``.
+  ## Not ``ref``/``ptr``: dereferencing those yields a location, pushing the
+  ## deref into the leaves would turn the construct into a copy.
+  n.kind in derefLeavesKinds and n.typ != nil and
+    n.typ.kind in {tyVar, tyLent}
+
+proc derefLeaves(n: PNode; typ: PType): PNode =
+  ## Turns ``deref(construct)`` of an expression-based control flow construct
+  ## into ``construct`` of type ``T`` with ``deref(leaf)`` for every leaf
+  ## expression. Dereferencing the construct as a whole happens too late: a
+  ## borrowed leaf can outlive what it borrows from, for example a temporary
+  ## of the branch or a location that a ``defer`` frees (bugs #20107, #21540,
+  ## #26567). Every later pass (closure iterators, injectdestructors) then
+  ## sees an ordinary construct whose leaves are copied.
+  if n.typ == nil or isEmptyType(n.typ) or n.typ.kind == tyTyped:
+    # a branch that does not produce a value ('raise', 'return' etc.)
+    return n
+  case n.kind
+  of nkStmtListExpr, nkStmtList, nkBlockExpr, nkBlockStmt, nkPragmaBlock:
+    result = shallowCopy(n)
+    for i in 0..<n.len-1: result[i] = n[i]
+    result[^1] = derefLeaves(n[^1], typ)
+    result.typ = typ
+  of nkIfExpr, nkIfStmt, nkCaseStmt, nkTryStmt:
+    result = shallowCopy(n)
+    for i in 0..<n.len:
+      let it = n[i]
+      if n.kind == nkCaseStmt and i == 0:
+        result[i] = it
+      elif n.kind == nkTryStmt and i == 0:
+        result[i] = derefLeaves(it, typ)
+      elif it.kind in {nkElifBranch, nkElifExpr, nkElse, nkElseExpr,
+                       nkOfBranch, nkExceptBranch}:
+        let b = shallowCopy(it)
+        for j in 0..<it.len-1: b[j] = it[j]
+        b[^1] = derefLeaves(it[^1], typ)
+        result[i] = b
+      else:
+        result[i] = it
+    result.typ = typ
+  else:
+    result = newTreeIT(nkHiddenDeref, n.info, typ, n)
 
 proc transform(c: PTransf, n: PNode, noConstFold = false): PNode =
   when false:
@@ -1116,8 +1240,9 @@ proc transform(c: PTransf, n: PNode, noConstFold = false): PNode =
   case n.kind
   of nkSym:
     result = transformSym(c, n)
-  of nkEmpty..pred(nkSym), succ(nkSym)..nkNilLit, nkComesFrom:
-    # nothing to be done for leaves:
+  of nkEmpty..pred(nkSym), succ(nkSym)..nkNilLit, nkComesFrom, nkReplayAction:
+    # nothing to be done for leaves; a replay record's payload is untyped data
+    # (e.g. a macrocache value) and must not be treated as code:
     result = n
   of nkBracketExpr: result = transformArrayAccess(c, n)
   of procDefs:
@@ -1172,14 +1297,23 @@ proc transform(c: PTransf, n: PNode, noConstFold = false): PNode =
   of nkCallKinds:
     result = transformCall(c, n)
   of nkAddr, nkHiddenAddr:
-    result = transformAddrDeref(c, n, {nkDerefExpr, nkHiddenDeref}, isAddr = true)
+    if n[0].kind in {nkDerefExpr, nkHiddenDeref} and
+        isViewConstruct(n[0][0]) and
+        n.typ.skipTypes(abstractVar).kind != tyOpenArray:
+      # addr(deref(construct)) --> construct; cancel the pair before
+      # `derefLeaves` could push the deref into the leaves:
+      let e = transform(c, n[0][0])
+      result = copyNode(e)
+      for it in e: result.add it
+      result.typ = n.typ
+    else:
+      result = transformAddrDeref(c, n, {nkDerefExpr, nkHiddenDeref}, isAddr = true)
   of nkDerefExpr:
     result = transformAddrDeref(c, n, {nkAddr, nkHiddenAddr})
   of nkHiddenDeref:
-    if n[0].kind in {nkBlockExpr, nkBlockStmt}:
-      # bug #20107 bug #21540. Watch out to not deref the pointer too late.
-      let e = transformDerefBlock(c, n)
-      result = transformBlock(c, e)
+    if isViewConstruct(n[0]):
+      # Watch out to not deref the pointer too late, see `derefLeaves`:
+      result = transform(c, derefLeaves(n[0], n.typ))
     else:
       result = transformAddrDeref(c, n, {nkAddr, nkHiddenAddr})
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
@@ -1201,7 +1335,7 @@ proc transform(c: PTransf, n: PNode, noConstFold = false): PNode =
   of nkConstSection:
     # do not replace ``const c = 3`` with ``const 3 = 3``
     return transformConstSection(c, n)
-  of nkTypeSection, nkTypeOfExpr, nkMixinStmt, nkBindStmt:
+  of nkTypeSection, nkTypeOfExpr, nkStmtListType, nkMixinStmt, nkBindStmt:
     # no need to transform type sections:
     return n
   of nkVarSection, nkLetSection:
@@ -1325,13 +1459,51 @@ template liftDefer(c, root) =
 proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: TransformFlags): PNode =
   assert prc.kind in routineKinds
 
+  # The body of `prc` may still be deferred: by `--deferBodies:on`
+  # (doc/parallel_compiler.md §2.3 / §4.6 step 2) or by the declaration phase
+  # of a cycle group (`import m {.cyclic.}`). This is the single gate every
+  # consumer of a semmed body passes through, the VM compiling a routine that
+  # a constant expression or a signature (`array[f(), int]`) calls included.
+  # Nil, hence free, in every other build.
+  if prc.transformedBody == nil:
+    if g.demandCycleBody != nil:
+      discard g.demandCycleBody(prc, false)
+    if g.demandRoutineBody != nil:
+      g.demandRoutineBody(prc)
+
   if prc.transformedBody != nil:
     result = prc.transformedBody
   elif nfTransf in getBody(g, prc).flags or prc.kind in {skTemplate}:
     result = getBody(g, prc)
   else:
     prc.transformedBody = newNode(nkEmpty) # protects from recursion
-    var c = openTransf(g, prc.getModule, "", idgen, flags)
+    # Lambda-lifting a routine body while the VM compiles it (to run a macro
+    # under `nim ic`) mints a closure `:env` (type + obj + fields + hidden param)
+    # that the lift welds into the routine's serialized signature. Such an env is
+    # a PROCESS-LOCAL artifact (its item number is per-process-sequential), so a
+    # reference to it must never carry a stable cross-module identity — otherwise
+    # a consumer resolves it against a canonical NIF built by a different process
+    # that has no matching def ('symbol has no offset', e.g. Nimbus t17.275).
+    # Lift in the backend (process-local) id space; ast2nif then emits these as
+    # module-local `@bk` defs (mirrors setAttachedOp's inVMTransform handling).
+    var liftIdgen = idgen
+    if g.inVMTransform > 0 and g.config.cmd == cmdM:
+      if g.vmTransfIdgen == nil:
+        g.vmTransfIdgen = idGeneratorForBackend(g.systemModule)
+      liftIdgen = g.vmTransfIdgen
+    var c = openTransf(g, prc.getModule, "", liftIdgen, flags)
+    # `liftCapturedVars` rewrites captured locals to `:env.field` IN PLACE on the
+    # body it is handed; the env-creation prologue lands only in the returned
+    # wrapper. When the VM drives this transform (running a macro/CT proc), that
+    # in-place mutation corrupts the routine's PRE-transform `ast[bodyPos]` —
+    # under IC exactly the node `getBody` serializes to the module's `.s.nif`. So
+    # snapshot the pristine body before the VM lift and restore `ast[bodyPos]`
+    # afterwards: the VM still consumes the fully-lifted `result`, but `getBody`
+    # keeps faithfully returning the pre-transform body for serialization. The
+    # cg/backend path (`inVMTransform == 0`) is untouched.
+    let vmPristineBody =
+      if g.inVMTransform > 0: copyTree(getBody(g, prc))
+      else: nil
     result = liftLambdas(g, prc, getBody(g, prc), c.tooEarly, c.idgen, flags)
     result = processTransf(c, result, prc)
     liftDefer(c, result)
@@ -1341,6 +1513,8 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
       result = g.transformClosureIterator(c.idgen, prc, result)
 
     incl(result.flags, nfTransf)
+    if vmPristineBody != nil:
+      prc.ast[bodyPos] = vmPristineBody
 
     if useCache in flags or prc.typ.callConv == ccInline:
       # genProc for inline procs will be called multiple times from different modules,

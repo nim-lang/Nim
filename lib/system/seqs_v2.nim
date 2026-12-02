@@ -25,31 +25,67 @@ when defined(gcYrc):
       HasCollectorLock
       Collecting
 
-    AlignedRwLock = object
-      ## One RwLock per cache line. {.align: 64.} causes the compiler to round
-      ## the struct size up to 64 bytes, so consecutive array elements never
-      ## share a cache line (sizeof(RwLock) = 56 on Linux x86_64 → 8 byte pad).
-      lock {.align: 64.}: RwLock
+    AlignedCounter = object
+      ## one counter per cache line to avoid false sharing between stripes
+      c {.align: 64.}: int
 
+  # Asymmetric two-class exclusion: seq structure mutations and collections
+  # exclude each other, but seq ops run concurrently with seq ops and
+  # collections run concurrently with collections. This replaces the old
+  # RwLock scheme (which allowed only ONE collector, serializing parallel
+  # collection) and also sidesteps POSIX's requirement that a rwlock be
+  # unlocked by its acquiring thread.
   var
-    gYrcLocks: array[NumLockStripes, AlignedRwLock]
+    gSeqActive: array[NumLockStripes, AlignedCounter]  # in-flight seq ops
+    gGcActive: int                                     # active collections
   var
     lockState {.threadvar.}: YrcLockState
 
   proc getYrcStripe(): int {.inline.} =
-    ## Map this thread to one of the NumLockStripes RwLock stripes.
+    ## Map this thread to one of the NumLockStripes counter stripes.
     ## getThreadId() is already cached thread-locally in threadids.nim.
     getThreadId() and (NumLockStripes - 1)
 
-  proc acquireMutatorLock() {.compilerRtl, inl.} =
+  proc acquireMutatorLockImpl() {.inline.} =
     if lockState == HasNoLock:
-      acquireRead gYrcLocks[getYrcStripe()].lock
+      let s = getYrcStripe()
+      while true:
+        # SEQ_CST inc-then-check pairs with the collector's SEQ_CST
+        # inc-then-drain (Dekker-style store/load ordering)
+        discard atomicFetchAdd(addr gSeqActive[s].c, 1, ATOMIC_SEQ_CST)
+        if atomicLoadN(addr gGcActive, ATOMIC_SEQ_CST) == 0: break
+        discard atomicFetchSub(addr gSeqActive[s].c, 1, ATOMIC_SEQ_CST)
+        while atomicLoadN(addr gGcActive, ATOMIC_ACQUIRE) != 0:
+          discard
       lockState = HasMutatorLock
 
-  proc releaseMutatorLock() {.compilerRtl, inl.} =
+  proc releaseMutatorLockImpl() {.inline.} =
     if lockState == HasMutatorLock:
       lockState = HasNoLock
-      releaseRead gYrcLocks[getYrcStripe()].lock
+      discard atomicFetchSub(addr gSeqActive[getYrcStripe()].c, 1, ATOMIC_SEQ_CST)
+
+  proc acquireMutatorLock() {.compilerRtl, inl.} =
+    when nimvm:
+      discard "the VM is single threaded and runs no collector"
+    else:
+      acquireMutatorLockImpl()
+
+  proc releaseMutatorLock() {.compilerRtl, inl.} =
+    when nimvm:
+      discard
+    else:
+      releaseMutatorLockImpl()
+
+  proc yrcGcFenceEnter() =
+    ## A collection announces itself and waits for in-flight seq structure
+    ## mutations to drain. Multiple collections may hold the fence at once.
+    discard atomicFetchAdd(addr gGcActive, 1, ATOMIC_SEQ_CST)
+    for s in 0 ..< NumLockStripes:
+      while atomicLoadN(addr gSeqActive[s].c, ATOMIC_SEQ_CST) > 0:
+        discard
+
+  proc yrcGcFenceExit() =
+    discard atomicFetchSub(addr gGcActive, 1, ATOMIC_SEQ_CST)
 
   template yrcMutatorLock*(t: typedesc; body: untyped) =
     {.noSideEffect.}:
@@ -71,23 +107,6 @@ when defined(gcYrc):
         {.noSideEffect.}:
           releaseMutatorLock()
 
-  template yrcCollectorLock(body: untyped) =
-    if lockState == HasMutatorLock: releaseMutatorLock()
-    let prevState = lockState
-    let hadToAcquire = prevState < HasCollectorLock
-    if hadToAcquire:
-      # Acquire all stripes in ascending order — the only thread ever holding
-      # multiple write locks is the collector, so there is no lock-order cycle.
-      for yrcI in 0..<NumLockStripes:
-        acquireWrite(gYrcLocks[yrcI].lock)
-      lockState = HasCollectorLock
-    try:
-      body
-    finally:
-      if hadToAcquire:
-        for yrcI in 0..<NumLockStripes:
-          releaseWrite(gYrcLocks[yrcI].lock)
-      lockState = prevState
 
 else:
   template yrcMutatorLock*(t: typedesc; body: untyped) =
@@ -120,13 +139,23 @@ type
 
 const nimSeqVersion {.core.} = 2
 
-# XXX make code memory safe for overflows in '*'
+proc payloadSize(cap, elemSize, elemAlign: int): int {.inline.} =
+  ## `headerSize + cap * elemSize`; checked even under `--overflowChecks:off`
+  ## as a wrapped around result means a too small block that is then
+  ## written to.
+  var bytes: int
+  if nimMulInt(cap, elemSize, addr bytes) or
+      nimAddInt(bytes, align(sizeof(NimSeqPayloadBase), elemAlign), addr result):
+    nimSizeOverflow()
+
+proc addLen(len, addlen: int): int {.inline.} =
+  if nimAddInt(len, addlen, addr result): nimSizeOverflow()
 
 proc newSeqPayload(cap, elemSize, elemAlign: int): pointer {.compilerRtl, raises: [].} =
   # we have to use type erasure here as Nim does not support generic
   # compilerProcs. Oh well, this will all be inlined anyway.
   if cap > 0:
-    var p = cast[ptr NimSeqPayloadBase](alignedAlloc0(align(sizeof(NimSeqPayloadBase), elemAlign) + cap * elemSize, elemAlign))
+    var p = cast[ptr NimSeqPayloadBase](alignedAlloc0(payloadSize(cap, elemSize, elemAlign), elemAlign))
     p.cap = cap
     result = p
   else:
@@ -135,7 +164,7 @@ proc newSeqPayload(cap, elemSize, elemAlign: int): pointer {.compilerRtl, raises
 proc newSeqPayloadUninit(cap, elemSize, elemAlign: int): pointer {.compilerRtl, raises: [].} =
   # Used in `newSeqOfCap()`.
   if cap > 0:
-    var p = cast[ptr NimSeqPayloadBase](alignedAlloc(align(sizeof(NimSeqPayloadBase), elemAlign) + cap * elemSize, elemAlign))
+    var p = cast[ptr NimSeqPayloadBase](alignedAlloc(payloadSize(cap, elemSize, elemAlign), elemAlign))
     p.cap = cap
     result = p
   else:
@@ -148,20 +177,20 @@ proc prepareSeqAdd(len: int; p: pointer; addlen, elemSize, elemAlign: int): poin
     if addlen <= 0:
       result = p
     elif p == nil:
-      result = newSeqPayload(len+addlen, elemSize, elemAlign)
+      result = newSeqPayload(addLen(len, addlen), elemSize, elemAlign)
     else:
       # Note: this means we cannot support things that have internal pointers as
       # they get reallocated here. This needs to be documented clearly.
       var p = cast[ptr NimSeqPayloadBase](p)
       let oldCap = p.cap and not strlitFlag
-      let newCap = max(resize(oldCap), len+addlen)
+      let newCap = max(resize(oldCap), addLen(len, addlen))
       var q: ptr NimSeqPayloadBase
       if (p.cap and strlitFlag) == strlitFlag:
-        q = cast[ptr NimSeqPayloadBase](alignedAlloc(headerSize + elemSize * newCap, elemAlign))
+        q = cast[ptr NimSeqPayloadBase](alignedAlloc(payloadSize(newCap, elemSize, elemAlign), elemAlign))
         copyMem(q +! headerSize, p +! headerSize, len * elemSize)
       else:
         let oldSize = headerSize + elemSize * oldCap
-        let newSize = headerSize + elemSize * newCap
+        let newSize = payloadSize(newCap, elemSize, elemAlign)
         q = cast[ptr NimSeqPayloadBase](alignedRealloc(p, oldSize, newSize, elemAlign))
 
       zeroMem(q +! headerSize +! len * elemSize, addlen * elemSize)
@@ -181,21 +210,21 @@ proc prepareSeqAddUninit(len: int; p: pointer; addlen, elemSize, elemAlign: int)
     if addlen <= 0:
       result = p
     elif p == nil:
-      result = newSeqPayloadUninit(len+addlen, elemSize, elemAlign)
+      result = newSeqPayloadUninit(addLen(len, addlen), elemSize, elemAlign)
     else:
       # Note: this means we cannot support things that have internal pointers as
       # they get reallocated here. This needs to be documented clearly.
       var p = cast[ptr NimSeqPayloadBase](p)
       let oldCap = p.cap and not strlitFlag
-      let newCap = max(resize(oldCap), len+addlen)
+      let newCap = max(resize(oldCap), addLen(len, addlen))
       if (p.cap and strlitFlag) == strlitFlag:
-        var q = cast[ptr NimSeqPayloadBase](alignedAlloc(headerSize + elemSize * newCap, elemAlign))
+        var q = cast[ptr NimSeqPayloadBase](alignedAlloc(payloadSize(newCap, elemSize, elemAlign), elemAlign))
         copyMem(q +! headerSize, p +! headerSize, len * elemSize)
         q.cap = newCap
         result = q
       else:
         let oldSize = headerSize + elemSize * oldCap
-        let newSize = headerSize + elemSize * newCap
+        let newSize = payloadSize(newCap, elemSize, elemAlign)
         var q = cast[ptr NimSeqPayloadBase](alignedRealloc(p, oldSize, newSize, elemAlign))
         q.cap = newCap
         result = q

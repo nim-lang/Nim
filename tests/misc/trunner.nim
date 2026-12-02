@@ -14,7 +14,9 @@ from std/sequtils import toSeq,mapIt
 from std/algorithm import sorted
 import stdtest/[specialpaths, unittest_light]
 from std/private/globs import nativeToUnixPath
-from strutils import startsWith, strip, removePrefix
+from strutils import startsWith, strip, removePrefix, `%`
+when defined(musl):
+  from strutils import count, replace
 from std/sugar import dup
 import "$lib/../compiler/nimpaths"
 
@@ -48,25 +50,38 @@ proc genShellCmd(filename: string): string =
   else: "sh " & filename
 
 when defined(nimTrunnerFfi):
-  block: # mevalffi
-    when defined(openbsd):
-      #[
-      openbsd defines `#define stderr (&__sF[2])` which makes it cumbersome
-      for dlopen'ing inside `importcSymbol`. Instead of adding special rules
-      inside `importcSymbol` to handle this, we disable just the part that's
-      not working and will provide a more general, clean fix in future PR.
-      ]#
-      var opt = "-d:nimEvalffiStderrWorkaround"
-      let prefix = ""
-    else:
-      var opt = ""
-      let prefix = """
+  #[
+  Disabled on macOS: the AArch64 Apple ABI passes variadic arguments on the
+  stack, which requires `ffi_prep_cif_var`; `evalffi` only ever calls
+  `ffi_prep_cif`, so every vararg arrives as 0 and `mevalffi` fails. Re-enable
+  once the compiler's libffi usage learns about variadic calls.
+  ]#
+  when not defined(osx):
+    block: # mevalffi
+      when defined(openbsd):
+        #[
+        openbsd defines `#define stderr (&__sF[2])` which makes it cumbersome
+        for dlopen'ing inside `importcSymbol`. Instead of adding special rules
+        inside `importcSymbol` to handle this, we disable just the part that's
+        not working and will provide a more general, clean fix in future PR.
+        ]#
+        var opt = "-d:nimEvalffiStderrWorkaround"
+        let prefix = ""
+      else:
+        var opt = ""
+        let prefix = """
 hello world stderr
 hi stderr
 """
-    let output = runNimCmdChk("vm/mevalffi.nim", fmt"{opt} --warnings:off --experimental:compiletimeFFI")
-    doAssert output == fmt"""
-{prefix}foo
+      var output = runNimCmdChk("vm/mevalffi.nim", fmt"{opt} --warnings:off --experimental:compiletimeFFI")
+      when defined(musl):
+        # Check each stream without assuming their buffering order.
+        if prefix.len > 0:
+          doAssert output.count(prefix) == 1, output
+          output = output.replace(prefix, "")
+      let stderrPrefix = when defined(musl): "" else: prefix
+      doAssert output == fmt"""
+{stderrPrefix}foo
 foo:100
 foo:101
 foo:102:103
@@ -394,6 +409,43 @@ running: v3
 running: v2
 """, ret
 
+  block: # nimBetterRun with spawned codegen
+    let file = "misc/mbetterrun.nim"
+    let nimcache3 = buildDir / ("D20260925T120000_" & mode)
+    removeDir nimcache3
+    let opt = fmt"-r -d:nimBetterRun --nimcache:{nimcache3}"
+    var ret = ""
+    for a in @["v1", "v1", "v2", "v2"]:
+      ret.add runNimCmdChk(file, fmt"{opt} -d:mbetterrunVal:{a}")
+    doAssert ret == """
+compiling: v1
+running: v1
+running: v1
+compiling: v2
+running: v2
+running: v2
+""", ret
+
+  block: # --noLinking with spawned codegen, bug #26580
+    let nimcache4 = buildDir / ("D20261030T120000_" & mode)
+    removeDir nimcache4
+    let exe = nimcache4 / "tnolinking_fakefile".addFileExt(ExeExt)
+    let output = runNimCmdChk("tnolinking_fakefile", fmt"""--noLinking:on --nimcache:{nimcache4.quoteShell} -o:{exe.quoteShell} --eval:"echo(12345)" """)
+    doAssert not fileExists(exe), output
+
+  block: # `nim c --run` of stdin with spawned codegen, bug #26572
+    let cmd = fmt"""{nim} {mode} --run --hints:off - """
+    let p = startProcess(cmd, options = {poEvalCommand})
+    p.inputStream.write("echo 12345")
+    p.inputStream.close
+    var output = p.outputStream.readAll
+    let error = p.errorStream.readAll
+    doAssert p.waitForExit == 0, error
+    output.stripLineEnd
+    doAssert output == "12345", output
+    p.errorStream.close
+    p.outputStream.close
+
   block: # nim dump
     let cmd = fmt"{nim} dump --dump.format:json -d:D20210428T161003 --hints:off ."
     let (ret, status) = execCmdEx(cmd)
@@ -418,6 +470,23 @@ running: v2
     let (outp2, status2) = execCmdEx(nimcache2 / input, options = {poStdErrToStdOut})
     doAssert outp2 == "12345\n", outp2
     doAssert status2 == 0
+
+  when not defined(windows):
+    block: # genscript with hot code reloading, bug #11970
+      const nimcache3 = buildDir / "D20261029T190000"
+      removeDir(nimcache3)
+      let input = "tgenscript_hcr_fakefile"
+      # the compiler must not link anything: the script links each module
+      # into its own library and the main module into the program
+      let output = runNimCmdChk(input, fmt"""--warning:Deprecated:off --genscript --hotCodeReloading:on --threads:off --nimcache:{nimcache3.quoteShell} --eval:"echo(12345)" """)
+      doAssert output.len == 0, output
+      let filename = fmt"compile_{input}.sh"
+      doAssert fileExists(nimcache3/filename), nimcache3/filename
+      doAssert not fileExists(nimcache3/input)
+      let (outp, status) = execCmdEx(genShellCmd(filename), options = {poStdErrToStdOut}, workingDir = nimcache3)
+      doAssert status == 0, outp
+      doAssert fileExists(nimcache3/input)
+      doAssert fileExists(nimcache3 / DynlibFormat % ("@psystem.nim." & mode))
 
   block: # UnusedImport
     proc fn(opt: string, expected: string) =

@@ -5,6 +5,7 @@ Advanced commands:
   //js                      compile project to Javascript
   //nif                     compile project to NIF
   //e                       run a Nimscript file
+  //book                    generate documentation site from a directory with Markdown files
   //md2html                 convert a Markdown file to HTML
                             use `--docCmd:skip` to skip compiling snippets
   //rst2html                convert a reStructuredText file to HTML
@@ -21,6 +22,7 @@ Advanced commands:
                             see also: --dump.format:json (useful with: `| jq`)
   //check                   checks the project for syntax and semantics
                             (can be combined with --defusages)
+  //track                   goto-definition / find-usages via `nim ic`
 
 Runtime checks (see -x):
   --objChecks:on|off        turn obj conversion checks on|off
@@ -33,6 +35,8 @@ Runtime checks (see -x):
   --infChecks:on|off        turn Inf checks on|off
 
 Advanced options:
+  --def:FILE,LINE,COL       find the definition of the symbol at the position
+  --usages:FILE,LINE,COL    find all usages of the symbol at the position
   --defusages:FILE,LINE,COL
                             find the definition and all usages of a symbol
   -o:FILE, --out:FILE       set the output filename
@@ -44,6 +48,9 @@ Advanced options:
   --filenames:abs|canonical|legacyRelProj
                             customize how filenames are rendered in compiler messages,
                             defaults to `abs` (absolute)
+  --msgFormat:std|gcc       format of the location prefix in compiler messages:
+                            `std` uses `file(line, col)`, `gcc` uses the
+                            GCC/Emacs style `file:line:col:`
   --processing:dots|filenames|off
                             show files as they're being processed by nim compiler
   --unitsep:on|off          use the ASCII unit separator (31) between error
@@ -82,6 +89,10 @@ Advanced options:
   --nimcache:PATH           set the path used for generated files
                             see also https://nim-lang.org/docs/nimc.html#compiler-usage-generated-c-code-directory
   -c, --compileOnly:on|off  compile Nim files only; do not assemble or link
+  --mergeableCcode:on|off
+                            generate C code that does not depend on the target's
+                            C compiler settings so that it can be shared among
+                            targets (used by niminst)
   --noLinking:on|off        compile Nim and generated files but do not link
   --noMain:on|off           do not generate a main procedure
   --genScript:on|off        generate a compile script (in the 'nimcache'
@@ -119,6 +130,7 @@ Advanced options:
   --lineDir:on|off          generation of #line directive on|off
   --embedsrc:on|off         embeds the original source code as comments
                             in the generated output
+  --genBif:on|off           generate per-module semantic BIF metadata in nimcache
   --tlsEmulation:on|off     turn thread local storage emulation on|off
   --implicitStatic:on|off   turn implicit compile time evaluation on|off
   --trmacros:on|off         turn term rewriting macros on|off
@@ -169,6 +181,10 @@ Advanced options:
   --errorMax:N              stop compilation after N errors; 0 means unlimited
   --maxLoopIterationsVM:N   set max iterations for all VM loops
   --maxCallDepthVM:N        set max call depth in the VM
+  --reportLargeStackObjects:N
+                            C backend: warn about every local variable or
+                            temporary that occupies at least N bytes of
+                            stack space (warning `LargeStackObject`)
   --experimental:$1
                             enable experimental language feature
   --legacy:$2
@@ -181,3 +197,4 @@ Advanced options:
                             the JavaScript backend (default: on)
   --nimBasePattern:nimbase.h
                             allows to specify a custom pattern for `nimbase.h`
+  --spawncodegen:on|off     spawn a separate process for the codegen phase

@@ -11,12 +11,12 @@
 
 import
   ast, astalgo, trees, msgs, platform, renderer, options,
-  lineinfos, int128, modulegraphs, astmsgs, wordrecg
+  lineinfos, int128, modulegraphs, astmsgs, nversion
 
 import std/[intsets, strutils]
 
 when defined(nimPreviewSlimSystem):
-  import std/[assertions, formatfloat]
+  import std/[assertions]
 
 export isResolvedUserTypeClass, TPreferedDesc, typeToString
 
@@ -119,7 +119,7 @@ proc getOrdValueAux*(n: PNode, err: var bool): Int128 =
   of nkNilLit:
     int128.Zero
   of nkHiddenStdConv:
-    getOrdValueAux(n[1], err)
+    getOrdValueAux(n.secondSon, err)
   else:
     err = true
     int128.Zero
@@ -342,8 +342,15 @@ proc containsGarbageCollectedRef*(typ: PType): bool =
   # things that are garbage-collected)
   result = searchTypeFor(typ, isGCRef)
 
+proc isNimNodeType*(t: PType): bool {.inline.} =
+  ## `NimNode` is a `ref` type in system.nim but the VM stores it as a handle.
+  ## So are the deprecated `NimIdent` (an object) and `NimSym` of `std/macros`:
+  ## their values are AST nodes, like in the old VM.
+  t.sym != nil and t.sym.magic == mPNimrodNode and t.kind in {tyRef, tyObject}
+
 proc isManagedMemory(t: PType): bool =
-  result = t.kind in GcTypeKinds or
+  # NimNodes only exist at compile time; only the VM counts them
+  result = (t.kind in GcTypeKinds and not isNimNodeType(t)) or
     (t.kind == tyProc and t.callConv == ccClosure)
 
 proc containsManagedMemory*(typ: PType): bool =
@@ -364,50 +371,62 @@ proc containsHiddenPointer*(typ: PType): bool =
   # that need to be copied deeply)
   result = searchTypeFor(typ, isHiddenPointer)
 
-proc canFormAcycleAux(g: ModuleGraph; marker: var IntSet, typ: PType, orig: PType, withRef: bool, hasTrace: bool): bool
-proc canFormAcycleNode(g: ModuleGraph; marker: var IntSet, n: PNode, orig: PType, withRef: bool, hasTrace: bool): bool =
+proc canFormAcycleAux(g: ModuleGraph; marker: var IntSet, typ: PType, orig: PType, withRef, hasTrace, sawPlainEdge: bool; envCheck = false): bool
+proc canFormAcycleNode(g: ModuleGraph; marker: var IntSet, n: PNode, orig: PType, withRef, hasTrace, sawPlainEdge: bool; envCheck = false): bool =
   result = false
   if n != nil:
     var hasCursor = n.kind == nkSym and sfCursor in n.sym.flags
     # cursor fields don't own the refs, which cannot form reference cycles
     if hasTrace or not hasCursor:
-      result = canFormAcycleAux(g, marker, n.typ, orig, withRef, hasTrace)
+      result = canFormAcycleAux(g, marker, n.typ, orig, withRef, hasTrace, sawPlainEdge, envCheck)
       if not result:
         case n.kind
         of nkNone..nkNilLit:
           discard
         else:
           for i in 0..<n.len:
-            result = canFormAcycleNode(g, marker, n[i], orig, withRef, hasTrace)
+            result = canFormAcycleNode(g, marker, n[i], orig, withRef, hasTrace, sawPlainEdge, envCheck)
             if result: return
 
-
 proc sameBackendType*(x, y: PType): bool
-proc canFormAcycleAux(g: ModuleGraph, marker: var IntSet, typ: PType, orig: PType, withRef: bool, hasTrace: bool): bool =
+proc canFormAcycleAux(g: ModuleGraph, marker: var IntSet, typ: PType, orig: PType, withRef, hasTrace, sawPlainEdge: bool; envCheck = false): bool =
+  # `sawPlainEdge`: whether the walk from `orig` crossed a reference that is
+  # not `owned`. Owning edges are move-only and so form a forest (RFC #575):
+  # a cycle back to `orig` is only possible if it contains a non-owned edge.
+  # Owned edges must still be followed as a cycle can pass through them
+  # (`A.owned -> B`, `B.plain -> A`).
   result = false
   if typ == nil: return
   if tfAcyclic in typ.flags: return
+  let isOwnedEdge = typ.skipTypes({tyGenericInst, tyAlias, tySink, tyDistinct}).kind == tyOwned
   var t = skipTypes(typ, abstractInst+{tyOwned}-{tyTypeDesc})
   if tfAcyclic in t.flags: return
+  # `sawPlainEdge` is part of the key: a type first reached only via owned
+  # edges must be revisited when it is also reachable via a plain edge.
+  template visited(t: PType; saw: bool): bool = containsOrIncl(marker, t.id * 2 + ord(saw))
   case t.kind
   of tyRef, tyPtr, tyUncheckedArray:
     if t.kind == tyRef or hasTrace:
+      let saw = sawPlainEdge or (t.kind != tyUncheckedArray and not isOwnedEdge)
       if withRef and sameBackendType(t, orig):
-        result = true
-      elif not containsOrIncl(marker, t.id):
-        result = canFormAcycleAux(g, marker, t.elementType, orig, withRef or t.kind != tyUncheckedArray, hasTrace)
+        result = saw
+      elif not visited(t, saw):
+        result = canFormAcycleAux(g, marker, t.elementType, orig, withRef or t.kind != tyUncheckedArray, hasTrace, saw, envCheck)
   of tyObject:
     if withRef and sameBackendType(t, orig):
-      result = true
-    elif not containsOrIncl(marker, t.id):
+      result = sawPlainEdge
+    elif not visited(t, sawPlainEdge):
       var hasTrace = hasTrace
       let op = getAttachedOp(g, t.skipTypes({tyRef}), attachedTrace)
       if op != nil and sfOverridden in op.flags:
         hasTrace = true
-      if t.baseClass != nil:
-        result = canFormAcycleAux(g, marker, t.baseClass, orig, withRef, hasTrace)
+      let base = t.baseClass
+      # `envCheck`: closure environments are final but derive from the empty
+      # `RootObj`, which adds no fields:
+      if base != nil and not (envCheck and base.baseClass == nil and (base.n == nil or base.n.len == 0)):
+        result = canFormAcycleAux(g, marker, base, orig, withRef, hasTrace, sawPlainEdge, envCheck)
         if result: return
-      if t.n != nil: result = canFormAcycleNode(g, marker, t.n, orig, withRef, hasTrace)
+      if t.n != nil: result = canFormAcycleNode(g, marker, t.n, orig, withRef, hasTrace, sawPlainEdge, envCheck)
     # Inheritance can introduce cyclic types, however this is not relevant
     # as the type that is passed to 'new' is statically known!
     # er but we use it also for the write barrier ...
@@ -416,27 +435,38 @@ proc canFormAcycleAux(g: ModuleGraph, marker: var IntSet, typ: PType, orig: PTyp
       result = true
   of tyTuple:
     if withRef and sameBackendType(t, orig):
-      result = true
-    elif not containsOrIncl(marker, t.id):
+      result = sawPlainEdge
+    elif not visited(t, sawPlainEdge):
       for a in t.kids:
-        result = canFormAcycleAux(g, marker, a, orig, withRef, hasTrace)
+        result = canFormAcycleAux(g, marker, a, orig, withRef, hasTrace, sawPlainEdge, envCheck)
         if result: return
   of tySequence, tyArray, tyOpenArray, tyVarargs:
     if withRef and sameBackendType(t, orig):
-      result = true
-    elif not containsOrIncl(marker, t.id):
-      result = canFormAcycleAux(g, marker, t.elementType, orig, withRef, hasTrace)
-  of tyProc: result = typ.callConv == ccClosure
+      result = sawPlainEdge
+    elif not visited(t, sawPlainEdge):
+      result = canFormAcycleAux(g, marker, t.elementType, orig, withRef, hasTrace, sawPlainEdge, envCheck)
+  of tyProc:
+    # the environment of an `owned` closure is acyclic by contract, checked
+    # where the closure is formed. Any other closure may capture anything.
+    result = t.callConv == ccClosure and not isOwnedEdge
   else: discard
 
 proc isFinal*(t: PType): bool =
   let t = t.skipTypes(abstractInst)
   result = t.kind != tyObject or tfFinal in t.flags or isPureObject(t)
 
-proc canFormAcycle*(g: ModuleGraph, typ: PType): bool =
+proc canFormAcycle*(g: ModuleGraph, typ: PType; envCheck = false): bool =
+  ## `envCheck` is for the check of an `owned` closure's environment only. It
+  ## must not influence the classification codegen uses: an environment can
+  ## still gain fields after its hooks were lifted (closure iterators).
   var marker = initIntSet()
   let t = skipTypes(typ, abstractInst+{tyOwned}-{tyTypeDesc})
-  result = canFormAcycleAux(g, marker, t, t, false, false)
+  if t.kind == tyRef:
+    # the edge that leads to the cell is not part of a cycle through it,
+    # so it does not count as a plain edge:
+    result = canFormAcycleAux(g, marker, t.elementType, t, true, false, false, envCheck)
+  else:
+    result = canFormAcycleAux(g, marker, t, t, false, false, false, envCheck)
 
 template bindConcreteTypeToUserTypeClass*(tc, concrete: PType) =
   tc.add concrete
@@ -632,6 +662,34 @@ proc lengthOrd*(conf: ConfigRef; t: PType): Int128 =
     let last = lastOrd(conf, t)
     let first = firstOrd(conf, t)
     result = last - first + One
+
+const broadcastArrayThreshold* = 32
+  ## `getNullValue` represents the default of an `array[N, T]` with `N` above this
+  ## as a single *broadcast* element — a one-son `nkBracket` standing for `N`
+  ## identical zero copies — instead of materialising `N` zero nodes. This keeps
+  ## huge zeroed arrays (e.g. SSZ byte buffers in nimbus) compact in the IC caches
+  ## (`.s.bif`/`.t.bif`), in the VM, and in the generated C (`{0}` zero-fills).
+
+proc isDefaultBroadcastArray*(n: PNode; conf: ConfigRef): bool =
+  ## True iff `n` is a broadcast default array: a single son standing for
+  ## `lengthOrd` identical zero copies. Identified by the explicit `nfBroadcast`
+  ## marker (set by `getNullValue`), NOT by `len == 1 < lengthOrd` — the latter
+  ## also matches an ordinary 1-element collection that happens to be an
+  ## `nkBracket` carrying an array type, e.g. a `@[a, b, c]` seq value shrunk to
+  ## length 1 by `setLen`/`delete` (its VM node keeps the array-literal type).
+  result = n != nil and n.kind == nkBracket and nfBroadcast in n.flags
+
+proc expandBroadcastArray*(n: PNode; conf: ConfigRef) =
+  ## Materialise a broadcast default array (see `isDefaultBroadcastArray`) into a
+  ## full `lengthOrd`-son `nkBracket`, each son a copy of the single default
+  ## element. Used by VM ops that index-address, mutate, or measure such a node;
+  ## the common read-only paths leave it compact. Clears `nfBroadcast` since the
+  ## node is now a fully materialised literal.
+  if isDefaultBroadcastArray(n, conf):
+    let total = toInt(lengthOrd(conf, n.typ.skipTypes(abstractInst)))
+    let elem = n[0]
+    for i in 1 ..< total: n.add copyTree(elem)
+    n.flags.excl nfBroadcast
 
 # -------------- type equality -----------------------------------------------
 
@@ -841,11 +899,6 @@ proc sameObjectTree(a, b: PNode, c: var TSameTypeClosure): bool =
   else:
     result = false
 
-proc sameObjectStructures(a, b: PType, c: var TSameTypeClosure): bool =
-  if not sameTypeOrNilAux(a.baseClass, b.baseClass, c): return false
-  if not sameObjectTree(a.n, b.n, c): return false
-  result = true
-
 proc sameChildrenAux(a, b: PType, c: var TSameTypeClosure): bool =
   if not sameTupleLengths(a, b): return false
   # XXX This is not tuple specific.
@@ -940,22 +993,27 @@ proc sameTypeAux(x, y: PType, c: var TSameTypeClosure): bool =
   case a.kind
   of tyEmpty, tyChar, tyBool, tyNil, tyPointer, tyString, tyCstring,
      tyInt..tyUInt64, tyTyped, tyUntyped, tyVoid:
+    template compareCAliases(sameIdentity: untyped) =
+      let symFlagsA = if a.sym != nil: a.sym.flags else: {}
+      let symFlagsB = if b.sym != nil: b.sym.flags else: {}
+      if (symFlagsA+symFlagsB) * {sfImportc, sfExportc} != {}:
+        result = sameIdentity and symFlagsA == symFlagsB and
+          a.sym.loc.snippet == b.sym.loc.snippet
+
     result = sameFlags(a, b)
     if result and {PickyCAliases, ExactTypeDescValues} <= c.flags:
       # additional requirement for the caching of generics for importc'ed types:
-      # the symbols must be identical too:
-      let symFlagsA = if a.sym != nil: a.sym.flags else: {}
-      let symFlagsB = if b.sym != nil: b.sym.flags else: {}
-      if (symFlagsA+symFlagsB) * {sfImportc, sfExportc} != {}:
-        result = symFlagsA == symFlagsB
+      # the symbol flags and external names must match too. Ordinary aliases
+      # inherit the external name and can still share an instantiation.
+      compareCAliases(true)
     elif result and PickyBackendAliases in c.flags:
-      let symFlagsA = if a.sym != nil: a.sym.flags else: {}
-      let symFlagsB = if b.sym != nil: b.sym.flags else: {}
-      if (symFlagsA+symFlagsB) * {sfImportc, sfExportc} != {}:
-        result = a.id == b.id
+      # Imported aliases can share the builtin's type ID while using a
+      # different C type, e.g. `const char *` instead of `cstring`.
+      compareCAliases(a.id == b.id)
 
   of tyStatic, tyFromExpr:
-    result = exprStructuralEquivalent(a.n, b.n) and sameFlags(a, b)
+    result = exprStructuralEquivalent(a.n, b.n, ignoreIntLitWidth = true) and
+      sameFlags(a, b)
     if result and sameTupleLengths(a, b) and a.hasElementType:
       cycleCheck()
       result = sameTypeAux(a.skipModifier, b.skipModifier, c)
@@ -964,9 +1022,10 @@ proc sameTypeAux(x, y: PType, c: var TSameTypeClosure): bool =
     if result:
       ifFastObjectTypeCheckFailed(a, b):
         cycleCheck()
-        # should be generic, and belong to the same generic head type:
-        assert a.typeInst != nil, "generic object " & $a & " has no typeInst"
-        assert b.typeInst != nil, "generic object " & $b & " has no typeInst"
+        # should be generic, and belong to the same generic head type; an
+        # object with a non-concrete field is not, after an error (`nim check`):
+        if a.typeInst == nil or b.typeInst == nil:
+          result = false
         if result:
           withoutShallowFlags:
             # this is required because of generic `ref object`s,
@@ -1248,15 +1307,20 @@ proc safeInheritanceDiff*(a, b: PType): int =
   else:
     result = inheritanceDiff(a.skipTypes(skipPtrs), b.skipTypes(skipPtrs))
 
-proc compatibleEffectsAux(se, re: PNode): bool =
-  if re.isNil: return false
+proc unlistedEffect(se, re: PNode): PNode =
+  ## the first effect of `re` that is not covered by the `.tags` list `se`
+  result = nil
+  if re.isNil: return
   for r in items(re):
     block search:
       for s in items(se):
         if safeInheritanceDiff(r.typ, s.typ) <= 0:
           break search
-      return false
-  result = true
+      return r
+
+proc compatibleEffectsAux(se, re: PNode): bool =
+  if re.isNil: return false
+  result = unlistedEffect(se, re) == nil
 
 proc isDefectException*(t: PType): bool
 proc compatibleExceptions(se, re: PNode): bool =
@@ -1271,13 +1335,43 @@ proc compatibleExceptions(se, re: PNode): bool =
       return false
   result = true
 
-proc hasIncompatibleEffect(se, re: PNode): bool =
-  result = false
-  if re.isNil: return false
+proc forbiddenEffect(se, re: PNode): (PNode, PNode) =
+  ## the first effect of `re` that the `.forbids` list `se` rejects, and the
+  ## entry of `se` that rejects it
+  result = (nil, nil)
+  if re.isNil: return
   for r in items(re):
     for s in items(se):
       if safeInheritanceDiff(r.typ, s.typ) != high(int):
-        return true
+        return (r, s)
+
+proc hasIncompatibleEffect(se, re: PNode): bool =
+  result = forbiddenEffect(se, re)[0] != nil
+
+proc effectOrigin*(r: PNode): seq[PNode] =
+  ## The chain of nodes through which the tag effect `r` came in: when `r` is
+  ## a call, the entry of the callee's tag list that has the type of `r`, then
+  ## the entry in that callee's callee, and so on.
+  result = @[]
+  var current = r
+  var visited = initIntSet()
+  while current.kind in nkCallKinds and current[0].kind == nkSym:
+    let s = current[0].sym
+    if s.id in visited: break
+    visited.incl(s.id)
+    if s.typ == nil or s.typ.n == nil or s.typ.n[0].kind != nkEffectList: break
+    let effectList = s.typ.n[0]
+    if effectList.len == 0: break
+    let tags = effectList[tagEffects]
+    if tags == nil: break
+    var next: PNode = nil
+    for tag in items(tags):
+      if tag.typ != nil and sameType(tag.typ.skipTypes(skipPtrs), r.typ.skipTypes(skipPtrs)):
+        next = tag
+        break
+    if next == nil or next.info == current.info: break
+    result.add next
+    current = next
 
 type
   EffectsCompat* = enum
@@ -1375,11 +1469,11 @@ proc skipConv*(n: PNode): PNode =
   of nkObjUpConv, nkObjDownConv, nkChckRange, nkChckRangeF, nkChckRange64:
     # only skip the conversion if it doesn't lose too important information
     # (see bug #1334)
-    if n[0].typ.classify == n.typ.classify:
-      result = n[0]
+    if n.firstSon.typ.classify == n.typ.classify:
+      result = n.firstSon
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
-    if n[1].typ.classify == n.typ.classify:
-      result = n[1]
+    if n.secondSon.typ.classify == n.typ.classify:
+      result = n.secondSon
   else: discard
 
 proc skipHidden*(n: PNode): PNode =
@@ -1492,6 +1586,36 @@ proc addPragmaAndCallConvMismatch*(message: var string, formal, actual: PType, c
     expectedPragmas.setLen(max(0, expectedPragmas.len - 2)) # Remove ", "
     message.add "\n  Pragma mismatch: got '{.$1.}', but expected '{.$2.}'." % [gotPragmas, expectedPragmas]
 
+proc addEffectOrigin(message: var string, effect: PNode, conf: ConfigRef) =
+  for hop in effect & effectOrigin(effect):
+    message.add "\n  $1 effect propagated from here: $2" % [conf $ hop.info, renderTree(hop)]
+
+proc addUnlistedEffect*(message: var string, formal, actual: PType, conf: ConfigRef) =
+  ## names the effect of `actual` that the `.tags` list of `formal` does not
+  ## cover and where it comes from
+  let spec = formal.n[0][tagEffects]
+  let effect = unlistedEffect(spec, actual.n[0][tagEffects])
+  if effect == nil:
+    # the tags of `actual` are not known
+    message.add "\n  The `.tags` requirements differ."
+    return
+  message.add "\n  The effect $1 is not listed in `.tags: $2`" %
+    [typeToString(effect.typ), renderTree(spec)]
+  message.addEffectOrigin(effect, conf)
+
+proc addForbiddenEffect*(message: var string, formal, actual: PType, conf: ConfigRef) =
+  ## names the effect of `actual` that the `.forbids` list of `formal` rejects
+  ## and where it comes from
+  let spec = formal.n[0][forbiddenEffects]
+  let (effect, forbidden) = forbiddenEffect(spec, actual.n[0][tagEffects])
+  message.add "\n  The effect $1 is forbidden by `.forbids: $2`" %
+    [typeToString(effect.typ), renderTree(spec)]
+  if safeInheritanceDiff(effect.typ, forbidden.typ) > 0:
+    # an effect that is broader than a forbidden one may be that one
+    message.add " ($1 is a parent of $2, so it may be $2)" %
+      [typeToString(effect.typ), typeToString(forbidden.typ)]
+  message.addEffectOrigin(effect, conf)
+
 proc processPragmaAndCallConvMismatch(msg: var string, formal, actual: PType, conf: ConfigRef) =
   if formal.kind == tyProc and actual.kind == tyProc:
     msg.addPragmaAndCallConvMismatch(formal, actual, conf)
@@ -1502,13 +1626,13 @@ proc processPragmaAndCallConvMismatch(msg: var string, formal, actual: PType, co
     of efRaisesUnknown:
       msg.add "\n.raise effect is 'can raise any'"
     of efTagsDiffer:
-      msg.add "\n.tag effects differ"
+      msg.addUnlistedEffect(formal, actual, conf)
     of efTagsUnknown:
       msg.add "\n.tag effect is 'any tag allowed'"
     of efEffectsDelayed:
       msg.add "\n.effectsOf annotations differ"
     of efTagsIllegal:
-      msg.add "\n.notTag catched an illegal effect"
+      msg.addForbiddenEffect(formal, actual, conf)
 
 proc typeNameAndDesc*(t: PType): string =
   result = typeToString(t)
@@ -1576,7 +1700,15 @@ proc isRecursiveStructuralType(t: PType, cycleDetector: var IntSet): bool =
   of tyRef, tyPtr, tyVar, tyLent, tySink,
       tyArray, tyUncheckedArray, tySequence, tyDistinct:
     return isRecursiveStructuralType(t.elementType, cycleDetector)
-  of tyAlias, tyGenericInst:
+  of tyGenericInst:
+    # `A = TableRef[string, A]` (#14015)
+    var cycleDetectorCopy: IntSet
+    for i in FirstGenericParamAt..<t.kidsLen-1:
+      cycleDetectorCopy = cycleDetector
+      if isRecursiveStructuralType(t[i], cycleDetectorCopy):
+        return true
+    return isRecursiveStructuralType(t.skipModifier, cycleDetector)
+  of tyAlias:
     return isRecursiveStructuralType(t.skipModifier, cycleDetector)
   else:
     return false
@@ -1636,7 +1768,7 @@ proc lookupFieldAgain*(ty: PType; field: PSym): PSym =
   while ty != nil:
     ty = ty.skipTypes(skipPtrs)
     assert(ty.kind in {tyTuple, tyObject})
-    result = lookupInRecord(ty.n, field.name)
+    result = lookupInRecord(ty.n, field)
     if result != nil: break
     ty = ty.baseClass
   if result == nil: result = field

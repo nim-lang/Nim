@@ -19,6 +19,13 @@ when not defined(useNimRtl):
 
       threadType = ThreadType.NimThread
 
+when usesThreadLocalAllocator and not emulatedThreadVars:
+  proc setupForeignThreadGc*() {.gcsafe, raises: [].} =
+    initThreadAllocator()
+
+  proc tearDownForeignThreadGc*() {.gcsafe, raises: [].} =
+    releaseThreadAllocator()
+
 when defined(gcDestructors):
   proc deallocThreadStorage(p: pointer) = c_free(p)
 else:
@@ -27,6 +34,10 @@ else:
 template afterThreadRuns() =
   for i in countdown(nimThreadDestructionHandlers.len-1, 0):
     nimThreadDestructionHandlers[i]()
+  when declared(nimYrcThreadTeardown):
+    # YRC: spill this thread's candidate roots so its garbage remains
+    # collectible after the thread is gone
+    nimYrcThreadTeardown()
 
 proc onThreadDestruction*(handler: proc () {.closure, gcsafe, raises: [].}) =
   ## Registers a *thread local* handler that is called at the thread's
@@ -58,7 +69,6 @@ when defined(boehmgc):
       threadTrouble()
     finally:
       afterThreadRuns()
-    boehmGC_unregister_my_thread()
 else:
   proc threadProcWrapDispatch[TArg](thrd: ptr Thread[TArg]) {.raises: [].} =
     try:
@@ -79,6 +89,8 @@ else:
         deallocThreadStorage(thrd.rawStack)
 
 proc threadProcWrapStackFrame[TArg](thrd: ptr Thread[TArg]) {.raises: [].} =
+  when usesThreadLocalAllocator:
+    initThreadAllocator()
   when defined(boehmgc):
     boehmGC_call_with_stack_base(threadProcWrapDispatch[TArg], thrd)
   elif not defined(nogc) and not defined(gogc) and not defined(gcRegions) and not usesDestructors:
@@ -93,6 +105,8 @@ proc threadProcWrapStackFrame[TArg](thrd: ptr Thread[TArg]) {.raises: [].} =
     when declared(deallocOsPages): deallocOsPages()
   else:
     threadProcWrapDispatch(thrd)
+    when usesThreadLocalAllocator:
+      releaseThreadAllocator()
 
 template nimThreadProcWrapperBody*(closure: untyped): untyped =
   var thrd = cast[ptr Thread[TArg]](closure)
@@ -109,3 +123,7 @@ template nimThreadProcWrapperBody*(closure: untyped): untyped =
   thrd.core = nil
   thrd.dataFn = nil
   deallocThreadStorage(cast[pointer](core))
+  when defined(boehmgc):
+    # Keep the thread registered while freeing its core: allocShared uses
+    # Boehm's GC_malloc, so the local `core` must remain a GC root until then.
+    boehmGC_unregister_my_thread()

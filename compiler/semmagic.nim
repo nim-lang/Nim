@@ -43,17 +43,8 @@ proc semAddr(c: PContext; n: PNode): PNode =
   result.typ = makePtrType(c, x.typ.skipTypes({tySink}))
 
 proc semTypeOf(c: PContext; n: PNode): PNode =
-  var m = BiggestInt 1 # typeOfIter
-  if n.len == 3:
-    let mode = semConstExpr(c, n[2])
-    if mode.kind != nkIntLit:
-      localError(c.config, n.info, "typeof: cannot evaluate 'mode' parameter at compile-time")
-    else:
-      m = mode.intVal
+  let typExpr = semTypeOfImpl(c, n)
   result = newNodeI(nkTypeOfExpr, n.info)
-  inc c.inTypeofContext
-  defer: dec c.inTypeofContext # compiles can raise an exception
-  let typExpr = semExprWithType(c, n[1], if m == 1: {efInTypeof} else: {})
   result.add typExpr
   if typExpr.typ.kind == tyFromExpr:
     typExpr.typ.incl tfNonConstExpr
@@ -105,6 +96,15 @@ proc semArrGet(c: PContext; n: PNode; flags: TExprFlags): PNode =
       result = errorNode(c, n)
 
 proc semArrPut(c: PContext; n: PNode; flags: TExprFlags): PNode =
+  let a = n[1].skipHiddenAddr
+  if n.len > 3 and a.typ != nil and a.typ.skipTypes(abstractInst).kind in {tyPtr, tyRef}:
+    # `p[i] = x` dereferences `p`, also when written as `[]=`(p, i, x)
+    # like templates do (#7272):
+    var call = newNodeI(nkCall, n.info)
+    call.add newIdentNode(getIdent(c.cache, "[]="), n.info)
+    call.add newDeref(a)
+    for i in 2..<n.len: call.add n[i]
+    return semExprNoType(c, call)
   # rewrite `[]=`(a, i, x)  back to ``a[i] = x``.
   let b = newNodeI(nkBracketExpr, n.info)
   b.add(n[1].skipHiddenAddr)
@@ -239,6 +239,10 @@ proc evalTypeTrait(c: PContext; traitCall: PNode, operand: PType, context: PSym)
     result = newIntNodeT(toInt128(ord(types.canFormAcycle(c.graph, operand))), traitCall, c.idgen, c.graph)
   of "hasDefaultValue":
     result = newIntNodeT(toInt128(ord(not operand.requiresInit)), traitCall, c.idgen, c.graph)
+  of "hasNonZeroDefault":
+    # true if `default(T)` is not the all-zero bit pattern (field default values)
+    let cond = defaultNodeField(c, traitCall[1], operand, false) != nil
+    result = newIntNodeT(toInt128(ord(cond)), traitCall, c.idgen, c.graph)
   of "isNamedTuple":
     var operand = operand.skipTypes({tyGenericInst})
     let cond = operand.kind == tyTuple and operand.n != nil
@@ -463,6 +467,7 @@ proc turnFinalizerIntoDestructor(c: PContext; orig: PSym; info: TLineInfo): PSym
   # nkDeref is for 'ref T':  x[].field
   # nkHiddenDeref is for 'var T': x<hidden deref [] here>.field
   proc transform(c: PContext; n: PNode; old, fresh: PType; oldParam, newParam: PSym): PNode =
+    if n == nil: return nil # incomplete AST after an error under `nim check`
     result = shallowCopy(n)
     if sameTypeOrNil(n.typ, old):
       result.typ = fresh
@@ -487,6 +492,15 @@ proc turnFinalizerIntoDestructor(c: PContext; orig: PSym; info: TLineInfo): PSym
   # proc signature:
   result.typ = newProcType(result.info, c.idgen, result)
   result.typ.addParam newParam
+  # `transform` only rewrites the PARAMETER, so the copied AST still names `orig`
+  # at `namePos`. Make the definition name itself, the invariant every other
+  # routine AST keeps: the NIF writer re-derives a routine's serialized AST from
+  # `ast[namePos].sym.ast` (ast2nif's `nkProcDef` branch), so a stale name node
+  # made this proc serialize `orig`'s body — whose parameter belongs to `orig`.
+  # Lambda lifting then saw the body's parameter as a variable captured from
+  # another proc and aborted with "internal error: environment misses: x".
+  if result.ast != nil and result.ast.safeLen > namePos:
+    result.ast[namePos] = newSymNode(result, result.info)
 
 proc semQuantifier(c: PContext; n: PNode): PNode =
   checkSonsLen(n, 2, c.config)
@@ -591,6 +605,20 @@ proc checkDefault(c: PContext, n: PNode): PNode =
   if constructed.requiresInit:
     message(c.config, n.info, warnUnsafeDefault, typeToString(constructed))
 
+proc isEmptyOrNone(t: PType, closure: RootRef): bool =
+  result = t.kind in {tyEmpty, tyNone}
+
+proc checkSizeOfType(c: PContext; n: PNode) =
+  ## Reports a `sizeof`/`alignof` call that could not be folded and whose
+  ## type has no layout: the backend cannot generate code for unbound
+  ## generic parameters, type classes or the `empty` type of `[]` (#22431).
+  ## Inside generic bodies the type is only known after instantiation.
+  if c.inGenericContext == 0:
+    let t = n[1].typ.skipTypes({tyTypeDesc, tyStatic})
+    if t.containsGenericType or iterOverType(t, isEmptyOrNone, nil):
+      localError(c.config, n.info, "cannot evaluate '$1' of a non concrete type: '$2'" %
+        [n[0].sym.name.s, typeToString(t)])
+
 proc magicsAfterOverloadResolution(c: PContext, n: PNode,
                                    flags: TExprFlags; expectedType: PType = nil): PNode =
   ## This is the preferred code point to implement magics.
@@ -607,8 +635,10 @@ proc magicsAfterOverloadResolution(c: PContext, n: PNode,
     result = semTypeOf(c, n)
   of mSizeOf:
     result = foldSizeOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mAlignOf:
     result = foldAlignOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mOffsetOf:
     result = foldOffsetOf(c.config, n, n)
   of mArrGet:
@@ -702,5 +732,10 @@ proc magicsAfterOverloadResolution(c: PContext, n: PNode,
     if n[1].kind in {nkStmtListExpr, nkBlockExpr,
               nkIfExpr, nkCaseStmt, nkTryStmt}:
       localError(c.config, n.info, "Nested expressions cannot be moved: '" & $n[1] & "'")
+  of mMove:
+    result = n
+    if isCursor(n[1]):
+      localError(c.config, n.info, errFailedMove,
+        "cannot move cursor '" & $n[1] & "'; a cursor does not own its value")
   else:
     result = n

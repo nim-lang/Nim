@@ -1,6 +1,6 @@
 # <img src="https://raw.githubusercontent.com/nim-lang/assets/master/Art/logo-crown.png" height="28px"/> Nim
 
-[![Build Status](https://dev.azure.com/nim-lang/Nim/_apis/build/status/nim-lang.Nim?branchName=devel)](https://dev.azure.com/nim-lang/Nim/_build/latest?definitionId=1&branchName=devel)
+[![Build Status](https://github.com/nim-lang/Nim/actions/workflows/ci_main.yml/badge.svg?branch=devel)](https://github.com/nim-lang/Nim/actions/workflows/ci_main.yml?query=branch%3Adevel)
 
 This repository contains the Nim compiler, Nim's stdlib, tools, and documentation.
 For more information about Nim, including downloads and documentation for
@@ -49,7 +49,7 @@ Compiling the Nim compiler is quite straightforward if you follow these steps:
 First, the C source of an older version of the Nim compiler is needed to
 bootstrap the latest version because the Nim compiler itself is written in the
 Nim programming language. Those C sources are available within the
-[``nim-lang/csources_v3``][csources-v3-repo] repository.
+[``nim-lang/csources_v4``][csources-v4-repo] repository.
 
 Next, to build from source you will need:
 
@@ -134,7 +134,7 @@ you should familiarize yourself with the following repository structure:
 * ``compiler/`` - the compiler source code. Also includes plugins within ``compiler/plugins``.
 * ``nimsuggest`` - the nimsuggest tool that previously lived in the [``nim-lang/nimsuggest``][nimsuggest-repo] repository.
 * ``config/`` - the configuration for the compiler and documentation generator.
-* ``doc/`` - the documentation files in reStructuredText format.
+* ``doc/`` - the documentation files in Markdown format.
 * ``lib/`` - the standard library, including:
     * ``pure/`` - modules in the standard library written in pure Nim.
     * ``impure/`` - modules in the standard library written in pure Nim with
@@ -221,7 +221,7 @@ Copyright © 2006-2026 Andreas Rumpf, all rights reserved.
 [nimble-repo]: https://github.com/nim-lang/nimble
 [nimsuggest-repo]: https://github.com/nim-lang/nimsuggest
 [csources-repo-deprecated]: https://github.com/nim-lang/csources
-[csources-v3-repo]: https://github.com/nim-lang/csources_v3
+[csources-v4-repo]: https://github.com/nim-lang/csources_v4
 [badge-nim-irc]: https://img.shields.io/badge/chat-on_irc-blue.svg?style=flat-square
 [badge-nim-discord]: https://img.shields.io/discord/371759389889003530?color=blue&label=discord&logo=discord&logoColor=gold&style=flat-square
 [badge-nim-gitter]: https://img.shields.io/badge/chat-on_gitter-blue.svg?style=flat-square

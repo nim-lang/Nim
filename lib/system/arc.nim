@@ -36,7 +36,12 @@ type
     rc: int # the object header is now a single RC field.
             # we could remove it in non-debug builds for the 'owned ref'
             # design but this seems unwise.
-    when defined(gcOrc) or defined(gcYrc):
+    when defined(gcYrc):
+      rootIdx: int64 # the collector's claim word: collection tag or epoch
+                     # stamp packed with the dense capture index. Explicitly
+                     # 64 bit so that 32-bit targets run the same concurrent
+                     # claim and epoch-stamp algorithms
+    elif defined(gcOrc):
       rootIdx: int # thanks to this we can delete potential cycle roots
                    # in O(1) without doubly linked lists
     when defined(nimArcDebug) or defined(nimArcIds):
@@ -247,7 +252,36 @@ proc nimDecRefIsLast(p: pointer): bool {.compilerRtl, inl.} =
         writeStackTrace()
         cfprintf(cstderr, "[DecRef] %p %ld\n", p, cell.count)
 
-    when (defined(gcAtomicArc) or defined(gcYrc)) and hasThreadSupport:
+    when defined(gcAtomicArc) and hasThreadSupport and
+        not defined(nimNoAtomicArcFastPath):
+      # Uniquely-referenced fast path: skip the RMW entirely.
+      #
+      # A counted reference can only be derived from the location being
+      # destroyed (which happens-before this destructor, or the program races
+      # on that location) or from another counted reference (whose
+      # contribution is already in `rc`, forcing the RMW below). So observing
+      # a zero count proves no other thread holds a reference to this cell and
+      # therefore none can be inside this destructor: there is nothing to
+      # adjudicate and no RMW is needed. This is only sound because
+      # `--mm:atomicArc` has no collector -- ORC/YRC mutate `rc` from a
+      # participant that holds no counted reference at all.
+      #
+      # The load must be ACQUIRE: the count may have reached zero because
+      # another thread's release-decrement got there first, and we have to see
+      # its writes before destroying the object.
+      #
+      # The slow path stays self-testing (it frees on the value the RMW
+      # returned, never on a separate load), which is what keeps this out of
+      # the nim-lang/threading#45 bug class.
+      if (atomicLoadN(addr cell.rc, ATOMIC_ACQUIRE) and not rcMask) == 0:
+        result = true
+        when traceCollector:
+          cprintf("[ABOUT TO DESTROY] %p\n", cell)
+      elif atomicDec(cell.rc, rcIncrement) == -rcIncrement:
+        result = true
+        when traceCollector:
+          cprintf("[ABOUT TO DESTROY] %p\n", cell)
+    elif (defined(gcAtomicArc) or defined(gcYrc)) and hasThreadSupport:
       # `atomicDec` returns the new value
       if atomicDec(cell.rc, rcIncrement) == -rcIncrement:
         result = true
@@ -264,6 +298,45 @@ proc nimDecRefIsLast(p: pointer): bool {.compilerRtl, inl.} =
         when traceCollector:
           cprintf("[DECREF] %p\n", cell)
 
+proc nimDecRefIsLastOwned(p: pointer): bool {.compilerRtl, inl.} =
+  ## Releases the owning edge of a cell of acyclic type
+  ## (`--experimental:ownedRefs`, RFC #575).
+  ##
+  ## The relaxed fast path rests on a non-local invariant, so here it is: every
+  ## counted reference is derived either from the owned location, whose
+  ## accesses happen-before its destruction (or the program races on it), or
+  ## from another counted reference, whose contribution is already in `rc`.
+  ## So observing a zero count proves that no other reference exists and none
+  ## can appear; there is nothing to adjudicate and no RMW is needed. Two
+  ## participants are outside this argument: `.cursor`/`addr`/`cast` (the
+  ## pre-existing cursor hazard) and the cycle collector, which mutates `rc`
+  ## without holding a reference. The compiler only emits this call for cells
+  ## that cannot form a cycle, which the collector therefore never holds.
+  ##
+  ## The load is ACQUIRE as the count may have reached zero via another
+  ## thread's release-decrement. The slow path frees on the value its RMW
+  ## returned, never on the load, which keeps this out of the
+  ## nim-lang/threading#45 bug class. Do not "simplify" this into an
+  ## unconditional RMW, and do not copy it where the derivation does not hold.
+  result = false
+  if p != nil:
+    let cell = head(p)
+    when (defined(gcAtomicArc) or defined(gcYrc)) and hasThreadSupport:
+      let rc = atomicLoadN(addr cell.rc, ATOMIC_ACQUIRE)
+    else:
+      let rc = cell.rc
+    if (rc and not rcMask) == 0:
+      result = true
+      when traceCollector:
+        cprintf("[ABOUT TO DESTROY] %p\n", cell)
+    else:
+      when defined(nimOwnedStrict):
+        # Diagnostic only: an unowned reference outlives its owner. Without
+        # `nimOwnedStrict` it keeps the object alive, which is safe.
+        cstderr.rawWrite "[FATAL] dangling references exist\n"
+        rawQuit 1
+      result = nimDecRefIsLast(p)
+
 proc GC_unref*[T](x: ref T) =
   ## New runtime only supports this operation for 'ref T'.
   var y {.cursor.} = x
@@ -278,20 +351,24 @@ when not (defined(gcOrc) or defined(gcYrc)):
     ## Forces a full garbage collection pass. With `--mm:arc` a nop.
     discard
 
-template setupForeignThreadGc* =
-  ## With `--mm:arc` a nop.
-  discard
-
-template tearDownForeignThreadGc* =
-  ## With `--mm:arc` a nop.
-  discard
+when not hasThreadSupport:
+  template setupForeignThreadGc* = discard
+  template tearDownForeignThreadGc* = discard
+elif emulatedThreadVars:
+  template setupForeignThreadGc* =
+    {.error: "setupForeignThreadGc is available only when ``--threads:on`` and ``--tlsEmulation:off`` are used".}
+  template tearDownForeignThreadGc* =
+    {.error: "tearDownForeignThreadGc is available only when ``--threads:on`` and ``--tlsEmulation:off`` are used".}
+elif not usesThreadLocalAllocator:
+  template setupForeignThreadGc* = discard
+  template tearDownForeignThreadGc* = discard
 
 proc isObjDisplayCheck(source: PNimTypeV2, targetDepth: int16, token: uint32): bool {.compilerRtl, inl.} =
   result = targetDepth <= source.depth and source.display[targetDepth] == token
 
 when defined(gcDestructors):
   proc nimGetVTable(p: pointer, index: int): pointer
-        {.compilerRtl, inline, raises: [].} =
+        {.compilerRtl, inl, raises: [].} =
     result = cast[ptr PNimTypeV2](p).vTable[index]
 
 {.pop.} # raises: []

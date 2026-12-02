@@ -189,6 +189,37 @@ of the stack; `IND{=}` an indentation that has the same number of spaces. `DED`
 is another pseudo terminal that describes the *action* of popping a value
 from the stack, `IND{>}` then implies to push onto the stack.
 
+A token that is not the first token on its line carries no indentation at all,
+and the grammar distinguishes that case too: an *optional* indentation
+pseudo-terminal means "this indentation, or none". `IND{>}?` accepts a token
+that is indented further than the top of the stack *or* that continues the
+current line; `IND{=}?` accepts a token at the current indentation or on the
+same line; `(IND{>} | IND{=})?` accepts anything but a dedent.
+
+The same rule applies to comments. The terminal `COMMENT` (a documentation
+comment; ordinary `#` comments never reach the parser) without an
+indentation pseudo-terminal in front of it denotes a comment **on the same
+line** as the preceding token, so `COMMENT?` reads "an optional trailing
+comment". A comment that starts a line of its own is never matched by a bare
+`COMMENT?`: it is either a statement of its own (`commentStmt`) or the grammar
+spells its position explicitly, as in `IND{>} COMMENT` or `IND{>}? COMMENT`.
+For example `optInd = COMMENT? IND{>}?` allows a trailing
+comment and then requires the next token to be on the same line or indented
+further. And in `routine`, `'=' COMMENT? stmt` makes the difference between
+
+  ```nim
+  proc p() = ## a trailing comment: documents `p`
+    discard
+  ```
+
+and
+
+  ```nim
+  proc p() =
+    ## a comment on its own line: the first statement of the body
+    discard
+  ```
+
 With this notation we can now easily define the core of the grammar: A block of
 statements (simplified example):
 
@@ -712,8 +743,8 @@ Unicode Operators
 
 These Unicode operators are also parsed as operators:
 
-    ∙ ∘ × ★ ⊗ ⊘ ⊙ ⊛ ⊠ ⊡ ∩ ∧ ⊓   # same priority as * (multiplication)
-    ± ⊕ ⊖ ⊞ ⊟ ∪ ∨ ⊔             # same priority as + (addition)
+    ∙ ∘ × ★ ☆ ⊗ ⊘ ⊙ ⊛ ⊠ ⊡ ∩ ∧ ⊓ ⟑ ⟇ ⩓ ⩔ ■ □   # same priority as * (multiplication)
+    ± ⊕ ⊖ ⊞ ⊟ ∪ ∨ ⊔                           # same priority as + (addition)
 
 
 Unicode operators can be combined with non-Unicode operator
@@ -766,6 +797,9 @@ Precedence
 
 Unary operators always bind stronger than any binary
 operator: `$a + b` is `($a) + b` and not `$(a + b)`.
+This includes the comparisons: `not a == b` is `(not a) == b`. The compiler
+warns about this form unless parentheses make the meaning explicit (warning
+`NotCmp`).
 
 If a unary operator's first character is `@` it is a `sigil-like`:idx:
 operator which binds stronger than a `primarySuffix`: `@x.abc` is parsed
@@ -1753,6 +1787,14 @@ trailing comma:
 
 In fact, a trailing comma is allowed for every tuple construction.
 
+Tuples are structural types: the fields alone define the identity of a tuple
+type, so `type A = tuple[x: int]` and `type B = tuple[x: int]` are the same
+type. Pragmas that change how a type is represented or what it is, such as
+`packed`, `bycopy`, `byref` or `importc`, are not supported on tuple types: two
+tuple types with the same fields but different pragmas would still be a single
+type, and the behaviour of the program is not defined. Use an `object` type if
+such a pragma is needed.
+
 The implementation aligns the fields for the best access performance. The alignment
 is compatible with the way the C compiler does it.
 
@@ -1972,6 +2014,144 @@ Some restrictions for case objects can be disabled via a `{.cast(uncheckedAssign
     # inside the 'cast' section it is allowed to assign to the 't.kind' field directly:
     t.kind = intLit
   ```
+
+Sum types
+---------
+
+An object `case` without a discriminator declares a *sum type*: the object
+is in exactly one of the listed branches, and the branch names are new
+identifiers that are introduced by the declaration.
+
+```nim test
+type
+  Node = ref object
+    case
+    of AddOpr, SubOpr:   # several branches can share their fields
+      a, b: Node
+    of Value:
+      val: int
+
+  Opt[T] = object
+    case
+    of None: discard     # a branch without fields
+    of Some: val: T
+
+  Shape = object
+    x, y: float          # fields outside of the `case` are shared
+    case
+    of Circle: radius: float
+    of Rect: w, h: float
+```
+
+Under the hood, a sum type is a case object with a hidden discriminator.
+The branch names are the values of an enum that is generated for it; they
+behave like overloadable enum fields and are imported and exported together
+with the sum type. An object can contain at most one such `case` and it
+cannot have an `else` branch.
+
+
+### Construction
+
+A branch name is used like an object constructor, with named arguments for
+the fields of the branch and the shared fields:
+
+```nim test
+type
+  Opt[T] = object
+    case
+    of None: discard
+    of Some: val: T
+  Shape = object
+    x, y: float
+    case
+    of Circle: radius: float
+    of Rect: w, h: float
+
+let s = Circle(x: 1.0, y: 2.0, radius: 3.0)
+let a: Opt[int] = None()      # the expected type selects the instance
+let b = Some(val: "abc")      # `Opt[string]`, inferred from the field values
+let c = Opt[float](None())    # a type conversion provides the expected type
+```
+
+If a branch name belongs to several sum types, the expected type, a type
+conversion or a module qualifier (`module.Branch(...)`) selects one.
+
+`Branch()` and `Branch(field: value, ...)` always construct. Any other call
+of a branch name, like `Branch(x)` or `a Branch b` for a branch named by an
+operator, is an ordinary call of a routine of that name.
+
+
+### Pattern matching
+
+The fields of the branches can only be accessed in a `case` statement or
+expression that matches the branch. The fields are bound to the names that
+follow the branch name, in the order of their declaration:
+
+```nim test
+type
+  Node = ref object
+    case
+    of AddOpr, SubOpr:
+      a, b: Node
+    of Value:
+      val: int
+
+proc eval(n: Node): int =
+  case n
+  of Value(v): v
+  of AddOpr(a, b): eval(a) + eval(b)
+  of SubOpr(a, b): eval(a) - eval(b)
+
+assert eval(AddOpr(a: Value(val: 40), b: Value(val: 2))) == 42
+```
+
+- Fewer names than fields can be given, `_` skips a field and `Branch()` or
+  just `Branch` binds nothing.
+- `{A, B}(x, y)` matches several branches; they must come from the same `of`
+  of the declaration so that they share their fields.
+- The `case` must cover all branches or have an `else` branch.
+
+If the matched expression is a mutable location, a binding is not a copy but
+a view of the field: assigning to the binding changes the field. Like other
+views, such a binding cannot be captured by a closure or escape its routine.
+Otherwise the fields are bound by value and the bindings cannot be assigned
+to.
+
+```nim test
+type
+  Shape = object
+    case
+    of Circle: radius: float
+    of Rect: w, h: float
+
+var shapes = @[Circle(radius: 1.0), Rect(w: 1.0, h: 2.0)]
+for i in 0 ..< shapes.len:
+  case shapes[i]
+  of Circle(r): r = r * 2
+  of Rect(w, _): w = 3.0
+assert $shapes == "@[Circle(radius: 2.0), Rect(w: 3.0, h: 2.0)]"
+```
+
+
+### cast uncheckedAccess
+
+Accessing a field of a branch outside of pattern matching is an error. It can
+be allowed via a `{.cast(uncheckedAccess).}` section; accessing a field of a
+branch that the object is not in is then undefined behavior, or raises a
+`FieldDefect` if field checks are enabled.
+
+```nim test
+type
+  Opt[T] = object
+    case
+    of None: discard
+    of Some: val: T
+
+let a = Some(val: 1)
+{.cast(uncheckedAccess).}:
+  assert a.val == 1
+```
+
 
 Default values for object fields
 --------------------------------
@@ -6123,40 +6303,48 @@ instantiations cross multiple different modules:
 
   ```nim
   # module A
+  type O* = object
+
   proc genericA*[T](x: T) =
     mixin init
     init(x)
   ```
 
+  ```nim
+  # module C
+  import A
+
+  proc init*(x: O) = discard
+  ```
 
   ```nim
-  import C
-
   # module B
+  import A, C
+
   proc genericB*[T](x: T) =
-    # Without the `bind init` statement C's init proc is
-    # not available when `genericB` is instantiated:
+    # Without the `bind init` statement, C's `init` proc is not
+    # available when `genericA` is instantiated through `genericB`
+    # from `module main`, which does not import C:
     bind init
     genericA(x)
   ```
 
   ```nim
-  # module C
-  type O = object
-  proc init*(x: var O) = discard
-  ```
-
-  ```nim
   # module main
-  import B, C
+  import A, B
 
-  genericB O()
+  genericB(O())
   ```
 
-In module B has an `init` proc from module C in its scope that is not
-taken into account when `genericB` is instantiated which leads to the
-instantiation of `genericA`. The solution is to `forward`:idx: these
-symbols by a `bind` statement inside `genericB`.
+Because `genericA` uses `mixin init`, `init` is an open symbol that is
+resolved when `genericA` is instantiated. Here `genericA` is instantiated
+through `genericB`, whose final instantiation happens in `module main`.
+Since `module main` does not import `module C`, `init` is not in scope at
+that point, and the instantiation fails with ``undeclared identifier: 'init'``.
+The `bind init` statement inside `genericB` forwards the `init` symbol that
+is visible in `module B` into the instantiation of `genericA`, which makes
+the example compile. This `bind`, which re-exposes a symbol to a nested
+generic instantiation, is a `delegating bind`:idx:.
 
 
 Templates
@@ -6435,7 +6623,7 @@ The `inject` and `gensym` pragmas are second class annotations; they have
 no semantics outside a template definition and cannot be abstracted over:
 
   ```nim
-  {.pragma myInject: inject.}
+  {.pragma: myInject, inject.}
 
   template t() =
     var x {.myInject.}: int # does NOT work
@@ -6960,6 +7148,22 @@ passing `typeOfProc` as the second argument to `typeof`:
   assert typeof("a b c".split, typeOfProc) is seq[string]
   ```
 
+The operand of `typeof` is checked in a scope of its own, wherever the `typeof`
+stands: a name declared inside it is not visible after the `typeof`. This
+holds for `typeof` in an expression as well as for one in a type section or
+a parameter list, so the name can be declared again:
+
+  ```nim  test = "nim c $1"
+  var x = default(typeof((let n = 2; n))) # `n` is local to `typeof`
+  let n = "declared after the typeof"
+  assert x == 0
+  assert n == "declared after the typeof"
+  ```
+
+This is a special case of `typeof`: a statement list expression such as
+`(let n = 2; n)` does not open a scope anywhere else, and the operands of other
+builtins that only look at a type, such as `sizeof`, do not get one either.
+
 
 
 Modules
@@ -6969,9 +7173,10 @@ Each module needs to be in its own file and has its own `namespace`:idx:.
 Modules enable `information hiding`:idx: and `separate compilation`:idx:.
 A module may gain access to the symbols of another module by the `import`:idx:
 statement. `Recursive module dependencies`:idx: are allowed, but are slightly
-subtle. Only top-level symbols that are marked with an asterisk (`*`) are
-exported. A valid module name can only be a valid Nim identifier (and thus its
-filename is ``identifier.nim``).
+subtle unless they are declared as [cyclic imports](#modules-cyclic-imports).
+Only top-level symbols that are marked with an asterisk (`*`) are exported.
+A valid module name can only be a valid Nim identifier (and thus its filename
+is ``identifier.nim``).
 
 The algorithm for compiling modules is:
 
@@ -7005,6 +7210,97 @@ This is best illustrated by an example:
     # added T1 to A's interface symbol table
     result = x + 1
   ```
+
+
+Cyclic imports
+--------------
+
+An import can be annotated with the `cyclic` pragma to declare that the
+imported module imports the current module (directly or indirectly) too:
+
+  ```nim
+  # module a
+  import b {.cyclic.}
+
+  type
+    A* = object
+      b*: B  # a type of the partner module, even though `b` imports `a`
+
+  proc useB*(b: B): int = b.x
+  ```
+
+  ```nim
+  # module b
+  import a {.cyclic.}
+
+  type
+    B* = object
+      x*: int
+      a*: ref A
+  ```
+
+The modules connected by such imports form a *cycle group* that is checked
+together, phase by phase; every phase runs for all modules of the group before
+the next one starts:
+
+1. The imports of every module, preceded by the pragma statements before
+   the first import of every module (like `{.deprecated.}`). A `when`
+   statement that only imports modules belongs to the imports.
+2. The type sections of every module. The statements that precede a type
+   section and declare something the module's types use, like a constant,
+   a template or a user defined pragma, are checked first, in their order;
+   so a type section can refer to them as it could outside of a group.
+3. The *leading declarations* of every module: the routines, constants and
+   pragmas up to the first statement of a different kind (like a `var`
+   section, a `when` statement or a call). The bodies of these routines are
+   checked later, so they can refer to the declarations of all modules in the
+   group. The `export` statements among the leading declarations run after
+   the leading declarations of every module.
+4. The remaining statements, module by module, in the order an ordinary
+   recursive import would check them. This also determines the order in which
+   the modules' top-level code runs.
+
+Hence the top-level types and leading routines of a module are visible to the
+other modules of the group regardless of the order of the declarations and
+imports, and the modules' procs can call each other:
+
+  ```nim
+  # module a
+  import b {.cyclic.}
+
+  proc isEven*(n: int): bool = n == 0 or isOdd(n - 1)
+  ```
+
+  ```nim
+  # module b
+  import a {.cyclic.}
+
+  proc isOdd*(n: int): bool = n != 0 and isEven(n - 1)
+  ```
+
+Effect inference checks the body of a routine of another module of the group
+before it uses its effects. Only a recursion through the modules of the group
+is treated like a call of a forward declared routine.
+
+An import cycle without a `cyclic` import is deprecated: with
+`--warning:ImplicitCyclicImport:on` such an import produces a warning that
+lists the modules of the cycle. The modules of such a cycle only see the declarations of each other that
+precede the imports, as described above.
+
+The group is formed when the compiler reaches the first module of the cycle
+that has a `cyclic` import. If the cycle is entered through a plain import
+instead, the module that is being checked already cannot join the group anymore
+and its `cyclic` import is an error: the plain import has to be annotated with
+`cyclic` too. Hence it is good practice to annotate the imports on both sides
+of a cycle.
+
+A `cyclic` import must be a top-level statement that is not nested in a
+`when` statement or produced by a macro. Type sections and routines that are
+nested in such constructs or that stem from an `include` are not part of the
+group's phases. The bodies of macros, converters and `.compileTime` routines
+are checked during phase 3 and only see the declarations that precede them. A
+constant ends the leading declarations if a routine body of the group is still
+unchecked, as the constant's value could depend on it.
 
 
 Import statement
@@ -7607,6 +7903,38 @@ the underlying backend (C compiler) does not support the computed goto
 extension the pragma is simply ignored.
 
 
+goto pragma
+-----------
+The `goto` pragma marks an ordinal state variable for a `case` in the C-like
+backends. Its initializer and each assignment to it must name a constant state
+and jump immediately to the matching branch. Initialize shared variables before
+the marked declaration. A branch that neither jumps nor exits falls through.
+
+```nim
+proc unescape(s: string): string =
+  type State = enum scan, escaped, copyChar
+  var i = 0
+  var state {.goto.} = scan
+
+  case state
+  of scan:
+    if i == s.len: return
+    if s[i] == '\\':
+      inc i
+      state = escaped
+    state = copyChar
+  of escaped:
+    if i == s.len:
+      raise newException(ValueError, "trailing backslash")
+    state = copyChar
+  of copyChar:
+    result.add s[i]
+    inc i
+    state = scan
+
+doAssert unescape(r"one\,two") == "one,two"
+```
+
 immediate pragma
 ----------------
 
@@ -7996,6 +8324,9 @@ underlying C `struct`:c: in a `sizeof` expression:
            pure, incompleteStruct.} = object
   ```
 
+Attempting to use `sizeof` on an `incompleteStruct` type at compile-time
+will error with "'sizeof' cannot be used with '.incompleteStruct' types".
+
 
 CompleteStruct pragma
 ---------------------
@@ -8029,7 +8360,8 @@ at compile-time will error with "'sizeof' requires '.importc' types to be
 Compile pragma
 --------------
 The `compile` pragma can be used to compile and link a C/C++ source file
-with the project:
+with the project. Like `link`, `passc`, `passl` and `localPassC`, it acts on the
+whole module and is an error inside a routine:
 
 This pragma can take three forms. The first is a simple file input:
   ```Nim
@@ -8855,7 +9187,7 @@ is available and a literal dollar sign must be written as ``$$``.
 Bycopy pragma
 -------------
 
-The `bycopy` pragma can be applied to an object or tuple type or a proc param. It instructs the compiler to pass the type by value to procs:
+The `bycopy` pragma can be applied to an object type or a proc param. It instructs the compiler to pass the type by value to procs:
 
   ```nim
   type
@@ -8871,7 +9203,7 @@ Notice params marked as `byref` takes precedence over types marked as `bycopy`.
 Byref pragma
 ------------
 
-The `byref` pragma can be applied to an object or tuple type or a proc param.
+The `byref` pragma can be applied to an object type or a proc param.
 When applied to a type it instructs the compiler to pass the type by reference
 (hidden pointer) to procs. When applied to a param it will take precedence, even
 if the type was marked as `bycopy`. When an `importc` type has a `byref` pragma or
@@ -8959,7 +9291,8 @@ should scan unions conservatively.
 
 Packed pragma
 -------------
-The `packed` pragma can be applied to any `object` type. It ensures
+The `packed` pragma can be applied to any `object` type, but not to a tuple type
+(see [Tuples and object types](#types-tuples-and-object-types)). It ensures
 that the fields of an object are packed back-to-back in memory. It is useful
 to store packets or messages from/to network or hardware drivers, and for
 interoperability with C. Combining packed pragma with inheritance is not

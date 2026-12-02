@@ -31,7 +31,10 @@ proc nimLoadLibraryError(path: string) =
       cstderr.rawWrite(badExe)
     when defined(guiapp):
       # Because console output is not shown in GUI apps, display the error as a
-      # message box instead:
+      # message box instead. Declared here because system.nim includes this
+      # file before excpt.nim, which declares it at the top level too.
+      proc MessageBoxA(hWnd: pointer, lpText, lpCaption: cstring, uType: int): int32 {.
+        header: "<windows.h>", nodecl.}
       var
         msg: array[1000, char]
         msgLeft = msg.len - 1 # leave (at least) one for nullchar
@@ -73,11 +76,18 @@ when defined(posix):
   #
 
   # c stuff:
-  when defined(linux) or defined(macosx):
-    const RTLD_NOW = cint(2)
+  when defined(linux):
+    const
+      RTLD_NOW = cint(2)
+      RTLD_GLOBAL = cint(0x100)
+  elif defined(macosx):
+    const
+      RTLD_NOW = cint(2)
+      RTLD_GLOBAL = cint(0x8)
   else:
     var
       RTLD_NOW {.importc: "RTLD_NOW", header: "<dlfcn.h>".}: cint
+      RTLD_GLOBAL {.importc: "RTLD_GLOBAL", header: "<dlfcn.h>".}: cint
 
   proc dlclose(lib: LibHandle) {.importc, header: "<dlfcn.h>".}
   proc dlopen(path: cstring, mode: cint): LibHandle {.

@@ -19,13 +19,11 @@ const
   errOverflowInEnumX = "The enum '$1' exceeds its maximum value ($2)"
   errOrdinalTypeExpected = "ordinal type expected; given: $1"
   errSetTooBig = "set is too large; use `std/sets` for ordinal types with more than 2^16 elements"
-  errBaseTypeMustBeOrdinal = "base type of a set must be an ordinal"
   errInheritanceOnlyWithNonFinalObjects = "inheritance only works with non-final objects"
   errXExpectsOneTypeParam = "'$1' expects one type parameter"
   errArrayExpectsTwoTypeParams = "array expects two type parameters"
   errInvalidVisibilityX = "invalid visibility: '$1'"
   errXCannotBeAssignedTo = "'$1' cannot be assigned to"
-  errIteratorNotAllowed = "iterators can only be defined at the module's top level"
   errXNeedsReturnType = "$1 needs a return type"
   errNoReturnTypeDeclared = "no return type declared"
   errTIsNotAConcreteType = "'$1' is not a concrete type"
@@ -59,6 +57,18 @@ proc newOrPrevType(kind: TTypeKind, prev: PType, c: PContext): PType =
     if result.kind == tyForward: result.kind = kind
   else:
     result = newTypeS(kind, c)
+
+proc rememberFlagUpdate(c: PContext; owner, elem: PType) =
+  ## `propagateToOwner` just derived `owner`'s `tfHasAsgn` & friends from
+  ## `elem`, but inside a type section `elem` can still be an unreified
+  ## `tyForward` which has nothing to derive from yet -- and a type that read
+  ## such a type is provisional in turn. Remember the pair so
+  ## `typeSectionFinalPass` can redo the propagation once every forward
+  ## declaration has a body, the same way `forwardFieldUpdates` defers the
+  ## field defaults.
+  if elem != nil and (elem.kind == tyForward or elem.id in c.staleTypeFlags):
+    c.forwardFlagUpdates.add (owner, elem)
+    c.staleTypeFlags.incl owner.id
 
 proc newConstraint(c: PContext, k: TTypeKind): PType =
   result = newTypeS(tyBuiltInTypeClass, c)
@@ -219,9 +229,11 @@ proc semSet(c: PContext, n: PNode, prev: PType): PType =
   result = newOrPrevType(tySet, prev, c)
   if n.len == 2 and n[1].kind != nkEmpty:
     var base = semTypeNode(c, n[1], nil)
+    if base.kind == tyTypeDesc: base = base.base  # unwrap from type traits like distinctBase
     addSonSkipIntLit(result, base, c.idgen)
+    rememberFlagUpdate(c, result, base)
     if base.kind in {tyGenericInst, tyAlias, tySink}: base = skipModifier(base)
-    if base.kind notin {tyGenericParam, tyGenericInvocation}:
+    if base.kind notin {tyGenericParam, tyGenericInvocation, tyFromExpr}:
       if base.kind == tyForward:
         c.forwardTypeUpdates.add (getCurrOwner(c), result, n)
       elif not isOrdinalType(base, allowEnumWithHoles = true):
@@ -238,6 +250,7 @@ proc semContainerArg(c: PContext; n: PNode, kindStr: string; result: PType) =
     if base.kind == tyVoid:
       localError(c.config, n.info, errTIsNotAConcreteType % typeToString(base))
     addSonSkipIntLit(result, base, c.idgen)
+    rememberFlagUpdate(c, result, base)
   else:
     localError(c.config, n.info, errXExpectsOneTypeParam % kindStr)
     addSonSkipIntLit(result, errorType(c), c.idgen)
@@ -386,6 +399,7 @@ proc addSonSkipIntLitChecked(c: PContext; father, son: PType; it: PNode, id: IdG
     localError(c.config, it.info, "illegal recursion in type '" & typeToString(s) & "'")
   else:
     propagateToOwner(father, s)
+    rememberFlagUpdate(c, father, s)
 
 proc semDistinct(c: PContext, n: PNode, prev: PType): PType =
   if n.len == 0: return newConstraint(c, tyDistinct)
@@ -449,8 +463,15 @@ proc semRangeAux(c: PContext, n: PNode, prev: PType): PType =
 proc semRange(c: PContext, n: PNode, prev: PType): PType =
   result = nil
   if n.len == 2:
-    if isRange(n[1]):
-      result = semRangeAux(c, n[1], prev)
+    var rangeSpec = n[1]
+    if not isRange(rangeSpec):
+      # bug #560: the argument may only expand to a '..' expression during
+      # semantic analysis, for example through a template or macro call.
+      let ex = semExprWithType(c, rangeSpec, {efDetermineType})
+      if isRange(ex):
+        rangeSpec = ex
+    if isRange(rangeSpec):
+      result = semRangeAux(c, rangeSpec, prev)
       if not isDefined(c.config, "nimPreviewRangeDefault"):
         let n = result.n
         if n[0].kind in {nkCharLit..nkUInt64Lit} and n[0].intVal > 0:
@@ -464,7 +485,7 @@ proc semRange(c: PContext, n: PNode, prev: PType): PType =
             n[1].floatVal < 0.0:
           incl(result, tfRequiresInit)
     else:
-      if n[1].kind == nkInfix and considerQuotedIdent(c, n[1][0]).s == "..<":
+      if rangeSpec.kind == nkInfix and considerQuotedIdent(c, rangeSpec[0]).s == "..<":
         localError(c.config, n[0].info, "range types need to be constructed with '..', '..<' is not supported")
       else:
         localError(c.config, n[0].info, "expected range")
@@ -503,7 +524,8 @@ proc semArrayIndex(c: PContext, n: PNode): PType =
       result = makeRangeType(c, 0, e.intVal-1, n.info, e.typ)
     elif e.kind == nkSym and (e.typ.kind == tyStatic or e.typ.kind == tyTypeDesc):
       if e.typ.kind == tyStatic:
-        if e.sym.ast != nil:
+        if e.sym.ast != nil and e.sym.kind != skGenericParam:
+          # the `ast` of a generic param is only its default value (#9942)
           return semArrayIndex(c, e.sym.ast)
         if e.typ.skipModifier.kind != tyGenericParam and not isOrdinalType(e.typ.skipModifier):
           let info = if n.safeLen > 1: n[1].info else: n.info
@@ -512,7 +534,13 @@ proc semArrayIndex(c: PContext, n: PNode): PType =
         if c.inGenericContext > 0: result.incl tfUnresolved
       else:
         result = e.typ.skipTypes({tyTypeDesc})
-        result.incl tfImplicitStatic
+        if result.state != Sealed:
+          # For a type loaded from the IC cache we skip the flag instead of
+          # mutating (or copying) the type: tfImplicitStatic has no readers in
+          # the compiler, and a copy would get a fresh itemId, breaking enum
+          # identity (`sameEnumTypes` compares ids) — `arr[enumVal]` on an
+          # `array[LoadedEnum, T]` would no longer typecheck.
+          result.incl tfImplicitStatic
     elif e.kind in (nkCallKinds + {nkBracketExpr}) and hasUnresolvedArgs(c, e):
       if not isOrdinalType(e.typ.skipTypes({tyStatic, tyAlias, tyGenericInst, tySink})):
         localError(c.config, n[1].info, errOrdinalTypeExpected % typeToString(e.typ, preferDesc))
@@ -553,6 +581,7 @@ proc semArray(c: PContext, n: PNode, prev: PType): PType =
     # index type:
     result = newOrPrevType(tyArray, prev, c, indx)
     addSonSkipIntLit(result, base, c.idgen)
+    rememberFlagUpdate(c, result, base)
   else:
     localError(c.config, n.info, errArrayExpectsTwoTypeParams)
     result = newOrPrevType(tyError, prev, c)
@@ -629,6 +658,7 @@ proc semTuple(c: PContext, n: PNode, prev: PType): PType =
           fSym.sym.ast.flags.incl nfSkipFieldChecking
         result.n.add fSym
         addSonSkipIntLit(result, typ, c.idgen)
+        rememberFlagUpdate(c, result, typ)
       styleCheckDef(c, a[j].info, field)
       onDef(field.info, field)
   if result.n.len == 0: result.n = nil
@@ -657,6 +687,15 @@ proc semIdentVis(c: PContext, kind: TSymKind, n: PNode,
   else:
     result = newSymG(kind, n, c)
 
+proc customPragmasOf(n: PNode): PNode =
+  ## the custom pragmas of the checked pragma section `n`, or nil
+  result = nil
+  for it in n:
+    let callee = if it.kind in nkPragmaCallKinds and it.len > 0: it[0] else: it
+    if callee.kind == nkSym and sfCustomPragma in callee.sym.flags:
+      if result == nil: result = newNodeI(nkPragma, n.info)
+      result.add it
+
 proc semIdentWithPragma(c: PContext, kind: TSymKind, n: PNode,
                         allowed: TSymFlags, fromTopLevel = false): PSym =
   if n.kind == nkPragmaExpr:
@@ -666,7 +705,11 @@ proc semIdentWithPragma(c: PContext, kind: TSymKind, n: PNode,
     of skType:
       # process pragmas later, because result.typ has not been set yet
       discard
-    of skField: pragma(c, result, n[1], fieldPragmas)
+    of skField:
+      pragma(c, result, n[1], fieldPragmas)
+      # kept on the symbol so that the instances of a generic object type
+      # have them with the generic params replaced:
+      result.customPragmas = customPragmasOf(n[1])
     of skVar:   pragma(c, result, n[1], varPragmas)
     of skLet:   pragma(c, result, n[1], letPragmas)
     of skConst: pragma(c, result, n[1], constPragmas)
@@ -847,10 +890,112 @@ proc formatMissingEnums(c: PContext, n: PNode): string =
       coveredCases.incl val
   result = (c.getIntSetOfType(n[0].typ) - coveredCases).renderAsType(n[0].typ)
 
-proc semRecordCase(c: PContext, n: PNode, check: var IntSet, pos: var int,
-                   father: PNode, rectype: PType) =
+proc isSumTypeCase(n: PNode): bool {.inline.} =
+  ## `case` without a discriminator: `n[0]` is `nkIdentDefs(empty, ...)`.
+  n[0].kind == nkIdentDefs and n[0].len > 0 and n[0][0].kind == nkEmpty
+
+proc sumTypeScope(c: PContext; owner: PSym): PScope =
+  ## The scope the declaration of `owner` lives in: generic type
+  ## declarations are processed in a scope of their own.
+  result = c.currentScope
+  if c.inGenericContext > 0 and owner.typ != nil and
+      owner.typ.kind == tyGenericBody and result.parent != nil:
+    result = result.parent
+
+proc addSumTypeBranchNames(c: PContext; scope: PScope; enumType: PType) =
+  for f in enumType.n:
+    addInterfaceOverloadableSymAt(c, scope, f.sym)
+
+proc inheritsFromSumType(t: PType): bool =
+  ## The base types have an empty `case` section already.
+  result = false
+  var b = t.baseClass
+  while b != nil:
+    b = b.skipTypes(skipPtrs)
+    if b.kind == tyGenericInvocation: b = b.genericHead.last
+    if b.kind != tyObject: break
+    if tfSumType in b.flags: return true
+    b = b.baseClass
+
+proc semSumTypeCase(c: PContext, n: PNode, check: var IntSet, pos: var int,
+                    father: PNode, rectype: PType, hasCaseFields: bool) =
+  ## Lowers `case` / `of A, B: fields` / `of C: fields` to a case object
+  ## whose (hidden) discriminator is of a generated enum type with the
+  ## values `A`, `B`, `C`. The branch names become overloadable enum fields
+  ## in the scope of the type declaration.
+  let owner = getCurrOwner(c)
+  if owner.kind != skType:
+    localError(c.config, n.info, "a sum type must be declared in a type section")
+    return
+  if tfSumType in rectype.flags or inheritsFromSumType(rectype):
+    localError(c.config, n.info, "only one empty `case` section is allowed in an object type")
+    return
+  if hasCaseFields:
+    localError(c.config, n.info, "a sum type `case` cannot be nested in another `case`")
+    return
+  rectype.incl tfSumType
+
+  let enumSym = newSym(skType, getIdent(c.cache, owner.name.s & "Kind"),
+                       c.idgen, owner, n.info)
+  let enumType = newType(tyEnum, c.idgen, enumSym)
+  rawAddSon(enumType, nil)
+  enumType.n = newNodeI(nkEnumTy, n.info)
+  enumSym.typ = enumType
+  enumType.sym = enumSym
+  # the owner of the branch names, constructors need it:
+  enumSym.ast = newSymNode(owner)
+  if sfExported in owner.flags: enumSym.incl sfExported
+
+  let disc = newSym(skField, getIdent(c.cache, SumTypeDiscriminatorName), c.idgen,
+                    owner, n.info)
+  disc.typ = enumType
+  disc.position = pos
+  disc.options = c.config.options
+  disc.incl sfDiscriminant
+  inc pos
+
   var a = copyNode(n)
+  a.add newSymNode(disc)
+  for i in 1..<n.len:
+    let it = n[i]
+    case it.kind
+    of nkOfBranch:
+      checkMinSonsLen(it, 2, c.config)
+      var b = newNodeI(nkOfBranch, it.info)
+      for j in 0..<it.len-1:
+        let ident = considerQuotedIdent(c, it[j])
+        if ident.id == ord(wInvalid): continue
+        if getSymFromList(enumType.n, ident) != nil:
+          localError(c.config, it[j].info, "duplicate sum type branch name: " & ident.s)
+          continue
+        let e = newSym(skEnumField, ident, c.idgen, enumSym, it[j].info)
+        e.typ = enumType
+        e.position = enumType.n.len
+        if sfExported in owner.flags: e.incl {sfUsed, sfExported}
+        enumType.n.add newSymNode(e)
+        b.add newIntTypeNode(e.position, enumType)
+        styleCheckDef(c, e)
+        onDef(e.info, e)
+        suggestSym(c.graph, e.info, e, c.graph.usageSym)
+      if b.len == 0: continue
+      a.add b
+      semRecordNodeAux(c, it[^1], check, pos, b, rectype, hasCaseFields = true)
+    of nkElse:
+      localError(c.config, it.info, "sum type case objects cannot have an else branch")
+    else: illFormedAst(n, c.config)
+  if enumType.n.len > 0x00007FFF:
+    localError(c.config, n.info, "a sum type must have less than 32768 branches")
+  setToStringProc(c.graph, enumType, genEnumToStrProc(enumType, n.info, c.graph, c.idgen))
+  addSumTypeBranchNames(c, sumTypeScope(c, owner), enumType)
+  father.add a
+
+proc semRecordCase(c: PContext, n: PNode, check: var IntSet, pos: var int,
+                   father: PNode, rectype: PType, hasCaseFields: bool) =
   checkMinSonsLen(n, 2, c.config)
+  if isSumTypeCase(n):
+    semSumTypeCase(c, n, check, pos, father, rectype, hasCaseFields)
+    return
+  var a = copyNode(n)
   semRecordNodeAux(c, n[0], check, pos, a, rectype, hasCaseFields = true)
   if a[0].kind != nkSym:
     internalError(c.config, "semRecordCase: discriminant is no symbol")
@@ -869,7 +1014,12 @@ proc semRecordCase(c: PContext, n: PNode, check: var IntSet, pos: var int,
     if skipTypes(typ.elementType, abstractInst).kind in shouldChckCovered:
       chckCovered = true
   of tyForward:
-    errorUndeclaredIdentifier(c, n[0].info, typ.sym.name.s)
+    if typ.sym != nil:
+      errorUndeclaredIdentifier(c, n[0].info, typ.sym.name.s)
+    else:
+      # a generic instance with forward type arguments, see `semGeneric`
+      localError(c.config, n[0].info,
+        "selector type '$1' depends on a type that is not yet defined" % renderTree(n[0][^2]))
   elif not isOrdinalType(typ):
     localError(c.config, n[0].info, "selector must be of an ordinal type")
 
@@ -920,7 +1070,13 @@ proc semRecordNodeAux(c: PContext, n: PNode, check: var IntSet, pos: var int,
         if c.inGenericContext == 0:
           var e = semConstBoolExpr(c, it[0])
           if e.kind != nkIntLit: discard "don't report followup error"
-          elif e.intVal != 0 and branch == nil: branch = it[1]
+          else:
+            # record the evaluated condition in the type's declaration so that
+            # macros inspecting `getImpl` (e.g. `hasCustomPragma`) can tell
+            # which branch was taken (bug #26373):
+            n[i][0] = newSymNode(getSysSym(c.graph, it[0].info,
+                                 if e.intVal != 0: "true" else: "false"), it[0].info)
+            if e.intVal != 0 and branch == nil: branch = n[i][1]
         else:
           # XXX this is still a hard compilation in a generic context, this can
           # result in unresolved generic parameters being treated like real types
@@ -933,11 +1089,14 @@ proc semRecordNodeAux(c: PContext, n: PNode, check: var IntSet, pos: var int,
             let val = getConstExpr(c.module, it[0], c.idgen, c.graph)
             if val == nil or val.kind != nkIntLit:
               cannotResolve = true
-            elif not cannotResolve and val.intVal != 0 and branch == nil:
-              branch = it[1]
+            else:
+              n[i][0] = newSymNode(getSysSym(c.graph, it[0].info,
+                                   if val.intVal != 0: "true" else: "false"), it[0].info)
+              if not cannotResolve and val.intVal != 0 and branch == nil:
+                branch = n[i][1]
       of nkElse:
         checkSonsLen(it, 1, c.config)
-        if branch == nil and not cannotResolve: branch = it[0]
+        if branch == nil and not cannotResolve: branch = n[i][0]
         idx = 0
       else: illFormedAst(n, c.config)
       if c.inGenericContext > 0 and cannotResolve:
@@ -954,7 +1113,7 @@ proc semRecordNodeAux(c: PContext, n: PNode, check: var IntSet, pos: var int,
     elif father.kind in {nkElse, nkOfBranch}:
       father.add newNodeI(nkRecList, n.info)
   of nkRecCase:
-    semRecordCase(c, n, check, pos, father, rectype)
+    semRecordCase(c, n, check, pos, father, rectype, hasCaseFields)
   of nkNilLit:
     if father.kind != nkRecList: father.add newNodeI(nkRecList, n.info)
   of nkRecList:
@@ -982,6 +1141,7 @@ proc semRecordNodeAux(c: PContext, n: PNode, check: var IntSet, pos: var int,
         n[^1] = firstRange(c.config, typ)
         hasDefaultField = true
       propagateToOwner(rectype, typ)
+      rememberFlagUpdate(c, rectype, typ)
     var fieldOwner = if c.inGenericContext > 0: c.getCurrOwner
                      else: rectype.sym
     for i in 0..<n.len-2:
@@ -1068,13 +1228,38 @@ proc tryAddInheritedFields(c: PContext, check: var IntSet, pos: var int,
   else:
     result = true
 
+proc checkUncheckedArrayLast(c: PContext; n: PNode) =
+  ## an `UncheckedArray` field becomes a C flexible array member, it must
+  ## be the last field (#9275)
+  var last: PNode = nil
+  proc walk(c: PContext; n: PNode; last: var PNode) =
+    case n.kind
+    of nkRecList:
+      for it in n: walk(c, it, last)
+    of nkSym, nkRecCase:
+      if last != nil:
+        localError(c.config, last.info,
+          "an 'UncheckedArray' field must be the last field of an object")
+        last = nil
+      if n.kind == nkSym and n.sym.typ != nil and
+          n.sym.typ.skipTypes({tyGenericInst, tyAlias}).kind == tyUncheckedArray:
+        last = n
+    else: discard
+  walk(c, n, last)
+
 proc semObjectNode(c: PContext, n: PNode, prev: PType; flags: TTypeFlags): PType =
   result = nil
   if n.len == 0:
     return newConstraint(c, tyObject)
   if prevIsKind(prev, tyObject) and sfForward notin prev.sym.flags:
     # the symbol already has an object type (likely resem), don't create a new type
-    return skipGenericPrev(prev)
+    result = skipGenericPrev(prev)
+    if tfSumType in result.flags:
+      # but bring the branch names into scope again:
+      let rc = sumTypeCase(result.n)
+      if rc != nil:
+        addSumTypeBranchNames(c, sumTypeScope(c, getCurrOwner(c)), rc[0].sym.typ)
+    return
   var check = initIntSet()
   var pos = 0
   var base, realBase: PType = nil
@@ -1099,7 +1284,7 @@ proc semObjectNode(c: PContext, n: PNode, prev: PType; flags: TTypeFlags): PType
               sfSystemModule notin c.module.flags:
             message(c.config, n.info, warnInheritFromException, "")
           if not tryAddInheritedFields(c, check, pos, concreteBase, n):
-            return newType(tyError, c.idgen, result.owner)
+            return newType(tyError, c.idgen, getCurrOwner(c))
 
       elif concreteBase.kind == tyForward:
         needsForwardUpdate = true
@@ -1117,6 +1302,7 @@ proc semObjectNode(c: PContext, n: PNode, prev: PType; flags: TTypeFlags): PType
     # the entire object needs to be checked again
     c.forwardTypeUpdates.add (getCurrOwner(c), result, n) # we retry in the final pass
   rawAddSon(result, realBase)
+  rememberFlagUpdate(c, result, realBase)
   if realBase == nil and tfInheritable in flags:
     result.incl tfInheritable
   if tfAcyclic in flags: result.incl tfAcyclic
@@ -1128,6 +1314,8 @@ proc semObjectNode(c: PContext, n: PNode, prev: PType; flags: TTypeFlags): PType
       return newType(tyError, c.idgen, result.owner)
 
   semRecordNodeAux(c, n[2], check, pos, result.n, result)
+  if result.sym == nil or sfImportc notin result.sym.flags:
+    checkUncheckedArrayLast(c, result.n)
   if n[0].kind != nkEmpty:
     # dummy symbol for `pragma`:
     var s = newSymS(skType, newIdentNode(getIdent(c.cache, "dummy"), n.info), c)
@@ -1137,6 +1325,26 @@ proc semObjectNode(c: PContext, n: PNode, prev: PType; flags: TTypeFlags): PType
     incl(result, tfFinal)
   if c.inGenericContext == 0 and computeRequiresInit(c, result):
     result.incl tfRequiresInit
+
+proc checkOwnedBase(c: PContext; info: TLineInfo; t: PType) =
+  ## Under `--experimental:ownedRefs`, `owned` applies to the two reference
+  ## counted shared handles only: `ref T` and closures. `seq` and `string`
+  ## are already unique, so `owned` on them is rejected rather than erased.
+  if t.kind != tyOwned or optOwnedRefs in c.config.globalOptions: return
+  let base = t.skipModifier.skipTypes({tyGenericInst, tyAlias, tySink, tyDistinct})
+  case base.kind
+  of tyRef: discard
+  of tyProc:
+    if base.callConv != ccClosure:
+      localError(c.config, info, "'owned' requires a closure, but '" &
+        typeToString(base) & "' is not a closure type")
+  of tyGenericParam, tyTypeDesc, tyFromExpr, tyError, tyAnything, tyUntyped,
+     tyTyped, tyGenericInvocation, tyBuiltInTypeClass, tyUserTypeClass,
+     tyUserTypeClassInst, tyCompositeTypeClass, tyAnd, tyOr, tyNot, tyForward:
+    discard "checked after instantiation"
+  else:
+    localError(c.config, info, "'owned' is only valid for 'ref' and closure types, but got '" &
+      typeToString(base) & "'")
 
 proc semAnyRef(c: PContext; n: PNode; kind: TTypeKind; prev: PType): PType =
   if n.len < 1:
@@ -1183,7 +1391,7 @@ proc semAnyRef(c: PContext; n: PNode; kind: TTypeKind; prev: PType): PType =
     # if not isNilable: result.flags.incl tfNotNil
     case wrapperKind
     of tyOwned:
-      if optOwnedRefs in c.config.globalOptions:
+      if ownedRefsEnabled(c):
         let t = newTypeS(tyOwned, c, result)
         t.incl tfHasOwned
         result = t
@@ -1211,7 +1419,11 @@ proc findEnforcedStaticType(t: PType): PType =
 proc addParamOrResult(c: PContext, param: PSym, kind: TSymKind) =
   if kind == skMacro:
     let staticType = findEnforcedStaticType(param.typ)
-    if staticType != nil:
+    if param.kind == skResult:
+      # already a NimNode (see `maybeAddResult`); a copy would differ from
+      # the routine's result symbol that `return` and injectdestructors use:
+      addDecl(c, param)
+    elif staticType != nil:
       var a = copySym(param, c.idgen)
       a.typ = staticType.base
       addDecl(c, a)
@@ -1355,7 +1567,7 @@ proc liftParamType(c: PContext, procKind: TSymKind, genericParams: PNode,
 
     for i in 0..<paramType.len - 1:
       if paramType[i].kind == tyStatic:
-        var staticCopy = paramType[i].exactReplica
+        var staticCopy = copyType(paramType[i], c.idgen, paramType[i].owner)
         staticCopy.incl tfInferrableStatic
         result.rawAddSon staticCopy
       else:
@@ -1414,7 +1626,17 @@ proc liftParamType(c: PContext, procKind: TSymKind, genericParams: PNode,
                                           allowMetaTypes = true)
       result = recurse(expanded, true)
 
-  of tyUserTypeClasses, tyBuiltInTypeClass, tyCompositeTypeClass,
+  of tyCompositeTypeClass:
+    if anon and paramType.base.kind == tyGenericBody:
+      # `b: distinct Table` after `a: Table`: here `Table` names the implicit
+      # generic param of `a` whose `auto` arguments are bound already, so
+      # lift the generic body again to get a fresh set of them (bug #1385)
+      result = recurse(paramType.base, true)
+    else:
+      result = addImplicitGeneric(c,
+          copyType(paramType, c.idgen, getCurrOwner(c)), paramTypId,
+          info, genericParams, paramName)
+  of tyUserTypeClasses, tyBuiltInTypeClass,
      tyAnd, tyOr, tyNot, tyConcept:
     result = addImplicitGeneric(c,
         copyType(paramType, c.idgen, getCurrOwner(c)), paramTypId,
@@ -1554,7 +1776,11 @@ proc semProcTypeNode(c: PContext, n, genericParams: PNode,
         # if def.typ != nil and def.typ.kind != tyNone:
         # example code that triggers it:
         # proc sort[T](cmp: proc(a, b: T): int = cmp)
-        if not containsGenericType(typ):
+        if typ.kind == tyForward and def.kind == nkNilLit:
+          # `nil` for a type that is still being defined, like
+          # `T = ref object of RootRef; p: proc (x: T = nil)` (#6615)
+          def.typ = typ
+        elif not containsGenericType(typ):
           # check type compatibility between def.typ and typ:
           def = fitNode(c, typ, def, def.info)
         elif typ.kind == tyStatic:
@@ -1653,6 +1879,13 @@ proc semProcTypeNode(c: PContext, n, genericParams: PNode,
             #echo "came here for ", typeToString(r)
             r.incl tfRetType
         r = skipIntLit(r, c.idgen)
+        if isType and kind == skProc and r.kind in {tyVar, tyLent} and
+            tfVarIsPtr notin r.flags:
+          # A procedure that returns a view through 'result' returns a pointer
+          # in C++ (see `asgnToResultVar`); the type of its values must agree
+          # so that a proc can be passed where this type is expected (#25870).
+          if r.state == Sealed: r = copyType(r, c.idgen, r.owner)
+          r.incl tfVarIsPtr
         if kind == skIterator:
           # see tchainediterators
           # in cases like iterator foo(it: iterator): typeof(it)
@@ -1833,12 +2066,13 @@ proc semGeneric(c: PContext, n: PNode, s: PSym, prev: PType): PType =
         # returning `tyGenericInvocation` makes `Option[Foo]` to `tyGenericInvocation` and
         # next time `semGeneric` is called with `Option[Foo]`, containsGenericType(typeof(`Foo`)) == true
         # and `isConcrete == false`.
+        # Do not set `result.sym` here: `typeSectionFinalPass` uses `assignType`
+        # which keeps an existing `sym`, so the instance would end up with the
+        # generic body's symbol and lose its arguments (bug #26368).
         if prev == nil:
           result = newTypeS(tyForward, c)
-          result.sym = s
         else:
           assignType(result, newTypeS(tyForward, c))
-          result.sym = s
         c.forwardTypeUpdates.add (getCurrOwner(c), result, n) #fixes 1500
         return
       else:
@@ -1886,11 +2120,22 @@ proc semTypeExpr(c: PContext, n: PNode; prev: PType): PType =
     result = n.typ.base
     # fix types constructed by macros/template:
     if prev != nil and prev.kind != tyGenericBody and prev.sym != nil:
-      if result.sym.isNil:
+      if result.kind == tyGenericInst:
+        # a generic instance has no symbol of its own but is shared via the
+        # instantiation cache, so it must not be renamed. Alias it instead,
+        # as `semTypeOf` does (bugs #26400, #26412):
+        fixupTypeOf(c, prev, result)
+      elif result.sym.isNil:
         # Behold! you're witnessing enormous power yielded
         # by macros. Only macros can summon unnamed types
         # and cast spell upon AST. Here we need to give
         # it a name taken from left hand side's node
+        if result.state == Sealed:
+          # The unnamed type was loaded from a dependency's NIF and must not
+          # be mutated in place; attach the name to a fresh copy instead.
+          let orig = result
+          result = copyType(orig, c.idgen, getCurrOwner(c))
+          copyTypeProps(c.graph, c.idgen.module, result, orig)
         result.sym = prev.sym
         result.sym.typ = result
       else:
@@ -1934,7 +2179,6 @@ proc semTypeClass(c: PContext, n: PNode, prev: PType): PType =
     return result
 
   let
-    pragmas = n[1]
     inherited = n[2]
 
   var owner = getCurrOwner(c)
@@ -2063,6 +2307,63 @@ proc semStaticType(c: PContext, childNode: PNode, prev: PType): PType =
   result.rawAddSon(base)
   result.incl tfHasStatic
 
+proc semTypeOfImpl(c: PContext; n: PNode): PNode =
+  # Names declared inside `typeof` belong to the typeof, whichever way it is
+  # reached: `semMagic.semTypeOf` (also for `typeof` in a type section, which
+  # `semTypeNode` sends to `semTypeExpr`) or `semTypeOf2`. `defer` closes the
+  # scope also when `compiles` unwinds through here.
+  openScope(c)
+  defer: closeScope(c)
+  var m = BiggestInt 1 # typeOfIter
+  var modifierMode = BiggestInt 0 # CompatibleTypeModifiers
+  type
+    TypeOfParams = enum
+      topMode
+      topModifier
+  if n.len in 3 .. 4:
+    for i in 2 ..< n.len:
+      var argKind = topMode
+      var arg: PNode = nil
+      if n[i].kind == nkExprEqExpr and n[i][0].kind == nkIdent:
+        # named param
+        case n[i][0].ident.s
+        of "mode": argKind = topMode
+        of "modifierMode": argKind = topModifier
+        else:
+          localError(c.config, n.info, "typeof: got unknown parameter name")
+        arg = n[i][1]
+      else:
+        if i == 2:
+          argKind = topMode
+        else:
+          argKind = topModifier
+        arg = n[i]
+      case argKind
+      of topMode:
+        let mode = semConstExpr(c, arg)
+        if mode.kind != nkIntLit:
+          localError(c.config, n.info, "typeof: cannot evaluate 'mode' parameter at compile-time")
+        else:
+          m = mode.intVal
+      of topModifier:
+        let modMode = semConstExpr(c, arg)
+        if modMode.kind != nkIntLit:
+          localError(c.config, n.info, "typeof: cannot evaluate 'modifierMode' parameter at compile-time")
+        else:
+          modifierMode = modMode.intVal
+
+  inc c.inTypeofContext
+  defer: dec c.inTypeofContext # compiles can raise an exception
+  var typExpr = semExprNoDeref(c, n[1], if m == 1: {efInTypeof} else: {})
+  if modifierMode == 0:
+    # CompatibleTypeModifiers
+    typExpr.typ = typExpr.typ.skipTypes({tyVar, tyLent})
+  elif modifierMode == 1:
+    # RemoveTypeModifiers
+    typExpr.typ = typExpr.typ.skipTypes({tyVar, tyLent, tySink})
+
+  result = typExpr
+
 proc semTypeOf(c: PContext; n: PNode; prev: PType): PType =
   openScope(c)
   inc c.inTypeofContext
@@ -2082,18 +2383,7 @@ proc semTypeOf(c: PContext; n: PNode; prev: PType): PType =
   fixupTypeOf(c, prev, result)
 
 proc semTypeOf2(c: PContext; n: PNode; prev: PType): PType =
-  openScope(c)
-  var m = BiggestInt 1 # typeOfIter
-  if n.len == 3:
-    let mode = semConstExpr(c, n[2])
-    if mode.kind != nkIntLit:
-      localError(c.config, n.info, "typeof: cannot evaluate 'mode' parameter at compile-time")
-    else:
-      m = mode.intVal
-  inc c.inTypeofContext
-  defer: dec c.inTypeofContext # compiles can raise an exception
-  let ex = semExprWithType(c, n[1], if m == 1: {efInTypeof} else: {})
-  closeScope(c)
+  let ex = semTypeOfImpl(c, n)
   result = ex.typ
   if result.kind == tyFromExpr:
     result.incl tfNonConstExpr
@@ -2136,7 +2426,7 @@ proc semTypeIdent(c: PContext, n: PNode): PSym =
           localError(c.config, n.info, errTypeExpected)
           return errorSym(c, n)
         result = result.typ.sym.copySym(c.idgen)
-        result.typ = exactReplica(result.typ)
+        result.typ = exactReplica(result.typ, c.idgen)
         result.typ.incl tfUnresolved
 
       if result.kind == skGenericParam:
@@ -2179,7 +2469,7 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
   result = nil
   inc c.inTypeContext
 
-  if c.config.cmd == cmdIdeTools: suggestExpr(c, n)
+  if c.config.ideActive: suggestExpr(c, n)
   case n.kind
   of nkEmpty: result = n.typ
   of nkTypeOfExpr:
@@ -2231,7 +2521,11 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
         case n.len
         of 3:
           result = semTypeNode(c, n[1], prev)
-          if result.kind == tyTypeDesc and tfUnresolved notin result.flags:
+          if result == nil:
+            # malformed code, as seen by nimsuggest (#25818)
+            localError(c.config, n.info, errTypeExpected)
+            result = newOrPrevType(tyError, prev, c)
+          elif result.kind == tyTypeDesc and tfUnresolved notin result.flags:
             result = result.base
           if n[2].kind != nkNilLit:
             localError(c.config, n.info,
@@ -2291,8 +2585,8 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
           (n[0].kind == nkSym and n[0].sym.magic == mTypeOf) or
           (n[0].kind == nkOpenSym and n[0][0].sym.magic == mTypeOf)):
         result = semTypeOf2(c, n, prev)
-      elif op.s == "owned" and optOwnedRefs notin c.config.globalOptions and n.len == 2:
-        result = semTypeExpr(c, n[1], prev)
+      elif op.s == "owned" and not ownedRefsEnabled(c) and n.len == 2:
+        result = semTypeNode(c, n[1], prev)
       else:
         result = semTypeExpr(c, n, prev)
   of nkWhenStmt:
@@ -2364,7 +2658,14 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
       case s.name.s
       of "lent": result = semAnyRef(c, n, tyLent, prev)
       of "sink": result = semAnyRef(c, n, tySink, prev)
-      of "owned": result = semAnyRef(c, n, tyOwned, prev)
+      of "owned":
+        if ownedRefsEnabled(c):
+          result = semAnyRef(c, n, tyOwned, prev)
+          checkOwnedBase(c, n.info, result)
+        else:
+          # `owned` is erased when the feature is off:
+          checkSonsLen(n, 2, c.config)
+          result = semTypeNode(c, n[1], prev)
       else: result = semGeneric(c, n, s, prev)
     else: result = semGeneric(c, n, s, prev)
   of nkDotExpr:
@@ -2410,10 +2711,17 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
         # bugfix: keep the fresh id for aliases to integral types:
         if s.typ.kind notin {tyBool, tyChar, tyInt..tyInt64, tyFloat..tyFloat128,
                              tyUInt..tyUInt64}:
-          prev.itemId = s.typ.itemId
+          prev.bindingId = s.typ.bindingId
         result = prev
   of nkSym:
     let s = getGenSym(c, n.sym)
+    if s.kind == skGenericParam and s.typ != nil and
+        s.typ.kind == tyGenericParam and s.typ.len == 0 and
+        tfWildcard in s.typ.flags:
+      # a generic param passed as a symbol, for example created by
+      # `genSym(nskGenericParam)` (#4939); see `semTypeIdent`
+      s.transitionGenericParamToType()
+      s.typ.excl tfWildcard
     if s.typ != nil and (s.kind == skType or s.typ.kind == tyTypeDesc):
       var t =
         if s.kind == skType:
@@ -2579,8 +2887,8 @@ proc processMagicType(c: PContext, m: PSym) =
     setMagicIntegral(c.config, m, tyIterable, 0)
     rawAddSon(m.typ, newTypeS(tyNone, c))
   of mPNimrodNode:
+    # its hooks count the VM's handle, see `liftdestructors.nimNodeOp`:
     incl m.typ, tfTriggersCompileTime
-    incl m.typ, tfCheckedForDestructor
   of mException: discard
   of mBuiltinType:
     case m.name.s
@@ -2617,6 +2925,12 @@ proc semGenericParamList(c: PContext, n: PNode, father: PType = nil): PNode =
 
       if constraint.kind != nkEmpty:
         typ = semTypeNode(c, constraint, nil)
+        if typ.kind in {tySet, tyArray, tySequence, tyUncheckedArray} and
+            typ.elementType.kind == tyNone:
+          # a bare `seq` etc. is the type class of all seqs, it must not share
+          # the generic param of the magic type between constraints (#8435);
+          # see `typeSectionFinalPass`
+          typ = newTypeS(tyBuiltInTypeClass, c, newTypeS(typ.kind, c))
         if typ.kind != tyStatic or typ.len == 0:
           if typ.kind == tyTypeDesc:
             if typ.elementType.kind == tyNone:
@@ -2629,7 +2943,11 @@ proc semGenericParamList(c: PContext, n: PNode, father: PType = nil): PNode =
         def = semConstExpr(c, def)
         if typ == nil:
           if def.typ.kind != tyTypeDesc:
-            typ = newTypeS(tyStatic, c, def.typ)
+            # not `static[int literal(3)]`, see #9942
+            typ = newTypeS(tyStatic, c, def.typ.skipIntLit(c.idgen))
+            typ.incl tfHasStatic
+            if not containsGenericType(def.typ):
+              def = fitNode(c, typ, def, def.info)
         else:
           # the following line fixes ``TV2*[T:SomeNumber=TR] = array[0..1, T]``
           # from manyloc/named_argument_bug/triengine:

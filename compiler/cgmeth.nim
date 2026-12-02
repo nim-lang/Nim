@@ -64,7 +64,7 @@ proc methodCall*(n: PNode; conf: ConfigRef): PNode =
     localError(conf, n.info, "'" & $result[0] & "' lacks a dispatcher")
 
 type
-  MethodResult = enum No, Invalid, Yes
+  MethodResult = enum No, Invalid, Yes, VarRefSubtype
 
 proc sameMethodBucket(a, b: PSym; multiMethods: bool): MethodResult =
   result = No
@@ -77,10 +77,14 @@ proc sameMethodBucket(a, b: PSym; multiMethods: bool): MethodResult =
     inc i
     var aa = x
     var bb = y
+    var isVar = false
+    var varRef = false # `var ref T`: not covariant
     while true:
       aa = skipTypes(aa, {tyGenericInst, tyAlias})
       bb = skipTypes(bb, {tyGenericInst, tyAlias})
       if aa.kind == bb.kind and aa.kind in {tyVar, tyPtr, tyRef, tyLent, tySink}:
+        if isVar and aa.kind in {tyPtr, tyRef}: varRef = true
+        isVar = aa.kind == tyVar
         aa = aa.elementType
         bb = bb.elementType
       else:
@@ -90,6 +94,8 @@ proc sameMethodBucket(a, b: PSym; multiMethods: bool): MethodResult =
         result = Yes
     elif aa.kind == tyObject and bb.kind == tyObject and (i == 1 or multiMethods):
       let diff = inheritanceDiff(bb, aa)
+      if diff < 0 and varRef:
+        return VarRefSubtype
       if diff < 0:
         if result != Invalid:
           result = Yes
@@ -160,7 +166,17 @@ proc fixupDispatcher(meth, disp: PSym; conf: ConfigRef) =
 proc methodDef*(g: ModuleGraph; idgen: IdGenerator; s: PSym) =
   var witness: PSym = nil
   if s.typ.firstParamType.owner.getModule != s.getModule and vtables in g.config.features and not
-      g.config.isDefined("nimInternalNonVtablesTesting"):
+      g.config.isDefined("nimInternalNonVtablesTesting") and sfFromGeneric notin s.flags:
+    # `sfFromGeneric` excepted: this is the same-module restriction for vtable
+    # slot placement, and it must be judged on the GENERIC method, not on an
+    # instance. The generic `method skip[T](x: Input[T])` never reaches here
+    # (`semMethodPrototype` registers generic methods via `addMethodToGeneric`,
+    # bypassing `methodDef`); only its instance `skip[string]` does, and that
+    # instance's first-param type `Input[string]` is owned by whichever module
+    # first instantiated it (`tparsecombnum`, which `import parsecomb`s and uses
+    # it), NOT by `Input[T]`'s defining module — so the comparison spuriously
+    # fails for a method that is perfectly legal at the generic level. (Concrete
+    # methods, `sfFromGeneric notin flags`, are still checked.)
     localError(g.config, s.info, errGenerated, "method `" & s.name.s &
           "` can be defined only in the same module with its type (" & s.typ.firstParamType.typeToString() & ")")
   if sfImportc in s.flags:
@@ -180,17 +196,27 @@ proc methodDef*(g: ModuleGraph; idgen: IdGenerator; s: PSym) =
            g.methods[i].methods[0] != s:
         # already exists due to forwarding definition?
         localError(g.config, s.info, "method is not a base")
+      logMethodDef(g, s)
       return
     of No: discard
     of Invalid:
       if witness.isNil: witness = g.methods[i].methods[0]
+    of VarRefSubtype:
+      # there is no subtype relation between `var ref Base` and
+      # `var ref Derived` (#4312)
+      localError(g.config, s.info, "method '" & s.name.s &
+        "' cannot override the method defined here: " &
+        g.config$g.methods[i].methods[0].info &
+        "; a 'var ref' parameter cannot be refined to a subtype")
+      return
   # create a new dispatcher:
   # stores the id and the position
-  if s.typ.firstParamType.skipTypes(skipPtrs).itemId notin g.bucketTable:
-    g.bucketTable[s.typ.firstParamType.skipTypes(skipPtrs).itemId] = 1
+  if s.typ.firstParamType.skipTypes(skipPtrs).bindingId notin g.bucketTable:
+    g.bucketTable[s.typ.firstParamType.skipTypes(skipPtrs).bindingId] = 1
   else:
-    g.bucketTable.inc(s.typ.firstParamType.skipTypes(skipPtrs).itemId)
+    g.bucketTable.inc(s.typ.firstParamType.skipTypes(skipPtrs).bindingId)
   g.methods.add((methods: @[s], dispatcher: createDispatcher(s, g, idgen)))
+  logMethodDef(g, s)
   #echo "adding ", s.info
   if witness != nil:
     localError(g.config, s.info, "invalid declaration order; cannot attach '" & s.name.s &

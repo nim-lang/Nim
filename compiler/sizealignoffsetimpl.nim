@@ -52,7 +52,10 @@ proc align*(arg: var OffsetAccum; value: int32) =
   if value == szUnknownSize or arg.maxAlign == szUnknownSize or arg.offset == szUnknownSize:
     arg.maxAlign = szUnknownSize
     arg.offset = szUnknownSize
-  else:
+  elif value > 0:
+    # an alignment of 0 means "no alignment requirement": only ``void``
+    # fields have it and they occupy no storage, so they must leave the
+    # offset untouched -- ``align(offset, 0)`` would zero it (#26225)
     arg.maxAlign = max(value, arg.maxAlign)
     arg.offset = align(arg.offset, value)
 
@@ -264,7 +267,11 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
   of tyArray:
     computeSizeAlign(conf, typ.elementType)
     let elemSize = typ.elementType.size
-    let len = lengthOrd(conf, typ.indexType)
+    let len =
+      if typ.indexType.kind in {tyGenericParam, tyNone}:
+        NegOne # unbound index type, e.g. `sizeof(array)`
+      else:
+        lengthOrd(conf, typ.indexType)
     if elemSize < 0:
       typ.size = elemSize
       typ.align = int16(elemSize)
@@ -272,7 +279,10 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
       typ.size = szUnknownSize
       typ.align = szUnknownSize
     else:
-      typ.size = toInt64Checked(len * int32(elemSize), szTooBigSize)
+      # the C backend emits `array[0, T]` as `T[1]` (C has no zero-length
+      # arrays), so reserve one element here as well (bug #26220):
+      let n = if len == Zero: One else: len
+      typ.size = toInt64Checked(n * toInt128(elemSize), szTooBigSize)
       typ.align = typ.elementType.align
 
   of tyUncheckedArray:
@@ -300,9 +310,13 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
         typ.size = 8
         typ.align = int16(conf.floatInt64Align)
   of tySet:
-    if typ.elementType.kind == tyGenericParam:
+    if typ.elementType.kind in {tyGenericParam, tyNone}:
       typ.size = szUncomputedSize
       typ.align = szUncomputedSize
+    elif lengthOrd(conf, typ.elementType) > toInt128(MaxSetElements):
+      # an error is reported elsewhere (#8141)
+      typ.size = szUnknownSize
+      typ.align = szUnknownSize
     else:
       let length = toInt64(lengthOrd(conf, typ.elementType))
       if length <= 8:
@@ -382,7 +396,11 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
         else:
           computeUnionObjectOffsetsFoldFunction(conf, typ.n, tfPacked in typ.flags, accum)
       elif tfPacked in typ.flags:
-        accum.maxAlign = 1
+        # A packed C++ derived object still has the alignment requirement of
+        # its base subobject. Its fields remain packed, but the complete
+        # object must be rounded to the base alignment.
+        if conf.backend != backendCpp or typ.baseClass == nil:
+          accum.maxAlign = 1
         computeObjectOffsetsFoldFunction(conf, typ.n, true, accum)
       else:
         if typ.baseClass == nil and lacksMTypeField(typ) and typ.n.len == 1 and
@@ -394,9 +412,10 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
           accum.offset = 1
         computeObjectOffsetsFoldFunction(conf, typ.n, false, accum)
       let paddingAtEnd = int16(accum.finish())
-      if typ.sym != nil and
-         typ.sym.flags * {sfCompilerProc, sfImportc} == {sfImportc} and
-         tfCompleteStruct notin typ.flags:
+      if (typ.sym != nil and
+          typ.sym.flags * {sfCompilerProc, sfImportc} == {sfImportc} and
+          tfCompleteStruct notin typ.flags) or
+         tfIncompleteStruct in typ.flags:
         typ.size = szUnknownSize
         typ.align = szUnknownSize
         typ.paddingAtEnd = szUnknownSize
@@ -511,11 +530,12 @@ template foldOffsetOf*(conf: ConfigRef; n: PNode; fallback: PNode): PNode =
       dotExpr = nil
       localError(config, node.info, "can't compute offsetof on this ast")
 
-  assert dotExpr != nil
-  let value = dotExpr[0]
-  let member = dotExpr[1]
-  computeSizeAlign(config, value.typ)
-  let offset = member.sym.offset
+  # `dotExpr` is nil after the error above, which `nim check` survives (#17693)
+  let offset =
+    if dotExpr != nil and dotExpr[1].kind == nkSym:
+      computeSizeAlign(config, dotExpr[0].typ)
+      dotExpr[1].sym.offset
+    else: -1
   if offset >= 0:
     let tmp = newIntNode(nkIntLit, offset)
     tmp.info = node.info

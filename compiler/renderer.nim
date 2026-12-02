@@ -537,10 +537,6 @@ proc putNL(g: var TSrcGen, indent: int) =
   g.lineLen = indent
   g.pendingWhitespace = -1
 
-proc previousNL(g: TSrcGen): bool =
-  result = g.pendingNL >= 0 or (g.tokens.len > 0 and
-                                g.tokens[^1].kind == tkSpaces)
-
 proc putNL(g: var TSrcGen) =
   putNL(g, g.indent)
 
@@ -645,28 +641,6 @@ proc maxLineLength(s: string): int =
     else:
       inc(lineLen)
       inc(i)
-
-proc putRawStr(g: var TSrcGen, kind: TokType, s: string) =
-  var i = 0
-  let hi = s.len - 1
-  var str = ""
-  while i <= hi:
-    case s[i]
-    of '\r':
-      put(g, kind, str)
-      str = ""
-      inc(i)
-      if i <= hi and s[i] == '\n': inc(i)
-      optNL(g, 0)
-    of '\n':
-      put(g, kind, str)
-      str = ""
-      inc(i)
-      optNL(g, 0)
-    else:
-      str.add(s[i])
-      inc(i)
-  put(g, kind, str)
 
 proc containsNL(s: string): bool =
   for i in 0..<s.len:
@@ -1125,12 +1099,38 @@ proc gstmts(g: var TSrcGen, n: PNode, c: TContext, doIndent=true) =
     optNL(g)
 
 
+proc gstmtListExpr(g: var TSrcGen, n: PNode) =
+  ## A statement list in expression position is written `(a; b)`: without the
+  ## parentheses `(if a: b else: c) & t` is an `if` followed by a dangling
+  ## `& t`, and `(block: ...; s).len` applies `.len` to `s` alone.
+  ## After `(` the parser reads statements only if a keyword or a `;` comes
+  ## first, so the `;` after the first statement cannot be left out.
+  # `lsub` has no length for a statement list, so that an operand of this
+  # kind keeps the line breaks around it that it always had
+  var length = 2 * n.len
+  for i in 0..<n.len: length += lsub(g, n[i])
+  let oneLine = fits(g, g.lineLen + length)
+  put(g, tkParLe, "(")
+  if not oneLine: indentNL(g)
+  var first = true
+  for i in 0..<n.len:
+    # a transformation can leave an empty node behind; it is no statement
+    if n[i].kind == nkEmpty: continue
+    if not first:
+      put(g, tkSemiColon, ";")
+      if oneLine: put(g, tkSpaces, Space)
+      else: optNL(g)
+    first = false
+    if n[i].kind in {nkStmtList, nkStmtListExpr, nkStmtListType}:
+      gstmts(g, n[i], emptyContext, doIndent = false)
+    else:
+      gsub(g, n[i], fromStmtList = true)
+    gcoms(g)
+  if not oneLine: dedent(g)
+  put(g, tkParRi, ")")
+
 proc gcond(g: var TSrcGen, n: PNode) =
-  if n.kind == nkStmtListExpr:
-    put(g, tkParLe, "(")
   gsub(g, n)
-  if n.kind == nkStmtListExpr:
-    put(g, tkParRi, ")")
 
 proc gif(g: var TSrcGen, n: PNode) =
   var c: TContext = initContext()
@@ -1448,6 +1448,19 @@ const postExprBlocks = {nkStmtList, nkStmtListExpr,
   nkOfBranch, nkElifBranch, nkElse,
   nkExceptBranch, nkFinally, nkDo}
 
+proc gpostBlock(g: var TSrcGen, n: PNode, i: int) =
+  ## A statement list after `:` or `do:` is a block, not an operand: it keeps
+  ## the form of a block whatever its kind.
+  if i < n.len and n[i].kind == nkStmtListExpr:
+    if n[i].len == 1 and n[i][0].kind == nkDiscardStmt:
+      put(g, tkParLe, "(")
+      gsub(g, n[i][0])
+      put(g, tkParRi, ")")
+    else:
+      gstmts(g, n[i], emptyContext)
+  else:
+    gsub(g, n, i)
+
 proc postStatements(g: var TSrcGen, n: PNode, i: int, fromStmtList: bool) =
   var i = i
   if n[i].kind in {nkStmtList, nkStmtListExpr}:
@@ -1457,7 +1470,7 @@ proc postStatements(g: var TSrcGen, n: PNode, i: int, fromStmtList: bool) =
       put(g, tkSpaces, Space)
       put(g, tkDo, "do")
       put(g, tkColon, ":")
-  gsub(g, n, i)
+  gpostBlock(g, n, i)
   i.inc
   for j in i ..< n.len:
     if n[j].kind == nkDo:
@@ -1466,7 +1479,7 @@ proc postStatements(g: var TSrcGen, n: PNode, i: int, fromStmtList: bool) =
       optNL(g)
       put(g, tkDo, "do")
       put(g, tkColon, ":")
-    gsub(g, n, j)
+    gpostBlock(g, n, j)
 
 proc isCustomLit(n: PNode): bool =
   if n.len == 2 and n[0].kind == nkRStrLit:
@@ -1784,7 +1797,6 @@ proc gsub(g: var TSrcGen, n: PNode, c: TContext, fromStmtList = false) =
     gsub(g, n, 1)
   of nkInfix:
     if n.len < 3:
-      var i = 0
       put(g, tkOpr, "Too few children for nkInfix")
       return
     let oldLineLen = g.lineLen # we cache this because lineLen gets updated below
@@ -1989,7 +2001,9 @@ proc gsub(g: var TSrcGen, n: PNode, c: TContext, fromStmtList = false) =
     put(g, tkSpaces, Space)
     putWithSpace(g, tkEquals, "=")
     gsub(g, n, 1)
-  of nkStmtList, nkStmtListExpr, nkStmtListType:
+  of nkStmtListExpr:
+    gstmtListExpr(g, n)
+  of nkStmtList, nkStmtListType:
     if n.len == 1 and n[0].kind == nkDiscardStmt:
       put(g, tkParLe, "(")
       gsub(g, n[0])
@@ -2076,7 +2090,6 @@ proc gsub(g: var TSrcGen, n: PNode, c: TContext, fromStmtList = false) =
   of nkPragma:
     if g.inPragma <= 0:
       inc g.inPragma
-      #if not previousNL(g):
       put(g, tkSpaces, Space)
       put(g, tkCurlyDotLe, "{.")
       gcomma(g, n, emptyContext)

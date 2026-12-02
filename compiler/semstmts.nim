@@ -17,18 +17,14 @@ const
   errInvalidControlFlowX = "invalid control flow: $1"
   errSelectorMustBeOfCertainTypes = "selector must be of an ordinal type, float or string"
   errExprCannotBeRaised = "only a 'ref object' can be raised"
-  errBreakOnlyInLoop = "'break' only allowed in loop construct"
   errExceptionAlreadyHandled = "exception already handled"
   errYieldNotAllowedHere = "'yield' only allowed in an iterator"
-  errYieldNotAllowedInTryStmt = "'yield' cannot be used within 'try' in a non-inlined iterator"
-  errInvalidNumberOfYieldExpr = "invalid number of 'yield' expressions"
   errCannotReturnExpr = "current routine cannot return an expression"
   errGenericLambdaNotAllowed = "A nested proc can have generic parameters only when " &
     "it is used as an operand to another routine and the types " &
     "of the generic paramers can be inferred from the expected signature."
   errCannotInferTypeOfTheLiteral = "cannot infer the type of the $1"
   errCannotInferReturnType = "cannot infer the return type of '$1'"
-  errCannotInferStaticParam = "cannot infer the value of the static param '$1'"
   errProcHasNoConcreteType = "'$1' doesn't have a concrete type, due to unspecified generic parameters."
   errLetNeedsInit = "'let' symbol requires an initialization"
   errThreadvarCannotInit = "a thread var cannot be initialized explicitly; this would only run for the main thread"
@@ -531,7 +527,7 @@ proc semUsing(c: PContext; n: PNode): PNode =
   if not isTopLevel(c): localError(c.config, n.info, errXOnlyAtModuleScope % "using")
   for i in 0..<n.len:
     var a = n[i]
-    if c.config.cmd == cmdIdeTools: suggestStmt(c, a)
+    if c.config.ideActive: suggestStmt(c, a)
     if a.kind == nkCommentStmt: continue
     if a.kind notin {nkIdentDefs, nkVarTuple, nkConstDef}: illFormedAst(a, c.config)
     checkMinSonsLen(a, 3, c.config)
@@ -545,7 +541,6 @@ proc semUsing(c: PContext; n: PNode): PNode =
         strTableIncl(c.signatures, v)
     else:
       localError(c.config, a.info, "'using' section must have a type")
-    var def: PNode
     if a[^1].kind != nkEmpty:
       localError(c.config, a.info, "'using' sections cannot contain assignments")
 
@@ -838,7 +833,7 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
 
   for i in 0..<n.len:
     var a = n[i]
-    if c.config.cmd == cmdIdeTools: suggestStmt(c, a)
+    if c.config.ideActive: suggestStmt(c, a)
     if a.kind == nkCommentStmt: continue
     if a.kind notin {nkIdentDefs, nkVarTuple}: illFormedAst(a, c.config)
     checkMinSonsLen(a, 3, c.config)
@@ -905,6 +900,12 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
 
     # this can only happen for errornous var statements:
     if typ == nil: continue
+
+    if a[^1].kind == nkEmpty and typ.kind == tyTypeDesc and
+        c.p.owner.kind != skMacro and c.matchedConcept == nil and
+        c.inGenericContext == 0:
+      # `var a: typedesc` is as invalid as `var a = int` (#8654)
+      typFlags.incl taProcContextIsNotMacro
 
     if c.matchedConcept != nil:
       typFlags.incl taConcept
@@ -981,7 +982,7 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
         if sfCompileTime in v.flags:
           var x = newNodeI(result.kind, v.info)
           x.add result[i]
-          vm.setupCompileTimeVar(c.module, c.idgen, c.graph, x)
+          vm.setupCompileTimeVar(c.module, c.idgen, c.graph, x, c)
         if v.flags * {sfGlobal, sfThread} == {sfGlobal}:
           message(c.config, v.info, hintGlobalVar)
         if {sfGlobal, sfPure} <= v.flags:
@@ -994,7 +995,7 @@ proc semConst(c: PContext, n: PNode): PNode =
   var b: PNode
   for i in 0..<n.len:
     var a = n[i]
-    if c.config.cmd == cmdIdeTools: suggestStmt(c, a)
+    if c.config.ideActive: suggestStmt(c, a)
     if a.kind == nkCommentStmt: continue
     if a.kind notin {nkConstDef, nkVarTuple}: illFormedAst(a, c.config)
     checkMinSonsLen(a, 3, c.config)
@@ -1041,6 +1042,8 @@ proc semConst(c: PContext, n: PNode): PNode =
         typFlags.incl taConcept
       typeAllowedCheck(c, a.info, typ, skConst, typFlags)
     closeScope(c)
+    when defined(nimVmRoundtripCheck):
+      vmvalue.vmRoundtripCheck(c.config, def, typ)
 
     if a.kind == nkVarTuple:
       # generate new section from tuple unpacking and embed it into this one
@@ -1331,6 +1334,15 @@ proc semFor(c: PContext, n: PNode; flags: TExprFlags): PNode =
     result.typ = result.lastSon.typ
   closeScope(c)
 
+proc sumTypeObject(t: PType): PType =
+  ## The object type of the sum type `t`, seen through `var`, `ref`, etc.
+  ## nil if `t` is not a sum type.
+  let t = t.skipTypes(abstractInst + {tyVar, tyLent, tyRef, tyPtr} - {tyDistinct})
+  result = if t.kind == tyObject and tfSumType in t.flags: t else: nil
+
+proc semSumTypeCase(c: PContext; n: PNode; objType: PType;
+                    flags: TExprFlags; expectedType: PType): PNode
+
 proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   result = n
   checkMinSonsLen(n, 2, c.config)
@@ -1349,6 +1361,9 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
   else:
     popCaseContext(c)
     closeScope(c)
+    let objType = sumTypeObject(n[0].typ)
+    if objType != nil:
+      return semSumTypeCase(c, n, objType, flags, expectedType)
     return handleCaseStmtMacro(c, n, flags)
   template invalidOrderOfBranches(n: PNode) =
     localError(c.config, n.info, "invalid order of case branches")
@@ -1364,6 +1379,14 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
     of nkOfBranch:
       if hasElse: invalidOrderOfBranches(x)
       checkMinSonsLen(x, 2, c.config)
+      for j in 0..<x.len-1:
+        if isSumTypePattern(c, x[j]):
+          localError(c.config, x[j].info,
+            "a pattern requires a sum type, but the selector is of type '$1'" %
+              typeToString(n[0].typ))
+          popCaseContext(c)
+          closeScope(c)
+          return errorNode(c, n)
       semCaseBranch(c, n, x, i, covered)
       var last = x.len-1
       x[last] = semExprBranchScope(c, x[last], expectedType)
@@ -1397,8 +1420,10 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
     if covered == toCover(c, n[0].typ):
       hasElse = true
     elif n[0].typ.skipTypes(abstractRange).kind in {tyEnum, tyChar}:
-      localError(c.config, n.info, "not all cases are covered; missing: $1" %
-                 formatMissingEnums(c, n))
+      let missing = formatMissingEnums(c, n)
+      # nothing is missing if a duplicate label inflated `covered`:
+      if missing != "{}":
+        localError(c.config, n.info, "not all cases are covered; missing: $1" % missing)
     else:
       localError(c.config, n.info, "not all cases are covered")
   popCaseContext(c)
@@ -1417,6 +1442,165 @@ proc semCase(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil
         it[j] = fitNode(c, typ, it[j], it[j].info)
     result.typ = typ
 
+
+proc sumTypeBranchIdent(c: PContext; n: PNode): PIdent =
+  ## The branch name of a pattern head: `Branch`, `module.Branch` or a
+  ## symbol bound by a template or generic.
+  case n.kind
+  of nkIdent, nkAccQuoted: result = considerQuotedIdent(c, n)
+  of nkSym: result = n.sym.name
+  of nkSymChoices: result = n[0].sym.name
+  of nkOpenSym: result = sumTypeBranchIdent(c, n[0])
+  of nkDotExpr: result = sumTypeBranchIdent(c, n[1])
+  else: result = nil
+
+proc sumTypeDeclBranch(rc: PNode; e: PSym): PNode =
+  ## The `of` branch of the sum type's record case that declares `e`.
+  result = nil
+  for i in 1..<rc.len:
+    let b = rc[i]
+    for j in 0..<b.len-1:
+      if b[j].kind in nkIntLit..nkUInt64Lit and b[j].intVal == e.position: return b
+
+proc collectBranchFields(n: PNode; result: var seq[PSym]; nested: var bool) =
+  ## The fields of a branch in declaration order. A nested `case` ends them
+  ## after its discriminator: the fields of its branches and the fields
+  ## after it have no fixed position.
+  if nested: return
+  case n.kind
+  of nkSym: result.add n.sym
+  of nkRecList:
+    for it in n: collectBranchFields(it, result, nested)
+  of nkRecCase:
+    collectBranchFields(n[0], result, nested)
+    nested = true
+  else: discard
+
+proc isUnderscore(n: PNode): bool {.inline.} =
+  n.kind == nkIdent and n.ident.s == "_"
+
+proc semSumTypeCase(c: PContext; n: PNode; objType: PType;
+                    flags: TExprFlags; expectedType: PType): PNode =
+  ## `case x of Branch(a, b): body` is rewritten to an ordinary `case` over
+  ## the hidden discriminator of `x`. The bindings `a` and `b` become
+  ## templates that expand to the (otherwise inaccessible) fields of the
+  ## branch. If `x` is a mutable location they are views of the fields,
+  ## otherwise the fields are bound by value.
+  let rc = sumTypeCase(objType.n)
+  let enumType = rc[0].sym.typ
+  var sel = n[0]
+  var tmpDecl: PNode = nil
+  if not (sel.kind == nkSym or
+      (sel.kind == nkHiddenDeref and sel[0].kind == nkSym)):
+    # evaluate the selector only once:
+    # named after the selector so that error messages about the bindings
+    # read like the field access they stand for; it is never added to a scope:
+    let tmp = newSym(skLet, getIdent(c.cache, renderTree(sel, {renderNoComments})),
+                     c.idgen, getCurrOwner(c), sel.info)
+    var val = sel
+    let selType = sel.typ.skipTypes({tyVar, tyLent})
+    if selType.skipTypes(abstractInst).kind notin {tyRef, tyPtr} and
+        isAssignable(c.p.owner, sel) in {arLValue, arLocalLValue}:
+      # a mutable location: refer to it, the bindings are views. The
+      # temporary is a `var T` so that the views can neither be captured
+      # nor escape:
+      tmp.typ = makeVarType(c, selType)
+      val = newTreeIT(nkHiddenAddr, sel.info, tmp.typ, sel)
+      sel = newTreeIT(nkHiddenDeref, sel.info, selType, newSymNode(tmp))
+    else:
+      # an immutable location or a value: the bindings are bound by value
+      tmp.typ = selType
+      sel = newSymNode(tmp)
+    tmpDecl = newTreeI(nkLetSection, n.info,
+      newTreeI(nkIdentDefs, n.info, newSymNode(tmp), c.graph.emptyNode, val))
+
+  var r = newNodeI(nkCaseStmt, n.info)
+  r.add newTreeI(nkDotExpr, n[0].info, sel, newSymNode(rc[0].sym, n[0].info))
+  for i in 1..<n.len:
+    let x = n[i]
+    if x.kind != nkOfBranch:
+      r.add x
+      continue
+    var b = newNodeI(nkOfBranch, x.info)
+    var templates: seq[PNode] = @[]
+    for j in 0..<x.len-1:
+      let p = x[j]
+      let hasArgs = p.kind in nkCallKinds
+      let head = if hasArgs: p[0] else: p
+      let names = if head.kind == nkCurly: head.sons else: @[head]
+      if names.len == 0:
+        localError(c.config, head.info, "a set pattern needs at least one branch")
+      var declBranch: PNode = nil
+      for nameNode in names:
+        let ident = sumTypeBranchIdent(c, nameNode)
+        var e = if ident != nil: getSymFromList(enumType.n, ident) else: nil
+        if e != nil and nameNode.kind == nkDotExpr:
+          # `module.Branch`: the module must provide this very branch
+          let q = qualifiedLookUp(c, nameNode, {checkModule})
+          if q == nil or q.id != e.id: e = nil
+        if e == nil:
+          localError(c.config, nameNode.info, "undeclared sum type branch: " &
+            renderTree(nameNode, {renderNoComments}))
+          continue
+        let db = sumTypeDeclBranch(rc, e)
+        if declBranch == nil:
+          declBranch = db
+        elif db != declBranch:
+          localError(c.config, nameNode.info,
+            "branches in set pattern must come from the same `of` declaration")
+        b.add newIntTypeNode(e.position, enumType)
+        b[^1].info = nameNode.info
+      if hasArgs and p.len > 1 and declBranch != nil:
+        if x.len > 2:
+          localError(c.config, p.info,
+            "bindings require a single pattern in an `of` branch")
+          continue
+        var fields: seq[PSym] = @[]
+        var nested = false
+        collectBranchFields(declBranch[^1], fields, nested)
+        if p.len-1 > fields.len:
+          localError(c.config, p[fields.len+1].info,
+            if nested: "cannot bind the fields of a nested `case` or the fields after it"
+            else: "too many bindings for sum type branch")
+        var bound = initIntSet()
+        for k in 1..min(p.len-1, fields.len):
+          let a = p[k]
+          if isUnderscore(a): continue
+          if a.kind notin {nkIdent, nkAccQuoted, nkSym}:
+            localError(c.config, a.info, "identifier expected, but found: " &
+              renderTree(a, {renderNoComments}))
+            continue
+          if bound.containsOrIncl(considerQuotedIdent(c, a).id):
+            localError(c.config, a.info, "duplicate binding: " &
+              renderTree(a, {renderNoComments}))
+            continue
+          if not fieldVisible(c, fields[k-1]):
+            localError(c.config, a.info,
+              "the field '$1' is not accessible." % fields[k-1].name.s)
+            continue
+          # template a(): untyped = sel.field
+          let access = newTreeI(nkDotExpr, a.info, copyTree(sel),
+                                newSymNode(fields[k-1], a.info))
+          templates.add newTreeI(nkTemplateDef, a.info, a, c.graph.emptyNode,
+            c.graph.emptyNode,
+            newTreeI(nkFormalParams, a.info, newIdentNode(getIdent(c.cache, "untyped"), a.info)),
+            c.graph.emptyNode, c.graph.emptyNode, access)
+    if templates.len > 0:
+      var body = newNodeI(nkStmtList, x[^1].info)
+      for t in templates: body.add t
+      body.add x[^1]
+      b.add body
+    else:
+      b.add x[^1]
+    r.add b
+  result = semCase(c, r, flags, expectedType)
+  if tmpDecl != nil:
+    let typ = result.typ
+    if typ == nil or typ.kind == tyVoid:
+      result = newTreeI(nkStmtList, n.info, tmpDecl, result)
+    else:
+      result = newTreeIT(nkStmtListExpr, n.info, typ, tmpDecl, result)
+
 proc semRaise(c: PContext, n: PNode): PNode =
   result = n
   checkSonsLen(n, 1, c.config)
@@ -1427,7 +1611,7 @@ proc semRaise(c: PContext, n: PNode): PNode =
       typ = typ.skipTypes({tyAlias, tyGenericInst, tyOwned})
       if typ.kind != tyRef:
         localError(c.config, n.info, errExprCannotBeRaised)
-      if typ.len > 0 and not isException(typ.elementType):
+      elif typ.len > 0 and not isException(typ.elementType):
         localError(c.config, n.info, "raised object of type $1 does not inherit from Exception" % typeToString(typ))
 
 proc addGenericParamListToScope(c: PContext, n: PNode) =
@@ -1535,7 +1719,7 @@ proc typeSectionLeftSidePass(c: PContext, n: PNode) =
   while i < n.len: # n may grow due to type pragma macros
     var a = n[i]
     when defined(nimsuggest):
-      if c.config.cmd == cmdIdeTools:
+      if c.config.ideActive:
         inc c.inTypeContext
         suggestStmt(c, a)
         dec c.inTypeContext
@@ -1812,7 +1996,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
   var remainingOwners = initIntSet()
   for (owner, _, _) in c.forwardTypeUpdates:
     remainingOwners.incl owner.id
-  
+
   while c.forwardTypeUpdates.len > 0:
     let pending = move c.forwardTypeUpdates
     var madeProgress = false
@@ -1824,12 +2008,12 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
       var reified = semTypeNode(c, typeNode, nil)
       assert reified != nil
       assignType(typ, reified)
-      typ.itemId = reified.itemId  # same id
+      typ.bindingId = reified.bindingId  # same id
       if containsForwardType(typ):
         c.forwardTypeUpdates.add (owner, typ, typeNode)
       elif not remainingOwners.missingOrExcl(owner.id):
         madeProgress = true
-    
+
     if not madeProgress:
       # can't error here unfortunately
       break
@@ -1837,6 +2021,24 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
   for (owner, field, expectedType) in c.forwardFieldUpdates:
     semDelayedFieldDefault(c, owner, expectedType, field)
   c.forwardFieldUpdates = @[]
+
+  # a son that still was a `tyForward` could not propagate `tfHasAsgn` and
+  # friends to its owner back then, see `rememberFlagUpdate`. Now that every
+  # forward declaration has a body, redo those propagations. They are recorded
+  # in declaration order rather than dependency order and an owner can itself
+  # be the son of another pair, so repeat until nothing changes; this
+  # terminates because flags are only ever added.
+  if c.forwardFlagUpdates.len > 0:
+    let updates = move c.forwardFlagUpdates
+    c.staleTypeFlags = initIntSet()
+    var changed = true
+    while changed:
+      changed = false
+      for (owner, elem) in updates:
+        let before = owner.flags
+        propagateToOwner(owner, elem)
+        if owner.flags != before: changed = true
+
   for i in 0..<n.len:
     var a = n[i]
     if a.kind == nkCommentStmt: continue
@@ -1856,7 +2058,12 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
             # AtomicFlag* {.importc: "atomic_flag", header: "<stdatomic.h>", size: 1.} = object
             localError(c.config, pragmas[i].info, "size pragma only allowed for enum types and imported types")
 
-    if a[1].kind == nkEmpty:
+    if a[1].kind == nkEmpty and s.typ != nil and
+        s.typ.kind in {tyOr, tyAnd, tyNot} and typeClassContains(s.typ, s.typ):
+      # `type string = string | char` (#9772)
+      localError(c.config, s.info, "illegal recursion in type '" & s.name.s & "'")
+      s.typ = errorType(c)
+    elif a[1].kind == nkEmpty:
       var x = a[2]
       if x.kind in nkCallKinds and nfSem in x.flags:
         discard "already semchecked, see line marked with bug #10548"
@@ -2147,14 +2354,42 @@ proc checkedForDestructor(t: PType): bool =
     return true
   result = false
 
-proc whereToBindTypeHook(c: PContext; t: PType): PType =
+proc normalizeTypeHook(t: PType; markAsgn = false): PType =
   result = t
   while true:
-    if result.kind in {tyGenericBody, tyGenericInst}: result = result.skipModifier
-    elif result.kind == tyGenericInvocation: result = result[0]
-    else: break
+    if markAsgn:
+      incl(result, tfHasAsgn)
+    if result.kind == tyCompositeTypeClass and result.base.kind == tyGenericBody:
+      result = result.base
+    elif result.kind in {tyGenericBody, tyGenericInst}:
+      result = result.skipModifier
+    elif result.kind == tyGenericInvocation:
+      result = result.genericHead
+    else:
+      break
+
+proc whereToBindTypeHook(c: PContext; t: PType): PType =
+  result = normalizeTypeHook(t)
   if result.kind in {tyObject, tyDistinct, tySequence, tyString}:
     result = canonType(c, result)
+
+proc bindHookToType(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp;
+                    typeToBind: PType): bool =
+  var obj = typeToBind
+  if obj.kind notin {tyObject, tyDistinct, tySequence, tyString}:
+    return false
+  obj = canonType(c, obj)
+  let ao = getAttachedOp(c.graph, obj, op)
+  if ao == s:
+    discard "forward declared hook"
+  elif ao.isNil and not checkedForDestructor(obj):
+    setAttachedOp(c.graph, c.module.position, obj, op, s)
+  else:
+    prevDestructor(c, op, ao, obj, n.info)
+  if obj.owner.getModule != s.getModule:
+    localError(c.config, n.info, errGenerated,
+      "type bound operation `" & s.name.s & "` can be defined only in the same module with its type (" & obj.typeToString() & ")")
+  result = true
 
 proc bindDupHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
   let t = s.typ
@@ -2162,32 +2397,11 @@ proc bindDupHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
   let cond = t.len == 2 and t.returnType != nil
 
   if cond:
-    var obj = t.firstParamType
-    while true:
-      incl(obj, tfHasAsgn)
-      if obj.kind in {tyGenericBody, tyGenericInst}: obj = obj.skipModifier
-      elif obj.kind == tyGenericInvocation: obj = obj.genericHead
-      else: break
+    var obj = normalizeTypeHook(t.firstParamType, markAsgn = true)
+    let res = normalizeTypeHook(t.returnType)
 
-    var res = t.returnType
-    while true:
-      if res.kind in {tyGenericBody, tyGenericInst}: res = res.skipModifier
-      elif res.kind == tyGenericInvocation: res = res.genericHead
-      else: break
-
-    if obj.kind in {tyObject, tyDistinct, tySequence, tyString} and sameType(obj, res):
-      obj = canonType(c, obj)
-      let ao = getAttachedOp(c.graph, obj, op)
-      if ao == s:
-        discard "forward declared destructor"
-      elif ao.isNil and not checkedForDestructor(obj):
-        setAttachedOp(c.graph, c.module.position, obj, op, s)
-      else:
-        prevDestructor(c, op, ao, obj, n.info)
-      noError = true
-      if obj.owner.getModule != s.getModule:
-        localError(c.config, n.info, errGenerated,
-          "type bound operation `" & s.name.s & "` can be defined only in the same module with its type (" & obj.typeToString() & ")")
+    if sameType(obj, res):
+      noError = bindHookToType(c, s, n, op, obj)
 
   if not noError and sfSystemModule notin s.owner.flags:
     localError(c.config, n.info, errGenerated,
@@ -2199,55 +2413,27 @@ proc bindDupHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
 proc bindTypeHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
   let t = s.typ
   var noError = false
-  template notRefc: bool =
-    # fixes refc with non-var destructor; cancel warnings (#23156)
-    c.config.backend == backendJs or
-      c.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc}
   let cond = case op
              of attachedWasMoved:
                t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
              of attachedTrace:
                t.len == 3 and t.returnType == nil and t.firstParamType.kind == tyVar and t[2].kind == tyPointer
              of attachedDestructor:
-               if notRefc:
-                 t.len == 2 and t.returnType == nil
-               else:
-                 t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
+               t.len == 2 and t.returnType == nil
              else:
                t.len >= 2 and t.returnType == nil
 
   if cond:
-    var obj = t.firstParamType.skipTypes({tyVar})
-    while true:
-      incl(obj, tfHasAsgn)
-      if obj.kind in {tyGenericBody, tyGenericInst}: obj = obj.skipModifier
-      elif obj.kind == tyGenericInvocation: obj = obj.genericHead
-      else: break
-    if obj.kind in {tyObject, tyDistinct, tySequence, tyString}:
-      obj = canonType(c, obj)
-      let ao = getAttachedOp(c.graph, obj, op)
-      if ao == s:
-        discard "forward declared destructor"
-      elif ao.isNil and not checkedForDestructor(obj):
-        setAttachedOp(c.graph, c.module.position, obj, op, s)
-      else:
-        prevDestructor(c, op, ao, obj, n.info)
-      noError = true
-      if obj.owner.getModule != s.getModule:
-        localError(c.config, n.info, errGenerated,
-          "type bound operation `" & s.name.s & "` can be defined only in the same module with its type (" & obj.typeToString() & ")")
+    var obj = normalizeTypeHook(t.firstParamType.skipTypes({tyVar}), markAsgn = true)
+    noError = bindHookToType(c, s, n, op, obj)
   if not noError and sfSystemModule notin s.owner.flags:
     case op
     of attachedTrace:
       localError(c.config, n.info, errGenerated,
         "signature for '=trace' must be proc[T: object](x: var T; env: pointer)")
     of attachedDestructor:
-      if notRefc:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
-      else:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T)")
+      localError(c.config, n.info, errGenerated,
+        "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
     else:
       localError(c.config, n.info, errGenerated,
         "signature for '" & s.name.s & "' must be proc[T: object](x: var T)")
@@ -2302,35 +2488,12 @@ proc semOverride(c: PContext, s: PSym, n: PNode) =
       message(c.config, n.info, warnDeprecated, "Overriding `=` hook is deprecated; Override `=copy` hook instead")
     let t = s.typ
     if t.len == 3 and t.returnType == nil and t.firstParamType.kind == tyVar:
-      var obj = t.firstParamType.elementType
-      while true:
-        incl(obj, tfHasAsgn)
-        if obj.kind == tyGenericBody: obj = obj.skipModifier
-        elif obj.kind == tyGenericInvocation: obj = obj.genericHead
-        else: break
-      var objB = t[2]
-      while true:
-        if objB.kind == tyGenericBody: objB = objB.skipModifier
-        elif objB.kind in {tyGenericInvocation, tyGenericInst}:
-          objB = objB.genericHead
-        else: break
-      if obj.kind in {tyObject, tyDistinct, tySequence, tyString} and sameType(obj, objB):
+      var obj = normalizeTypeHook(t.firstParamType.elementType, markAsgn = true)
+      let objB = normalizeTypeHook(t[2])
+      if sameType(obj, objB):
         # attach these ops to the canonical tySequence
-        obj = canonType(c, obj)
-        #echo "ATTACHING TO ", obj.id, " ", s.name.s, " ", cast[int](obj)
         let k = if name == "=" or name == "=copy": attachedAsgn else: attachedSink
-        let ao = getAttachedOp(c.graph, obj, k)
-        if ao == s:
-          discard "forward declared op"
-        elif ao.isNil and not checkedForDestructor(obj):
-          setAttachedOp(c.graph, c.module.position, obj, k, s)
-        else:
-          prevDestructor(c, k, ao, obj, n.info)
-        if obj.owner.getModule != s.getModule:
-          localError(c.config, n.info, errGenerated,
-            "type bound operation `" & name & "` can be defined only in the same module with its type (" & obj.typeToString() & ")")
-
-        return
+        if bindHookToType(c, s, n, k, obj): return
     if sfSystemModule notin s.owner.flags:
       localError(c.config, n.info, errGenerated,
                 "signature for '" & s.name.s & "' must be proc[T: object](x: var T; y: T)")
@@ -2396,7 +2559,8 @@ proc semCppMember(c: PContext; s: PSym; n: PNode) =
       if typ.kind != tyObject:
         localError(c.config, n.info, pragmaName & " must be either ptr to object or object type.")
       if sameOwners(typ.owner, s.owner) and sameOwners(c.module, s.owner):
-        c.graph.memberProcsPerType.mgetOrPut(typ.itemId, @[]).add s
+        c.graph.memberProcsPerType.mgetOrPut(typ.bindingId, @[]).add s
+        logCppMember(c.graph, s)
       else:
         localError(c.config, n.info,
           pragmaName & " procs must be defined in the same scope as the type they are virtual for and it must be a top level scope")
@@ -2404,7 +2568,7 @@ proc semCppMember(c: PContext; s: PSym; n: PNode) =
       localError(c.config, n.info, pragmaName & " procs are only supported in C++")
   else:
     var typ = s.typ.returnType
-    if typ != nil and typ.kind == tyObject and typ.itemId notin c.graph.initializersPerType:
+    if typ != nil and typ.kind == tyObject and typ.bindingId notin c.graph.initializersPerType:
       var initializerCall = newTree(nkCall, newSymNode(s))
       var isInitializer = n[paramsPos].len > 1
       for i in  1..<n[paramsPos].len:
@@ -2418,7 +2582,8 @@ proc semCppMember(c: PContext; s: PSym; n: PNode) =
           initializerCall.add val
           inc j
       if isInitializer:
-        c.graph.initializersPerType[typ.itemId] = initializerCall
+        c.graph.initializersPerType[typ.bindingId] = initializerCall
+        logCppMember(c.graph, s)
 
 proc semMethodPrototype(c: PContext; s: PSym; n: PNode) =
   if s.isGenericRoutine:
@@ -2446,6 +2611,215 @@ proc semMethodPrototype(c: PContext; s: PSym; n: PNode) =
       methodDef(c.graph, c.idgen, s)
     else:
       localError(c.config, n.info, "'method' needs a parameter that has an object type")
+
+# ---- doc/parallel_compiler.md stage 1: deferred routine bodies --------------
+#
+# `--deferBodies:on` moves the sem of a top-level routine's BODY out of the
+# statement that declares it and into a pass that runs when the module's header
+# is complete. One worker, drained in key order: no threads, no scheduling, only
+# the order change — which is the half of the plan that changes results and so
+# has to be reviewed on its own (§5, stage 1). The parallel version of §5 stage
+# 4 must stay byte-identical to this.
+#
+# What "top level" buys is that the unit needs nothing from the statement it was
+# declared in: everything positional is captured in the `BodyTask`, and the rest
+# of `PContext` is module-shared and does not move between declaration and drain.
+
+proc semRoutineBodyUnit(c: PContext; s: PSym; n: PNode; resultType: PType;
+                        isInlineIterator: bool) =
+  ## The unit of work, exactly: sem of one routine body plus the `trackProc`
+  ## that follows it, with everything the body drags in (nested routines,
+  ## generic instances, lifted hooks) inside it.
+  timedOutermost(tSemBody):
+    s.ast[bodyPos] = hloBody(c, semProcBody(c, n[bodyPos], resultType))
+    # unfortunately we cannot skip this step when in 'system.compiles'
+    # context as it may even be evaluated in 'system.compiles':
+    if isInlineIterator and s.typ.callConv == ccClosure:
+      # iterators without explicit callconvs are lifted to closure,
+      # we need to add a result symbol for them
+      maybeAddResult(c, s, n)
+    trackProc(c, s, s.ast[bodyPos])
+
+proc deferrableBody(c: PContext; s: PSym): bool =
+  ## Which routines become units. §2.1: run-time routines of this module,
+  ## declared at its top level.
+  ##
+  ## Macros, templates, `{.compileTime.}` routines and converters keep their
+  ## bodies in the header pass — the VM needs them and they are part of what
+  ## importers see. Generic routines never reach here (they take
+  ## `semGenericStmt`, which is header work). A nested routine belongs to its
+  ## enclosing unit, and one declared inside `compiles()`, a generic
+  ## instantiation or a `static:` block belongs to whatever is driving that, so
+  ## none of them is a unit of its own.
+  result = (optDeferBodies in c.config.globalOptions or c.deferAllBodies) and
+    s.kind in {skProc, skFunc, skMethod, skIterator} and
+    s.magic == mNone and
+    sfCompileTime notin s.flags and
+    s.owner != nil and s.owner.kind == skModule and s.owner == c.module and
+    c.compilesContextId == 0 and
+    c.inGenericContext == 0 and c.inGenericInst == 0 and
+    c.inStaticContext == 0 and c.inUnrolledContext == 0 and
+    c.config.ideCmd == ideNone
+
+proc enqueueBodyTask(c: PContext; s: PSym; n: PNode; resultType: PType;
+                     isInlineIterator: bool): PScope =
+  ## Captures the unit and hands back the scope the caller must DETACH rather
+  ## than close: the parameters have to still be in it when the body runs.
+  result = c.currentScope
+  c.bodyTaskIndex[s.itemId] = c.bodyTasks.len
+  c.bodyTasks.add BodyTask(
+    key: uint64(c.bodyTasks.len), state: btPending,
+    owner: s, def: n, resultType: resultType,
+    isInlineIterator: isInlineIterator,
+    scope: result, procCon: c.p,
+    optionStack: c.optionStack,
+    options: c.config.options, notes: c.config.notes,
+    warningAsErrors: c.config.warningAsErrors, features: c.features)
+
+proc runBodyTask(c: PContext; idx: int) =
+  ## Re-attaches one unit's positional state, sems it, and detaches again.
+  ## Re-entrant: a unit's body can demand another unit (a nested `const`), and
+  ## the saved-and-restored locals here are what makes that nest correctly.
+  if c.bodyTasks[idx].state != btPending: return
+  c.bodyTasks[idx].state = btRunning
+  let
+    savedScope = c.currentScope
+    savedProcCon = c.p
+    savedOptionStack = c.optionStack
+    savedOptions = c.config.options
+    savedNotes = c.config.notes
+    savedWarningAsErrors = c.config.warningAsErrors
+    savedFeatures = c.features
+    savedOwnerLen = c.graph.owners.len
+    # a unit can be demanded from anywhere, e.g. by the VM evaluating an array
+    # bound in the signature of a generic instance; the body is checked in
+    # the context it was declared in, at the top level:
+    savedCounters = (c.inGenericContext, c.inStaticContext, c.inUnrolledContext,
+      c.compilesContextId, c.inGenericInst, c.inTypeContext, c.inTypeofContext,
+      c.inConceptDecl, c.inParallelStmt)
+  c.inGenericContext = 0
+  c.inStaticContext = 0
+  c.inUnrolledContext = 0
+  c.compilesContextId = 0
+  c.inGenericInst = 0
+  c.inTypeContext = 0
+  c.inTypeofContext = 0
+  c.inConceptDecl = 0
+  c.inParallelStmt = 0
+  let t = c.bodyTasks[idx]
+  c.currentScope = t.scope
+  c.p = t.procCon
+  c.p.next = savedProcCon
+  c.optionStack = t.optionStack
+  c.config.options = t.options
+  c.config.notes = t.notes
+  c.config.warningAsErrors = t.warningAsErrors
+  c.features = t.features
+  pushOwner(c, t.owner)
+  try:
+    semRoutineBodyUnit(c, t.owner, t.def, t.resultType, t.isInlineIterator)
+    # The deferred half of the `closeScope` that `semProcAux` turned into a
+    # `rawCloseScope`: at declaration time every parameter still looks unused,
+    # so the unused-symbol check has to wait for the body that uses them. The
+    # scope is re-attached right now, so plain `closeScope` is that check.
+    closeScope(c)
+  finally:
+    c.bodyTasks[idx].state = btDone
+    setLen(c.graph.owners, savedOwnerLen)
+    c.currentScope = savedScope
+    c.p = savedProcCon
+    c.optionStack = savedOptionStack
+    c.config.options = savedOptions
+    c.config.notes = savedNotes
+    c.config.warningAsErrors = savedWarningAsErrors
+    c.features = savedFeatures
+    (c.inGenericContext, c.inStaticContext, c.inUnrolledContext,
+      c.compilesContextId, c.inGenericInst, c.inTypeContext, c.inTypeofContext,
+      c.inConceptDecl, c.inParallelStmt) = savedCounters
+
+proc demandRoutineBody(c: PContext; prc: PSym) =
+  ## §2.3's "run it inline": something needs a unit's body before the body pass
+  ## would have got to it. `btRunning` means genuine recursion on this thread
+  ## and is left alone — the caller then sees the partially semmed body, which
+  ## is what it sees today too.
+  ##
+  ## Chains outwards, because module passes nest: an import is compiled from
+  ## inside the importer's pass, so the routine asked about may belong to a
+  ## module further out whose own body pass has not run yet. Each link runs the
+  ## unit against ITS module's `PContext`, which is what the closure captured.
+  let idx = c.bodyTaskIndex.getOrDefault(prc.itemId, -1)
+  if idx >= 0:
+    # Every SMALLER key first, not just this one. §2.3 lets a unit block on
+    # units with a smaller key, and a body semmed today sees every routine
+    # declared above it already analysed; running the demanded unit alone would
+    # invert that. `asyncdispatch` is the case that found it: the `{.async.}`
+    # machinery transforms `runOnce` (declared at the bottom) during the header
+    # pass, and on its own that unit was tracked before
+    # `processCallbacksAndTimers` (declared 1100 lines above), which then had no
+    # effect list yet — so `runOnce` was inferred GC-unsafe and its `{.gcsafe.}`
+    # forward declaration rejected it.
+    for i in 0 .. idx: runBodyTask(c, i)
+  elif c.prevDemandRoutineBody != nil:
+    c.prevDemandRoutineBody(prc)
+
+proc drainBodyTasks*(c: PContext) =
+  ## The body pass. In key order, which for stage 1 is simply front to back:
+  ## the header pass appended in source order and the on-demand path only ever
+  ## marks entries done early, never reorders them.
+  var i = 0
+  while i < c.bodyTasks.len:
+    # not a `for`: a unit's body can enqueue nothing (nested routines are not
+    # units) but CAN mark later ones done through `demandRoutineBody`, and the
+    # length is re-read so a future stage that does enqueue still terminates.
+    runBodyTask(c, i)
+    inc i
+
+const
+  DeferrableNeighbours = {nkProcDef, nkFuncDef, nkMethodDef, nkIteratorDef,
+                          nkConverterDef, nkTemplateDef, nkMacroDef,
+                          nkTypeSection, nkCommentStmt, nkEmpty, nkPragma,
+                          nkWhenStmt, nkStmtList}
+    ## Top-level statements a pending unit may safely outlive. A run of
+    ## declarations defers as a batch; anything else flushes it first.
+
+proc flushBodiesBeforeTopLevelStmt*(c: PContext; stmt: PNode) =
+  ## Units live only until the next top-level statement that could OBSERVE one.
+  ##
+  ## Deferring a body all the way to the end of the module is what §2.1 asks
+  ## for, but it puts a pending unit in reach of the VM: a top-level `const x =
+  ## f()` makes `vmgen` compile `f`, `vmgen` goes through `transformBody`, and
+  ## answering the demand there means running sem — and a nested VM session —
+  ## while one is already executing on the graph's single `PCtx`. That is §4.6
+  ## step 2, "the hardest single item in this plan", and the doc allows it to be
+  ## deferred behind a restriction until it is done. This is that restriction,
+  ## and it is a cheap one: modules are long runs of routine definitions, so a
+  ## run defers as a batch and only a `const`, `static:`, `var` initialiser or
+  ## plain expression ends one.
+  ##
+  ## Flushing HERE and not at the VM's own entry matters: this is a statement
+  ## boundary at module scope, where the only live state is the module's, and
+  ## running a unit is safe. `vm.setupGlobalCtx` is reached from inside generic
+  ## instantiations and template expansions, where it is not.
+  if stmt.kind notin DeferrableNeighbours and c.currentScope.depthLevel <= 2:
+    if c.bodyTasks.len > 0:
+      drainBodyTasks(c)
+    # a routine of the cycle group is just as observable:
+    for p in c.cyclePartners: drainBodyTasks(p)
+
+proc drainBeforeModulePass*(c: PContext) =
+  ## About to compile another module from inside this one's header pass.
+  ##
+  ## That module may reference anything declared here so far — `system` imports
+  ## `std/syncio` from its own last statements, and syncio's routines call
+  ## system's — and it will be compiled to completion before this statement
+  ## returns. So this module's units have to be complete first, or the importee
+  ## sees them as "not yet processed" and infers `RootEffect` for every call
+  ## into them. Draining here keeps the invariant an importer already relies on
+  ## today: everything declared above an `import` is fully semmed when it runs.
+  ##
+  ## Imports sit at the top of a module, so in practice this drains nothing.
+  if c.bodyTasks.len > 0:
+    drainBodyTasks(c)
 
 proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
                 validPragmas: TSpecialWords, flags: TExprFlags = {}): PNode =
@@ -2507,6 +2881,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
   # potential forward declaration.
   setGenericParamsMisc(c, n)
 
+  # see the shared forward declaration symbol case below:
+  let fwdType = if sfForward in s.flags and n[bodyPos].kind != nkEmpty: s.typ
+                else: nil
   if n[paramsPos].kind != nkEmpty:
     semParamList(c, n[paramsPos], n[genericParamsPos], s)
   else:
@@ -2551,6 +2928,10 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     ## declarations if they share the same sym.
     ## See the "doubly-typed forward decls" case in tmacros_issues.nim
     proto = s
+    if fwdType != nil and fwdType.kind == tyProc and s.typ != nil:
+      # keep the calling convention of the forward declaration (#5030)
+      s.typ.callConv = fwdType.callConv
+      if tfExplicitCallConv in fwdType.flags: s.typ.incl tfExplicitCallConv
   let hasProto = proto != nil
 
   # set the default calling conventions
@@ -2621,15 +3002,47 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     addParams(c, proto.typ.n, proto.kind)
     proto.info = s.info       # more accurate line information
     proto.options = s.options
+    # `s` (the impl symbol) is discarded in favour of `proto`. It still carries
+    # `s.ast == n` (set above) and stays reachable as the owner of body-local
+    # symbols, so under IC it would be serialized as a SECOND, body-bearing
+    # `proc` entry — a phantom duplicate of `proto`. The per-module backend then
+    # codegens that phantom, whose `result` is owned by `proto` (addResult below
+    # re-parents it), not by the phantom: lambdalifting's capture check
+    # (`result.skipGenericOwner != owner`) then wrongly classifies `result` as a
+    # captured outer variable → "'result' … cannot be captured". Drop the
+    # discarded impl's body so it can never be emitted as a routine (same leak
+    # class the `miscPos` adoption below guards against for generic params).
+    let discardedImpl = s
     s = proto
     n[genericParamsPos] = proto.ast[genericParamsPos]
     n[paramsPos] = proto.ast[paramsPos]
     n[pragmasPos] = proto.ast[pragmasPos]
+    # miscPos holds this definition's *original* generic-param node (kept for
+    # error messages, see setGenericParamsMisc / issue #1713). For an impl that
+    # resolves to a forward decl, that node was analysed under the now-discarded
+    # impl symbol and its generic-param constraint types are owned by it. Adopt
+    # the prototype's miscPos so the discarded impl sym is fully unreachable —
+    # otherwise it leaks (via `proto.ast = n` below) as a type owner and gets
+    # serialized as a phantom duplicate overload under IC.
+    n[miscPos] = proto.ast[miscPos]
     if n[namePos].kind != nkSym: internalError(c.config, n.info, "semProcAux")
     n[namePos].sym = proto
     if importantComments(c.config) and proto.ast.comment.len > 0:
       n.comment = proto.ast.comment
     proto.ast = n             # needed for code generation
+    if discardedImpl != proto:
+      discardedImpl.ast = nil
+      # The impl symbol is discarded in favour of `proto`, but it stays `Complete`
+      # in this module, so `ast2nif.shouldWriteSymDef` still serializes it. With
+      # `sfExported` it would be written importable (`x` marker) and an importer
+      # would load BOTH it and `proto` into the overload set: "ambiguous call;
+      # both foo and foo" (identical signatures). Normally a discarded impl is a
+      # gensym/transient that isn't reached this way, but a `{.async: (raises).}`
+      # forward-decl + impl reconciles HERE with both syms exported. Strip the
+      # export so the design's "forward declarations are never importable" holds —
+      # the def still serializes (other refs may resolve to it) but is invisible
+      # to importer overload resolution; `proto` carries the export.
+      excl(discardedImpl, sfExported)
     popOwner(c)
     pushOwner(c, s)
 
@@ -2642,6 +3055,11 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       elif s.name.s == "()" and callOperator notin c.features:
         localError(c.config, n.info, "the overloaded " & s.name.s &
           " operator has to be enabled with {.experimental: \"callOperator\".}")
+    elif sfImportc notin s.flags and (s.name.s == ">" or s.name.s == ">=" or s.name.s == "!="):
+      # ignore imported procs as these operators in backend language might have different semantics
+      let op1 = if s.name.s == "!=": "==" elif s.name.s == ">": "<" else: "<="
+      message(c.config, n.info, warnInvalidCmpOp, "define `" & op1 & "` instead of `" & s.name.s & "` to implement user defined comparison operator. " &
+              "it allows you to use `" & s.name.s & "` automatically.")
 
   if sfBorrow in s.flags and c.config.cmd notin cmdDocLike:
     result[bodyPos] = c.graph.emptyNode
@@ -2649,6 +3067,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
   if sfCppMember * s.flags != {} and sfWasForwarded notin s.flags:
     semCppMember(c, s, n)
 
+  # Set by `enqueueBodyTask` to the parameter scope that must be detached from
+  # `PContext` instead of closed, because the deferred body still needs it.
+  var deferredScope: PScope = nil
   if n[bodyPos].kind != nkEmpty and sfError notin s.flags:
     # for DLL generation we allow sfImportc to have a body, for use in VM
     if c.config.ideCmd in {ideSug, ideCon} and s.kind notin {skMacro, skTemplate} and not
@@ -2662,8 +3083,10 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         # allowed, everything else, including a nullary generic is an error.
         pushProcCon(c, s)
         addResult(c, n, s.typ.returnType, skProc)
-        s.ast[bodyPos] = hloBody(c, semProcBody(c, n[bodyPos], s.typ.returnType))
-        trackProc(c, s, s.ast[bodyPos])
+        # An anonymous routine is an expression inside some other unit, never a
+        # unit of its own (§2.3: "lambda / nested routine — inside its enclosing
+        # unit, no key of its own"), so this one is never deferred.
+        semRoutineBodyUnit(c, s, n, s.typ.returnType, isInlineIterator = false)
         popProcCon(c)
       elif efOperand notin flags:
         localError(c.config, n.info, errGenericLambdaNotAllowed)
@@ -2684,17 +3107,10 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         # semantic checking also needed with importc in case used in VM
 
         let isInlineIterator = isInlineIterator(s.typ)
-        s.ast[bodyPos] = hloBody(c, semProcBody(c, n[bodyPos], resultType))
-        # unfortunately we cannot skip this step when in 'system.compiles'
-        # context as it may even be evaluated in 'system.compiles':
-
-        if isInlineIterator and s.typ.callConv == ccClosure:
-          # iterators without explicit callconvs are lifted to closure,
-          # we need to add a result symbol for them
-          maybeAddResult(c, s, n)
-
-
-        trackProc(c, s, s.ast[bodyPos])
+        if deferrableBody(c, s):
+          deferredScope = enqueueBodyTask(c, s, n, resultType, isInlineIterator)
+        else:
+          semRoutineBodyUnit(c, s, n, resultType, isInlineIterator)
       else:
         if (s.typ.returnType != nil and s.kind != skIterator):
           addDecl(c, newSym(skUnknown, getIdent(c.cache, "result"), c.idgen, s, n.info))
@@ -2702,6 +3118,17 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         openScope(c)
         n[bodyPos] = semGenericStmt(c, n[bodyPos])
         closeScope(c)
+        # an instance is checked outside of the `cast` sections that
+        # surround the generic routine, so they become part of its body:
+        var casts = newNodeI(nkPragma, n[bodyPos].info)
+        if c.inUncheckedAccess > 0:
+          casts.add newTreeI(nkCast, n.info, c.graph.emptyNode,
+            newIdentNode(getIdent(c.cache, "uncheckedAccess"), n.info))
+        if c.inUncheckedAssignSection > 0:
+          casts.add newTreeI(nkCast, n.info, c.graph.emptyNode,
+            newIdentNode(getIdent(c.cache, "uncheckedAssign"), n.info))
+        if casts.len > 0:
+          n[bodyPos] = newTreeI(nkPragmaBlock, n[bodyPos].info, casts, n[bodyPos])
         if s.magic == mNone:
           fixupInstantiatedSymbols(c, s)
       if s.kind == skMethod: semMethodPrototype(c, s, n)
@@ -2719,7 +3146,13 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     elif sfBorrow in s.flags: semBorrow(c, n, s)
   sideEffectsCheck(c, s)
 
-  closeScope(c)           # close scope for parameters
+  if deferredScope != nil:
+    # Detach, do not close: the scope object stays alive in the `BodyTask` and
+    # is re-attached when the body runs. `closeScope`'s unused-symbol check goes
+    # with it — see `runBodyTask`.
+    rawCloseScope(c)
+  else:
+    closeScope(c)         # close scope for parameters
   # c.currentScope = oldScope
   popOwner(c)
   if n[patternPos].kind != nkEmpty:
@@ -2855,7 +3288,8 @@ proc incMod(c: PContext, n: PNode, it: PNode, includeStmtResult, resolvedIncStmt
 proc evalInclude(c: PContext, n: PNode): PNode =
   result = newNodeI(nkStmtList, n.info)
   var resolvedIncStmt: PNode = nil
-  if optCompress in c.config.globalOptions:
+  if {optCompress, optGenBif} * c.config.globalOptions != {} or
+      c.config.cmd == cmdM:
     # New resolve the include filenames to string literals that contain absolute paths,
     # nicer for IC:
     resolvedIncStmt = newNodeI(nkIncludeStmt, n.info)
@@ -2910,6 +3344,7 @@ proc semPragmaBlock(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   pragma(c, nil, pragmaList, exprPragmas, isStatement = true)
 
   var inUncheckedAssignSection = 0
+  var inUncheckedAccess = 0
   for p in pragmaList:
     if whichPragma(p) == wCast:
       case whichPragma(p[1])
@@ -2917,11 +3352,15 @@ proc semPragmaBlock(c: PContext, n: PNode; expectedType: PType = nil): PNode =
         discard "handled in sempass2"
       of wUncheckedAssign:
         inUncheckedAssignSection = 1
+      of wUncheckedAccess:
+        inUncheckedAccess = 1
       else:
         localError(c.config, p.info, "invalid pragma block: " & $p)
 
   inc c.inUncheckedAssignSection, inUncheckedAssignSection
+  inc c.inUncheckedAccess, inUncheckedAccess
   n[1] = semExpr(c, n[1], expectedType = expectedType)
+  dec c.inUncheckedAccess, inUncheckedAccess
   dec c.inUncheckedAssignSection, inUncheckedAssignSection
   result = n
   result.typ = n[1].typ
@@ -2944,7 +3383,7 @@ proc semStaticStmt(c: PContext, n: PNode): PNode =
   dec c.inStaticContext
   n[0] = a
   if c.config.errorCounter == oldErrorCount:
-    evalStaticStmt(c.module, c.idgen, c.graph, a, c.p.owner)
+    evalStaticStmt(c.module, c.idgen, c.graph, a, c.p.owner, c)
   when false:
     # for incremental replays, keep the AST as required for replays:
     result = n
@@ -2990,6 +3429,7 @@ proc semStmtList(c: PContext, n: PNode, flags: TExprFlags, expectedType: PType =
   #                                         nkNilLit, nkEmpty}:
   #  dec last
   for i in 0..<n.len:
+    flushBodiesBeforeTopLevelStmt(c, n[i])
     var x = semExpr(c, n[i], flags, if i == n.len - 1: expectedType else: nil)
     n[i] = x
     if c.matchedConcept != nil and x.typ != nil and

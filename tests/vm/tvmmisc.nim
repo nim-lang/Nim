@@ -1,6 +1,31 @@
 import macros
 import os
 
+block: # bug #26213
+  type
+    DistinctPointer = distinct pointer
+    NestedPointer = distinct DistinctPointer
+    DistinctPtr = distinct ptr int
+  const
+    x0 = cast[pointer](1'u)
+    x1 = cast[pointer](1)
+    v0 = cast[distinct pointer](1'u)
+    v1 = cast[distinct pointer](1)
+    named = cast[DistinctPointer](1'u)
+    nested = cast[NestedPointer](1)
+    typed = cast[DistinctPtr](1'u)
+  static:
+    doAssert named is DistinctPointer
+    doAssert nested is NestedPointer
+    doAssert typed is DistinctPtr
+  doAssert cast[int](x0) == 1
+  doAssert cast[int](x1) == 1
+  doAssert cast[int](v0) == 1
+  doAssert cast[int](v1) == 1
+  doAssert cast[int](named) == 1
+  doAssert cast[int](nested) == 1
+  doAssert cast[int](typed) == 1
+
 # bug #4462
 block:
   proc foo(t: typedesc) {.compileTime.} =
@@ -855,3 +880,39 @@ block:
     var r = Obj(x: 10)
     r.value = 42
     doAssert r.x == 42
+
+block: # bug #25949
+  template loadFile(filename: string): auto =
+    when nimvm:    
+      staticRead(filename)
+    else:
+      "something"
+    
+  proc roundTrip(): bool =
+    let content = loadFile("tests/tomls/case.toml")
+    content == "something"
+
+  doAssert roundTrip()
+
+
+block: # bug #25437
+  func doCompute(a: ptr UncheckedArray[int], len: int): seq[int] =
+    var foo = newSeq[int](len)
+    for i in 0 ..< len:
+      foo[i] = i
+    foo.sort do (x, y: auto) -> int:
+      cmp(a[x], a[y])
+    foo
+  func compute(a: openArray[int]): seq[int] =
+    doCompute(cast[ptr UncheckedArray[int]](unsafeAddr a[0]), a.len)
+  const x = [1, 2, 3]
+  static: doAssert compute(x) == @[0, 1, 2] # works without `static`
+
+block: # bug #14939
+  var
+    table1 {.compileTime.}, table2 {.compileTime.}: Table[string, string]
+
+  static:
+    table1["foo"] = "bar"
+    table2["foo"] = "bar" # was: nil address in tables.nim
+    doAssert table2["foo"] == "bar"

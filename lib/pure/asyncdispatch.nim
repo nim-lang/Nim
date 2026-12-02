@@ -269,6 +269,23 @@ proc processPendingCallbacks(p: PDispatcherBase; didSomeWork: var bool) =
     cb()
     didSomeWork = true
 
+proc processTimersBeforePoll(
+  p: PDispatcherBase, didSomeWork: var bool
+): Option[int] {.inline.} =
+  # Do not let an expired timeout overtake completion callbacks which are
+  # already pending. `adjustTimeout` makes the I/O poll non-blocking when the
+  # callback queue is non-empty.
+  if p.callbacks.len == 0:
+    result = processTimers(p, didSomeWork)
+
+proc processCallbacksAndTimers(p: PDispatcherBase; didSomeWork: var bool) =
+  # A completed operation can take multiple queued callbacks to propagate
+  # through its public future. Process the whole chain before expired timers.
+  processPendingCallbacks(p, didSomeWork)
+  discard processTimers(p, didSomeWork)
+  # Timer futures must still propagate within this dispatcher iteration.
+  processPendingCallbacks(p, didSomeWork)
+
 proc adjustTimeout(
   p: PDispatcherBase, pollTimeout: int, nextTimer: Option[int]
 ): int {.inline.} =
@@ -302,7 +319,7 @@ template implementSetInheritable() {.dirty.} =
       fd.FileHandle.setInheritable(inheritable)
 
 when defined(windows) or defined(nimdoc):
-  import std/[winlean, sets, hashes]
+  import std/[winlean, sets, hashes, sysatomics]
   type
     CompletionKey = ULONG_PTR
 
@@ -330,6 +347,11 @@ when defined(windows) or defined(nimdoc):
       handleFd: AsyncFD
       waitFd: Handle
       ovl: owned CustomRef
+      # Notifications posted by the native wait thread but not yet consumed
+      # by the dispatcher. Incremented on every post, decremented on every
+      # consume; the registration context is released only once the last
+      # queued notification is consumed after removal.
+      outstanding: int
     PostCallbackDataPtr = ptr PostCallbackData
 
     AsyncEventImpl = object
@@ -399,7 +421,7 @@ when defined(windows) or defined(nimdoc):
         "No handles or timers registered in dispatcher.")
 
     result = false
-    let nextTimer = processTimers(p, result)
+    let nextTimer = processTimersBeforePoll(p, result)
     let at = adjustTimeout(p, timeout, nextTimer)
     var llTimeout =
       if at == -1: winlean.INFINITE
@@ -450,10 +472,7 @@ when defined(windows) or defined(nimdoc):
           result = false
         else: raiseOSError(errCode)
 
-    # Timer processing.
-    discard processTimers(p, result)
-    # Callback queue processing
-    processPendingCallbacks(p, result)
+    processCallbacksAndTimers(p, result)
 
 
   var acceptEx: WSAPROC_ACCEPTEX
@@ -525,9 +544,10 @@ when defined(windows) or defined(nimdoc):
             if bytesCount == 0 and dataBuf.buf[0] == '\0':
               retFuture.complete("")
             else:
-              var data = newString(bytesCount)
+              var data = ""
               assert bytesCount <= size
-              copyMem(addr data[0], addr dataBuf.buf[0], bytesCount)
+              copyMem(beginStore(data, bytesCount), addr dataBuf.buf[0], bytesCount)
+              endStore(data)
               retFuture.complete($data)
           else:
             if flags.isDisconnectionError(errcode):
@@ -555,9 +575,10 @@ when defined(windows) or defined(nimdoc):
     elif ret == 0:
       # Request completed immediately.
       if bytesReceived != 0:
-        var data = newString(bytesReceived)
+        var data = ""
         assert bytesReceived <= size
-        copyMem(addr data[0], addr dataBuf.buf[0], bytesReceived)
+        copyMem(beginStore(data, bytesReceived), addr dataBuf.buf[0], bytesReceived)
+        endStore(data)
         retFuture.complete($data)
       else:
         if hasOverlappedIoCompleted(cast[POVERLAPPED](ol)):
@@ -883,6 +904,12 @@ when defined(windows) or defined(nimdoc):
   proc waitableCallback(param: pointer,
                         timerOrWaitFired: WINBOOL) {.stdcall.} =
     var p = cast[PostCallbackDataPtr](param)
+    # Count the post before queueing it: every queued notification is
+    # consumed exactly once, and the count keeps the registration context
+    # alive until the last consume after removal. Only an atomic operation
+    # is safe here; this runs on a native wait thread with no Nim heap
+    # access. Compiler builtins need no DLL import.
+    discard atomicInc(p.outstanding)
     discard postQueuedCompletionStatus(p.ioPort, timerOrWaitFired.DWORD,
                                        ULONG_PTR(p.handleFd),
                                        cast[pointer](p.ovl))
@@ -1144,21 +1171,26 @@ when defined(windows) or defined(nimdoc):
     var flags = WT_EXECUTEINWAITTHREAD.DWORD
 
     proc eventcb(fd: AsyncFD, bytesCount: DWORD, errcode: OSErrorCode) =
-      if ev.hWaiter != 0:
-        if cb(fd):
-          # we need this check to avoid exception, if `unregister(event)` was
-          # called in callback.
-          deallocShared(cast[pointer](pcd))
-          if ev.hWaiter != 0:
-            unregister(ev)
-        else:
-          # if callback returned `false`, then it wants to be called again, so
-          # we need to ref and protect `pcd.ovl` again, because it will be
-          # unrefed and disposed in `poll()`.
-          GC_ref(pcd.ovl)
-          pcd.ovl.data.cell = system.protect(rawEnv(pcd.ovl.data.cb))
-      else:
-        # if ev.hWaiter == 0, then event was unregistered before `poll()` call.
+      # `poll()` disposes `pcd.ovl` after every call of this proc, but each
+      # notification the wait thread posted carries the same pointer. Take a
+      # reference and protect the callback environment again for every
+      # notification consumed, so the next queued notification finds `pcd.ovl`
+      # alive.
+      GC_ref(pcd.ovl)
+      pcd.ovl.data.cell = system.protect(rawEnv(pcd.ovl.data.cb))
+      # Notifications posted before `unregister(ev)` (or before a newer
+      # registration replaced this one) are still queued: they are stale and
+      # must not call `cb`.
+      if ev.hWaiter == pcd.waitFd:
+        # `cb` may call `unregister(ev)` itself, which is why we check again.
+        if cb(fd) and ev.hWaiter == pcd.waitFd:
+          unregister(ev)
+      # `pcd` is shared with the wait thread and with every queued
+      # notification, so it is released once, by the last queued notification
+      # consumed after removal. While registered, more notifications may still
+      # be posted, so it stays alive even when none are outstanding.
+      if atomicDec(pcd.outstanding) == 0 and ev.hWaiter != pcd.waitFd:
+        GC_unref(pcd.ovl)
         deallocShared(cast[pointer](pcd))
 
     registerWaitableHandle(p, hEvent, flags, pcd, INFINITE, eventcb)
@@ -1404,7 +1436,7 @@ else:
 
     result = false
     var keys: array[64, ReadyKey]
-    let nextTimer = processTimers(p, result)
+    let nextTimer = processTimersBeforePoll(p, result)
     var count =
       p.selector.selectInto(adjustTimeout(p, timeout, nextTimer), keys)
     for i in 0..<count:
@@ -1447,10 +1479,7 @@ else:
         if writeCbListCount > 0: incl(newEvents, Event.Write)
         p.selector.updateHandle(SocketHandle(fd), newEvents)
 
-    # Timer processing.
-    discard processTimers(p, result)
-    # Callback queue processing
-    processPendingCallbacks(p, result)
+    processCallbacksAndTimers(p, result)
 
   proc recv*(socket: AsyncFD, size: int,
              flags = {SocketFlag.SafeDisconn}): owned(Future[string]) =
@@ -1460,8 +1489,9 @@ else:
 
     proc cb(sock: AsyncFD): bool =
       result = true
-      let res = recv(sock.SocketHandle, addr readBuffer[0], size.cint,
+      let res = recv(sock.SocketHandle, beginStore(readBuffer, readBuffer.len), size.cint,
                      flags.toOSFlags())
+      endStore(readBuffer)
       if res < 0:
         let lastError = osLastError()
         if lastError.int32 != EINTR and lastError.int32 != EWOULDBLOCK and
@@ -2041,11 +2071,11 @@ when defined(posix):
   import std/posix
 
 when defined(linux) or defined(windows) or defined(macosx) or defined(bsd) or
-       defined(solaris) or defined(zephyr) or defined(freertos) or defined(nuttx) or defined(haiku):
+       defined(sunos) or defined(zephyr) or defined(freertos) or defined(nuttx) or defined(haiku):
   proc maxDescriptors*(): int {.raises: OSError.} =
     ## Returns the maximum number of active file descriptors for the current
     ## process. This involves a system call. For now `maxDescriptors` is
-    ## supported on the following OSes: Windows, Linux, OSX, BSD, Solaris.
+    ## supported on the following OSes: Windows, Linux, OSX, BSD, Solaris, illumos.
     when defined(windows):
       result = 16_700_000
     elif defined(zephyr) or defined(freertos):

@@ -17,8 +17,20 @@ when defined(nimPreviewSlimSystem):
 
 export int128
 
+var nifcBackendActive* = false
+  ## Set only while the per-module NIF backend codegen stage runs
+  ## (`nifbackend.generateCgStage`, `cmd == cmdNifC`). It gates `newSymNode`'s
+  ## lazy-type marking so it applies ONLY in the backend — where syms are loaded
+  ## from NIF and a cg-stage transform can build a sym node from a not-yet-typed
+  ## stub — and never during frontend sem, where the same marking would perturb
+  ## effect/exception inference (it diverges from a non-IC build, e.g.
+  ## `times.toDateTimeByWeek` gaining a spurious unlisted `Exception`).
+
 import nodekinds
 export nodekinds
+
+import itemids
+export itemids
 
 type
   TCallingConvention* = enum
@@ -141,6 +153,10 @@ type
 
 const
   sfNoInit* = sfMainModule       # don't generate code to init the variable
+  sfCapturedLocal* = sfTemplateParam
+    # skField: closure env field holding a captured local. It is named like the
+    # local, so several of these can share a name; they are told apart by
+    # position (bug #26353).
 
   sfNoForward* = sfRegister
     # forward declarations are not required (per module)
@@ -327,9 +343,17 @@ type
                       # because openSym experimental switch is disabled
                       # gives warning instead
     nfLazyType  # node has a lazy type
+    nfLazyBody  # IC: this node is a placeholder for a routine body (bodyPos son)
+                # not yet materialized. Reading its children (via `len`/`safeLen`)
+                # triggers `forceLazyBodyHook`. Process-local, stripped on serialize.
+    nfBroadcast # this `nkBracket` is a *broadcast* default array: a single son
+                # standing for `lengthOrd` identical zero copies (see
+                # `broadcastArrayThreshold`). The flag disambiguates it from an
+                # ordinary 1-element collection (e.g. a seq value that happens to
+                # carry an array type), so it must survive copies + serialization.
 
   TNodeFlags* = set[TNodeFlag]
-  TTypeFlag* = enum   # keep below 32 for efficiency reasons (now: 47)
+  TTypeFlag* = enum   # keep below 32 for efficiency reasons (now: 48)
     tfVarargs,        # procedure has C styled varargs
                       # tyArray type represeting a varargs list
     tfNoSideEffect,   # procedure type does not allow side effects
@@ -401,6 +425,8 @@ type
     tfIsOutParam
     tfSendable
     tfImplicitStatic
+    tfSumType         # object type is a sum type (bare `case` with an
+                      # implicit discriminator), see `semSumTypeCase`
 
   TTypeFlags* = set[TTypeFlag]
 
@@ -452,6 +478,26 @@ const
   tfGenericHasDestructor* = tfExplicitCallConv
     ## tyGenericBody where an instance has a generated destructor
   skError* = skUnknown
+
+const
+  derivedTypeFlags* = {tfHasAsgn, tfHasOwned, tfHasGCedMem, tfCheckedForDestructor}
+    ## Codegen/lifting BOOKKEEPING bits, as opposed to the flags that make a
+    ## type what it is. They are *derived*: a fixpoint over the type's own kind,
+    ## the memory management config, its elements and the attached-op table --
+    ## never something the source said. They are in none of `eqTypeFlags`, the
+    ## `typekeys` content key or the NIF name, so changing one cannot rename a
+    ## type, move it in the cache, or alter `sameType`.
+    ##
+    ## Because they are derived rather than declared, a consumer module can
+    ## legitimately discover one *after* the defining module sealed the type
+    ## (the classic case: an alias carries `tfHasAsgn` into the NIF but the
+    ## object behind it only gets it at the first generic instantiation, which
+    ## happens in another module -- and, under IC, another process). Writing
+    ## one is therefore exempt from the `Sealed` assert: see `ast.inclDerived`.
+    ##
+    ## NOT in this set even though it looks like it belongs:
+    ## `tfGenericHasDestructor`, which is an ALIAS for `tfExplicitCallConv`.
+    ## Exempting it would exempt a real proc-type property from the seal.
 
 var
   eqTypeFlags* = {tfIterator, tfNotNil, tfVarIsPtr, tfGcSafe, tfNoSideEffect, tfIsOutParam}
@@ -535,7 +581,8 @@ type
     mInstantiationInfo, mGetTypeInfo, mGetTypeInfoV2,
     mNimvm, mIntDefine, mStrDefine, mBoolDefine, mGenericDefine, mRunnableExamples,
     mException, mBuiltinType, mSymOwner, mUncheckedArray, mGetImplTransf,
-    mSymIsInstantiationOf, mNodeId, mPrivateAccess, mZeroDefault
+    mSymIsInstantiationOf, mNodeId, mPrivateAccess, mZeroDefault,
+    mSymCustomPragmas
 
 
 const
@@ -572,23 +619,6 @@ const
     ## magics that are generated as normal procs in the backend
 
 type
-  ItemId* = object
-    module*: int32
-    item*: int32
-
-proc `$`*(x: ItemId): string =
-  "(module: " & $x.module & ", item: " & $x.item & ")"
-
-proc `==`*(a, b: ItemId): bool {.inline.} =
-  a.item == b.item and a.module == b.module
-
-proc hash*(x: ItemId): Hash =
-  var h: Hash = hash(x.module)
-  h = h !& hash(x.item)
-  result = !$h
-
-
-type
   PNode* = ref TNode
   TNodeSeq* = seq[PNode]
   PType* = ref TType
@@ -616,8 +646,31 @@ type
       endInfo*: TLineInfo
 
   TStrTable* = object         # a table[PIdent] of PSym
-    counter*: int
-    data*: seq[PSym]
+    ## Insertion ordered: `data` is the symbols in the order they were added
+    ## and the symbols that share a name form a chain through `next` that is
+    ## in insertion order too. Iteration is therefore independent of the hash
+    ## values and of the table's growth history -- overload resolution and
+    ## error messages must not depend on either.
+    ##
+    ## `slots` is an open addressing index into `data` with two kinds of
+    ## entries: a name's *head*, keyed by the name, and one *member* entry per
+    ## further symbol of that name, keyed by the symbol. The members make
+    ## "is this very symbol here already?" O(1) even for a name with thousands
+    ## of overloads.
+    counter*: int             # number of symbols in the table, `data.len`
+    used: int                 # number of used `slots`
+    data*: seq[PSym]          # the symbols, in insertion order, no holes
+    next*: seq[int32]         # parallel to `data`: 1 + index of the next
+                              # symbol with the same name. The chain is a
+                              # ring: its last symbol links to its first.
+    slots: seq[StrTableSlot]  # a power of two of them
+
+  StrTableSlot = object       # one slot of a `TStrTable`'s index
+    name: int32               # head: `PIdent.id` of the name, so that probing
+                              # for a name never has to dereference a symbol
+                              # to read its name. Member: see `memberTag`.
+    pos: int32                # 1 + index into `data`, 0 = free slot.
+                              # head: the name's LAST symbol, the ring's entry.
 
   # -------------- backend information -------------------------------
   TLocKind* = enum
@@ -678,6 +731,10 @@ type
   TInstantiation* = object
     sym*: PSym
     concreteTypes*: seq[PType]
+    bindings*: seq[tuple[key: ItemId, value: PType]]
+      ## An optional exact snapshot of the matcher bindings. In-process
+      ## instances use it for a fast cache probe; serialized instances fall
+      ## back to comparing the fully instantiated signature.
     genericParamsCount*: int   # for terrible reasons `concreteTypes` contains all the types,
                                # so we need to know how many generic params there were
                                # this is not serialized for IC and that is fine.
@@ -710,10 +767,13 @@ type
       #procInstCache*: seq[PInstantiation]
       gcUnsafetyReasonImpl*: PSym  # for better error messages regarding gcsafe
       transformedBodyImpl*: PNode  # cached body after transf pass
+      nifBodyLoadedImpl*: bool # body loaded from the fully lowered IC artifact
     of skLet, skVar, skField, skForVar:
       guardImpl*: PSym
-      bitsizeImpl*: int
-      alignmentImpl*: int # for alignment
+      bitsizeImpl*: int32
+      alignmentImpl*: int32 # for alignment
+      customPragmasImpl*: PNode # for fields: the custom pragmas, instantiated
+                                # with the object type
     else: nil
     magicImpl*: TMagic
     typImpl*: PType
@@ -777,11 +837,16 @@ type
                               # same id; there may be multiple copies of a type
                               # in memory!
                               # Keep in sync with PackedType
-    itemId*: ItemId
+    itemId*: ItemId           # THE identity of this type: unique per instance, forever.
+                              # Names the type in the NIF cache and decides which
+                              # module owns its definition.
     kind*: TTypeKind          # kind of type
     state*: ItemState
-    uniqueId*: ItemId         # due to a design mistake, we need to keep the real ID here as it
-                              # is required by the --incremental:on mode.
+    bindingId*: ItemId        # the id of the type this one is a REPLICA of (its own
+                              # `itemId` when it is not a replica). Only the generic
+                              # binding tables (`LayeredIdTable` & friends) key on it:
+                              # `exactReplica` produces a copy that must keep matching
+                              # its original in those tables. Never an identity.
     callConvImpl*: TCallingConvention # for procs
     flagsImpl*: TTypeFlags        # flags of the type
     sonsImpl*: TTypeSeq           # base types, etc.
@@ -871,7 +936,8 @@ const
                                       nfFromTemplate, nfDefaultRefsParam,
                                       nfExecuteOnReload, nfLastRead,
                                       nfFirstWrite, nfSkipFieldChecking,
-                                      nfDisabledOpenSym, nfLazyType}
+                                      nfDisabledOpenSym, nfLazyType,
+                                      nfBroadcast}
   namePos* = 0
   patternPos* = 1    # empty except for term rewriting macros
   genericParamsPos* = 2
@@ -890,6 +956,8 @@ const
   nkPragmaCallKinds* = {nkExprColonExpr, nkCall, nkCallStrLit}
   nkLiterals* = {nkCharLit..nkTripleStrLit}
   nkFloatLiterals* = {nkFloatLit..nkFloat128Lit}
+  nkSignedIntLiterals* = {nkIntLit..nkInt64Lit}
+  nkUnsignedIntLiterals* = {nkUIntLit..nkUInt64Lit}
   nkLambdaKinds* = {nkLambda, nkDo}
   declarativeDefs* = {nkProcDef, nkFuncDef, nkMethodDef, nkIteratorDef, nkConverterDef}
   routineDefs* = declarativeDefs + {nkMacroDef, nkTemplateDef}
@@ -908,7 +976,24 @@ const
   defaultOffset* = -1
 
 
+var forceLazyBodyHook*: proc (n: PNode) {.nimcall, raises: [], tags: [], gcsafe.}
+  ## Set by the IC loader (ast2nif). When a node carries `nfLazyBody`, any access
+  ## to its children through `len` materializes the deferred routine body in place.
+  ## `safeLen` delegates to `len`, so it is covered transitively; a lazy body is
+  ## never a leaf kind, so the `{nkNone..nkNilLit}` short-circuit never hides it.
+  ##
+  ## The type MUST be effect-free (`raises: []`/`tags: []`): `len` is a fundamental
+  ## `PNode` accessor that the whole compiler — and every compiler-as-library
+  ## consumer (nimble, nimsuggest, ...) — assumes cannot raise. An unannotated
+  ## `proc` var defaults to `raises: [Exception]`, so the indirect call tainted
+  ## `len`/`safeLen`/`items` with `Exception`, breaking any iterator/`{.raises.}`
+  ## over a `PNode` (e.g. nimble's `extract {.raises: [CatchableError].}`).
+  ## Materialization is a pure in-memory buffer transform; a corrupt buffer is a
+  ## `Defect` (`raiseAssert`), which is outside exception tracking.
+
 proc len*(n: PNode): int {.inline.} =
+  if nfLazyBody in n.flags and forceLazyBodyHook != nil:
+    forceLazyBodyHook(n)
   result = n.sons.len
 
 proc safeLen*(n: PNode): int {.inline.} =
@@ -924,6 +1009,57 @@ template `[]=`*(n: PNode, i: BackwardsIndex; x: PNode) = n[n.len - i.int] = x
 
 iterator items*(n: PNode): PNode =
   for i in 0..<n.safeLen: yield n[i]
+
+iterator sons*(n: PNode): PNode =
+  ## Iterates over the children of `n`. Preferred over `for i in 0..<n.len: n[i]`
+  ## as it does not rely on random indexed access, and over `for x in n.sons`,
+  ## which reads the raw FIELD and so skips the `len` hook that materialises a
+  ## deferred `nfLazyBody` body — over such a body that loop silently visits
+  ## nothing.
+  for i in 0..<n.safeLen: yield n[i]
+
+iterator isons*(n: PNode; start = 0): tuple[i: int, n: PNode] =
+  ## Like `sons` but also yields the child index, and optionally skips the first
+  ## `start` children. Replaces `for i in start..<n.len: ... n[i] ...` when `i`
+  ## itself is still needed — for a parameter position, a `needTmp[i-1]` lookup,
+  ## a parallel index into the routine's `PType`, and so on. `start` is almost
+  ## always 1, to step over a call's callee or a case statement's selector.
+  ##
+  ## Use `sonsFrom` instead when the index is only ever used to subscript `n`.
+  for i in start..<n.safeLen: yield (i, n[i])
+
+iterator sonsFrom*(n: PNode; start: int): PNode =
+  ## `sons` skipping the first `start` children. Replaces
+  ## `for i in start..<n.len: ... n[i] ...`, which is by far the commonest
+  ## indexed shape in the code generator — `start` is almost always 1, to step
+  ## over a case/try statement's selector or a call's callee.
+  for i in start..<n.safeLen: yield n[i]
+
+iterator sonsButLast*(n: PNode; count = 1): PNode =
+  ## `sons` without the last `count` children. Replaces `for i in 0..<n.len-1:
+  ## ... n[i] ...`, which is what an `nkOfBranch`/`nkExceptBranch` walk looks
+  ## like: the last child is the branch BODY, the ones before it are the labels
+  ## it matches. `count = 2` is the `nkVarTuple`/`nkIdentDefs` shape, whose last
+  ## two children are the type and the value. A `Cursor` can serve this with a
+  ## single pass and `count` nodes of lookahead; the indexed form has to re-walk
+  ## the children for every label.
+  ##
+  ## Use `isonsButLast` instead when the index is still needed.
+  for i in 0 ..< n.safeLen - count: yield n[i]
+
+iterator isonsButLast*(n: PNode; count = 1): tuple[i: int, n: PNode] =
+  ## Like `sonsButLast` but also yields the child index — for a tuple field
+  ## position, a parallel index into the tuple's `PType`, and so on.
+  for i in 0 ..< n.safeLen - count: yield (i, n[i])
+
+template son*(n: PNode; i: int): PNode =
+  ## Named indexed access to child `i`, for the small constant positions that
+  ## `firstSon`/`secondSon`/`lastSon` do not cover.
+  n[i]
+
+template hasSons*(n: PNode): bool =
+  ## Emptiness test; goes through `safeLen` so a deferred body is materialised.
+  n.safeLen > 0
 
 when defined(useNodeIds):
   const nodeIdToDebug* = -1 # 2322968
@@ -984,6 +1120,14 @@ proc newSymNode*(sym: PSym, info: TLineInfo): PNode =
   result = newNode(nkSym)
   result.sym = sym
   result.typField = sym.typImpl
+  if result.typField == nil and nifcBackendActive:
+    # In the per-module NIF backend cg stage a transform (chronos async
+    # closure-iterator lowering) builds `result = …` sym nodes from a not-yet-typed
+    # NIF stub; snapshotting the nil here would leave the node permanently typeless
+    # and the backend later reads `t.flags` off it and SIGSEGVs (injectdestructors
+    # hasDestructor). Mark it lazy so `typ` re-reads `sym.typ` once resolved. Gated
+    # on `nifcBackendActive` so frontend sem is untouched (see the flag's doc).
+    result.flags.incl nfLazyType
   result.info = info
 
 proc newStrNode*(kind: TNodeKind, strVal: string): PNode =
@@ -998,9 +1142,56 @@ proc newStrNode*(strVal: string; info: TLineInfo): PNode =
 # handling for IC, they end up in IC indexes etc. Thus we "log" them in the module graph
 # and to pass them around to the NIF writer. This is not very elegant but it works.
 
+const
+  InstanceDisambBit* = 0x4000_0000'i32
+    ## Set in the `disamb` of routine instances whose value is content-derived
+    ## (see `modulegraphs.setInstanceDisamb`); keeps them disjoint from the
+    ## small counter range ordinary symbols draw from, so the NIF name
+    ## `name.disamb.module` stays collision-free within a module.
+  HookDisambBit* = 0x2000_0000'i32
+    ## Set in the `disamb` of synthesized type-bound operators and `$enum`
+    ## procs whose value is content-derived (see `modulegraphs.setHookDisamb`);
+    ## disjoint from both the small counter range and `InstanceDisambBit`.
+    ##
+    ## Both live here rather than in `modulegraphs` because `ast2nif` — which
+    ## cannot import that module — names symbols by them.
+
+proc backendMintedDisamb*(s: PSym): int32 {.inline.} =
+  ## The integer that identifies a BACKEND-MINTED symbol (`isBackendMinted`) in
+  ## every name derived from it: its NIF name (`ast2nif.toNifSymName`) and its C
+  ## name (`mangleutils.mangleProcNameExt`, `ccgutils.makeUnique`).
+  ##
+  ## Two cases, and the whole point of having ONE function is that all three
+  ## sites take the same one:
+  ##
+  ## * A lifted HOOK's `disamb` is CONTENT-derived (`modulegraphs.setHookDisamb`),
+  ##   so it is identical in every process. Such a hook really does cross process
+  ##   boundaries — `lower` mints the env hooks of nested routines while `cg`
+  ##   mints those of the module's top level, and both land in the same
+  ##   translation unit — and its C name is also baked into emit-everywhere RTTI
+  ##   tables. `itemId.item` would differ per process, so two unrelated hooks
+  ##   collided on one `_c<item>` and the merge stage kept a single body for both
+  ##   (C accepted the mistyped call, C++ rejected it).
+  ## * Otherwise `itemId.item` — the writer's dedup identity, unique per `@bk`
+  ##   sym. `disamb` cannot serve here: a module's `:env` syms are minted from TWO
+  ##   id spaces (the backend `lower` stage's idgen and sem's `vmTransfIdgen`)
+  ##   whose `disambTable`s each start `:env` at the same low count, so a
+  ##   macro-lowered and a backend-lowered `:env` collide on `:env.2.<mod>@bk`.
+  ##
+  ## The loader copies the name's numeric component back into `disamb`, so after a
+  ## round trip `disamb` equals this value and `ast2nif.globalName` — which always
+  ## reads `disamb` — agrees with the name the writer produced.
+  ##
+  ## This rule used to be written out at each of the three sites. They drifted:
+  ## `toNifSymName` lacked the hook exception, so a content-derived value was
+  ## overwritten by the loader and two backend hooks merged into one C function.
+  if (s.disamb and HookDisambBit) != 0'i32: s.disamb
+  else: s.itemId.item
+
 type
   LogEntryKind* = enum
-    HookEntry, ConverterEntry, MethodEntry, EnumToStrEntry, GenericInstEntry
+    HookEntry, ConverterEntry, MethodEntry, EnumToStrEntry, GenericInstEntry,
+    PureEnumEntry, CppMemberEntry
   LogEntry* = object
     kind*: LogEntryKind
     op*: TTypeAttachedOp
@@ -1019,10 +1210,12 @@ proc forcePartial*(s: PSym) =
   of routineKinds:
     s.gcUnsafetyReasonImpl = nil
     s.transformedBodyImpl = nil
+    s.nifBodyLoadedImpl = false
   of skLet, skVar, skField, skForVar:
     s.guardImpl = nil
     s.bitsizeImpl = 0
     s.alignmentImpl = 0 # for alignment
+    s.customPragmasImpl = nil
   else: discard
   s.magicImpl = mNone
   s.typImpl = nil
@@ -1047,7 +1240,7 @@ proc forcePartial*(s: PSym) =
 proc forcePartial*(t: PType) =
   ## Resets all impl-fields to their default values and sets state to Partial.
   ## This is useful for creating a stub type that can be lazily loaded later.
-  ## The fields itemId, kind, uniqueId are preserved.
+  ## The fields itemId, kind, bindingId are preserved.
   t.state = Partial
   t.callConvImpl = ccNimCall
   t.flagsImpl = {}
@@ -1065,8 +1258,11 @@ const                         # for all kind of hash tables:
   GrowthFactor* = 2           # must be power of 2, > 0
   StartSize* = 8              # must be power of 2, > 0
 
+{.push overflowChecks: off.}
 proc nextTry*(h, maxHash: Hash): Hash {.inline.} =
+  # Overflow is intentional: only the low bits selected by maxHash are used.
   result = ((5 * h) + 1) and maxHash
+{.pop.}
   # For any initial h in range(maxHash), repeating that maxHash times
   # generates each int in range(maxHash) exactly once (see any text on
   # random-number generation for proof).
@@ -1075,49 +1271,140 @@ proc mustRehash*(length, counter: int): bool =
   assert(length > counter)
   result = (length * 2 < counter * 3) or (length - counter < 4)
 
-proc strTableContains*(t: TStrTable, n: PSym): bool =
-  var h: Hash = n.name.h and high(t.data) # start with real hash value
-  while t.data[h] != nil:
-    if (t.data[h] == n):
-      return true
-    h = nextTry(h, high(t.data))
+proc headSlot(t: TStrTable; name: PIdent): int =
+  ## the slot of the head of `name`, -1 if `name` is not in `t`. The probe
+  ## reads `slots` and nothing else: a slot carries the name it stands for,
+  ## so a wrong slot is rejected without following its index into `data`.
+  result = -1
+  if t.used == 0: return
+  let id = int32(name.id)
+  var h: Hash = name.h and high(t.slots)
+  while true:
+    let slot = t.slots[h]
+    if slot.pos == 0: return
+    if slot.name == id: return h
+    h = nextTry(h, high(t.slots))
+
+proc strTableChainOfName*(t: TStrTable, name: PIdent): (int32, int32) =
+  ## 1 + the indexes of the first and the last symbol named `name`, (0, 0) if
+  ## there is none. From the first, `t.next` reaches the others in insertion
+  ## order; the last one links back to the first. Every index in a
+  ## `TStrTable` is stored biased by one so that a zeroed `newSeq` means
+  ## "empty" and no fill-with-minus-one pass is needed.
+  let h = headSlot(t, name)
+  if h < 0:
+    result = (0'i32, 0'i32)
+  else:
+    let last = t.slots[h].pos
+    result = (t.next[last-1], last)
+
+proc memberHash(n: PSym): Hash {.inline.} = hash(cast[pointer](n))
+
+proc memberTag(h: Hash): int32 {.inline.} =
+  # what a member slot keeps in `name`: negative, so it is never the
+  # `PIdent.id` of a name, and made of hash bits, so that probing past the
+  # member slots of OTHER symbols rarely has to look into `data`
+  -1'i32 - int32(h shr 33 and 0x3fff_ffff)
+
+proc hasMember(t: TStrTable; n: PSym): bool =
+  # A member slot is matched by the symbol it points to. A slot whose symbol
+  # was replaced (`setSym`) can no longer match anything and stays behind as
+  # a tombstone until the next `strTableEnlarge`.
   result = false
+  let mh = memberHash(n)
+  let tag = memberTag(mh)
+  var h = mh and high(t.slots)
+  while true:
+    let slot = t.slots[h]
+    if slot.pos == 0: return false
+    if slot.name == tag and t.data[slot.pos-1] == n: return true
+    h = nextTry(h, high(t.slots))
 
-proc strTableRawInsert(data: var seq[PSym], n: PSym) =
-  var h: Hash = n.name.h and high(data)
-  while data[h] != nil:
-    if data[h] == n:
-      # allowed for 'export' feature:
-      #InternalError(n.info, "StrTableRawInsert: " & n.name.s)
+proc addMember(t: var TStrTable; pos: int32) =
+  let mh = memberHash(t.data[pos-1])
+  var h = mh and high(t.slots)
+  while t.slots[h].pos != 0: h = nextTry(h, high(t.slots))
+  t.slots[h] = StrTableSlot(name: memberTag(mh), pos: pos)
+  inc t.used
+
+proc chainContains(t: TStrTable; head: int; n: PSym): bool {.inline.} =
+  # the first symbol of a name is the only one without a member slot
+  t.data[t.next[t.slots[head].pos-1]-1] == n or hasMember(t, n)
+
+proc strTableContains*(t: TStrTable, n: PSym): bool =
+  let h = headSlot(t, n.name)
+  result = h >= 0 and chainContains(t, h, n)
+
+proc link(t: var TStrTable; pos: int32) =
+  ## links `t.data[pos-1]` in at the END of the chain of its name: that is
+  ## what makes the chain order the insertion order.
+  let name = t.data[pos-1].name
+  let id = int32(name.id)
+  var h: Hash = name.h and high(t.slots)
+  while true:
+    let slot = t.slots[h]
+    if slot.pos == 0:
+      t.slots[h] = StrTableSlot(name: id, pos: pos)
+      t.next[pos-1] = pos
+      inc t.used
       return
-    h = nextTry(h, high(data))
-  assert(data[h] == nil)
-  data[h] = n
-
-proc symTabReplaceRaw(data: var seq[PSym], prevSym: PSym, newSym: PSym) =
-  assert prevSym.name.h == newSym.name.h
-  var h: Hash = prevSym.name.h and high(data)
-  while data[h] != nil:
-    if data[h] == prevSym:
-      data[h] = newSym
+    if slot.name == id:
+      t.next[pos-1] = t.next[slot.pos-1]
+      t.next[slot.pos-1] = pos
+      t.slots[h].pos = pos
+      addMember(t, pos)
       return
-    h = nextTry(h, high(data))
-  assert false
-
-proc symTabReplace*(t: var TStrTable, prevSym: PSym, newSym: PSym) =
-  symTabReplaceRaw(t.data, prevSym, newSym)
+    h = nextTry(h, high(t.slots))
 
 proc strTableEnlarge(t: var TStrTable) =
-  var n: seq[PSym]
-  newSeq(n, t.data.len * GrowthFactor)
-  for i in 0..high(t.data):
-    if t.data[i] != nil: strTableRawInsert(n, t.data[i])
-  swap(t.data, n)
+  ## Rebuilds the index and the chains, in `data` order, so growing the table
+  ## can neither permute anything nor cost more than the symbols it moves.
+  t.slots = newSeq[StrTableSlot](if t.slots.len == 0: StartSize
+                                 else: t.slots.len * GrowthFactor)
+  t.used = 0
+  for i in 0'i32..<int32(t.data.len): link(t, i+1)
+
+proc initStrTable*(symbols: int): TStrTable =
+  ## an empty table with room for `symbols` symbols: adding them never grows it
+  var size = StartSize
+  while size <= symbols+1 or mustRehash(size, symbols+1):
+    size = size * GrowthFactor
+  result = TStrTable(slots: newSeq[StrTableSlot](size))
+  result.data = newSeqOfCap[PSym](symbols)
+  result.next = newSeqOfCap[int32](symbols)
+
+template strTableMakeRoom(t: var TStrTable) =
+  # adding a symbol takes at most one slot
+  if t.slots.len == 0 or mustRehash(t.slots.len, t.used+1): strTableEnlarge(t)
+
+proc setSym(t: var TStrTable; pos: int32; n: PSym) =
+  ## `n` replaces `t.data[pos-1]`, a symbol of the same name
+  let (first, _) = strTableChainOfName(t, n.name)
+  t.data[pos-1] = n
+  if pos != first: addMember(t, pos)
+
+proc symTabReplace*(t: var TStrTable, prevSym: PSym, newSym: PSym) =
+  assert prevSym.name.id == newSym.name.id
+  strTableMakeRoom(t)
+  var (it, last) = strTableChainOfName(t, prevSym.name)
+  while it != 0:
+    if t.data[it-1] == prevSym:
+      setSym(t, it, newSym)
+      return
+    it = if it == last: 0'i32 else: t.next[it-1]
+  assert false
 
 proc strTableAdd*(t: var TStrTable, n: PSym) =
-  if mustRehash(t.data.len, t.counter): strTableEnlarge(t)
-  strTableRawInsert(t.data, n)
-  inc(t.counter)
+  ## Adding the very same symbol twice is a no-op -- the `export` feature
+  ## relies on it, a symbol can reach an interface through more than one
+  ## route.
+  strTableMakeRoom(t)
+  let h = headSlot(t, n.name)
+  if h >= 0 and chainContains(t, h, n): return
+  t.data.add n
+  t.next.add 0
+  inc t.counter
+  link(t, int32(t.data.len))
 
 proc strTableInclReportConflict*(t: var TStrTable, n: PSym;
                                  onConflictKeepOld = false): PSym =
@@ -1125,41 +1412,46 @@ proc strTableInclReportConflict*(t: var TStrTable, n: PSym;
   # otherwise return `nil`. Incl `n` to `t` unless `onConflictKeepOld = true`
   # and a conflict was found.
   assert n.name != nil
-  var h: Hash = n.name.h and high(t.data)
-  var replaceSlot = -1
-  while true:
-    var it = t.data[h]
-    if it == nil: break
-    # Semantic checking can happen multiple times thanks to templates
-    # and overloading: (var x=@[]; x).mapIt(it).
-    # So it is possible the very same sym is added multiple
-    # times to the symbol table which we allow here with the 'it == n' check.
-    if it.name.id == n.name.id:
-      if it == n: return nil
-      replaceSlot = h
-    h = nextTry(h, high(t.data))
-  if replaceSlot >= 0:
-    result = t.data[replaceSlot] # found it
+  strTableMakeRoom(t)
+  let h = headSlot(t, n.name)
+  if h >= 0:
+    # `n` can be in the table already: semantic checking can happen more
+    # than once thanks to templates and overloading, `(var x=@[]; x).mapIt(it)`
+    if chainContains(t, h, n): return nil
+    let last = t.slots[h].pos
+    result = t.data[last-1] # found it, the newest symbol of that name
     if not onConflictKeepOld:
-      t.data[replaceSlot] = n # overwrite it with newer definition!
-    return result # but return the old one
-  elif mustRehash(t.data.len, t.counter):
-    strTableEnlarge(t)
-    strTableRawInsert(t.data, n)
+      setSym(t, last, n) # overwrite it with newer definition!
   else:
-    assert(t.data[h] == nil)
-    t.data[h] = n
-  inc(t.counter)
-  result = nil
+    strTableAdd(t, n)
+    result = nil
 
 proc strTableIncl*(t: var TStrTable, n: PSym;
                    onConflictKeepOld = false): bool {.discardable.} =
   result = strTableInclReportConflict(t, n, onConflictKeepOld) != nil
 
 proc strTableGet*(t: TStrTable, name: PIdent): PSym =
-  var h: Hash = name.h and high(t.data)
-  while true:
-    result = t.data[h]
-    if result == nil: break
-    if result.name.id == name.id: break
-    h = nextTry(h, high(t.data))
+  ## The *first* symbol declared under `name`, nil if there is none.
+  let (first, _) = strTableChainOfName(t, name)
+  result = if first != 0: t.data[first-1] else: nil
+
+# --- doc-comment bridge for the NIF serializer -------------------------------
+# `ast2nif` (the NIF reader/writer) cannot import `ast` (where the comment
+# accessor and its `gconfig.comments` side table live) because `ast` imports
+# `ast2nif`. These hooks are assigned by `ast` and let the serializer carry a
+# decl's `##` doc comment across a NIF round-trip.
+var nodeCommentReader*: proc(n: PNode): string {.nimcall.}
+var nodeCommentWriter*: proc(n: PNode; s: string) {.nimcall.}
+
+const closureEnvParamName* = ":envP"
+  ## the hidden environment parameter that lambda lifting adds to a closure
+
+proc isClosureEnvParam*(procType: PType; param: PSym): bool {.inline.} =
+  ## True for the hidden closure environment parameter of `procType`. From
+  ## source, lambda lifting adds it only to the routine's AST params. Under IC
+  ## the loaded routine shares its AST params with `procType.n` (see
+  ## `lambdalifting.closureParams`), so it also shows up in the proc *type*, but
+  ## only in the processes where lifting has already run on it. Everything that
+  ## derives an identity or a C name from the type must skip it, or that
+  ## identity differs between processes.
+  procType.callConvImpl == ccClosure and param.name.s == closureEnvParamName
