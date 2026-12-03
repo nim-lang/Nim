@@ -1090,7 +1090,8 @@ proc useHcrThreadVar(m: BModule, s: PSym) =
   if lfIndirect notin s.loc.flags:
     backendEnsureMutable s
     s.locImpl.snippet = cCast(ptrType(typ), cCall("hcrGetThreadVar",
-      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ)))
+      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ),
+      makeCString($hashTypeLayout(s.loc.t, m.config))))
     incl(s, lfIndirect)
 
 proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
@@ -1119,8 +1120,13 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # globals too — they collide just the same. A module-level global has a
     # single claimant → its sole emitter is the owner merge keeps.
     let cname = stripCnifMarks(s.loc.snippet)
-    res.addDeclWithVisibility(Extern):
-      res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    if sfCodegenDecl in s.flags:
+      res.addDeclWithVisibility(Extern):
+        res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    else:
+      # The declaration must carry the qualifiers of the definition below
+      # (`volatile`): C rejects two declarations that differ in them.
+      res.addVar(p.module, s, name = s.loc.snippet, typ = typ, visibility = Extern)
     res.add(cnifDefDirective(cname, "d", icNifName(p.module, s)))
     res.addVar(p.module, s,
       name = s.loc.snippet, typ = typ, visibility = vis,
@@ -2387,8 +2393,14 @@ proc getCopyright(conf: ConfigRef; cfile: Cfile): Rope =
       result.add "/* Command for C compiler: assembled by the link stage\L" &
                  "   from every module's recorded C directives. */\L"
     else:
+      # The nimcache is where this file and its object live, so its location
+      # says nothing about how the file is compiled. Spelling it out would
+      # make the text, and with it every compiler cache keyed on the text,
+      # depend on where the cache directory is. The rest of the command stays,
+      # as a changed command has to recompile (see `shouldRecompile`).
+      let nimcache = getNimcacheDir(conf).string & DirSep
       result.add ("/* Command for C compiler:$n   $1 */$N") %
-          [rope(getCompileCFileCmd(conf, cfile))]
+          [rope(getCompileCFileCmd(conf, cfile).replace(nimcache, "$nimcache" & DirSep))]
 
 proc getFileHeader(conf: ConfigRef; cfile: Cfile): Rope =
   var res = newBuilder(getCopyright(conf, cfile))

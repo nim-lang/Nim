@@ -145,7 +145,7 @@ proc semDepsAreCurrent(node: Node; deps: SemDeps): bool =
 proc findNifler(): string =
   # Look for nifler in common locations
   let nimDir = getAppDir()
-  result = nimDir / "nifler"
+  result = nimDir / "nifler".addFileExt(ExeExt)
   if not fileExists(result):
     result = findExe("nifler")
 
@@ -153,7 +153,7 @@ proc findNifmake(): string =
   # Look for nifmake in common locations
   # Try relative to nim executable
   let nimDir = getAppDir()
-  result = nimDir / "nifmake"
+  result = nimDir / "nifmake".addFileExt(ExeExt)
   if not fileExists(result):
     result = findExe("nifmake")
 

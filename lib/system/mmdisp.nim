@@ -43,10 +43,14 @@ when declared(IntsPerTrunk):
 else:
   include bitmasks
 
-proc raiseOutOfMem() {.noinline.} =
+proc raiseOutOfMem() {.noinline, noreturn.} =
   if outOfMemHook != nil: outOfMemHook()
-  cstderr.rawWrite("out of memory\n")
-  rawQuit(1)
+  when hostOS == "standalone":
+    # no libc: end in the `panic` of the program's `panicoverride`
+    sysFatal(OutOfMemDefect, "out of memory")
+  else:
+    cstderr.rawWrite("out of memory\n")
+    rawQuit(1)
 
 when defined(boehmgc):
   include system / mm / boehm

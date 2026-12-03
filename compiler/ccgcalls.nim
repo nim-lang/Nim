@@ -66,11 +66,13 @@ proc locationEscapes(p: BProc; le: PNode; inTryStmt: bool): bool =
       # we don't own the location so it escapes:
       if n.sym.owner != p.prc:
         return true
-      elif inTryStmt and n.sym.kind != skTemp:
+      elif inTryStmt and n.sym.kind notin {skTemp, skResult}:
         # it is also an observable store if the location is used
         # in 'except' or 'finally' or after the 'try' statement that
         # caught the exception. Compiler temporaries are not observable,
-        # see bug #25919.
+        # see bug #25919. Neither is `result` deemed to be: a partially
+        # written `result` is accepted, a stack copy of a huge `result`
+        # is not (bug #26835).
         return true
       return false
     of nkDotExpr, nkBracketExpr, nkObjUpConv, nkObjDownConv,
