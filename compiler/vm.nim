@@ -71,6 +71,12 @@ proc stackTraceImpl(c: PCtx, tos: PStackFrame, pc: int,
   let action = if c.mode == emRepl: doRaise else: doNothing
     # XXX test if we want 'globalError' for every mode
   let lineInfo = if lineInfo == TLineInfo.default: c.debug[pc] else: lineInfo
+  # record every stack trace line that lead to the error for nimsuggest
+  if c.config.ideNsNifs and c.config.structuredErrorHook != nil and c.config.m.errorOutputs != {}:
+    var x = tos
+    while x != nil and x.next != nil:
+      c.config.structuredErrorHook(c.config, c.debug[x.comesFrom], msg, Severity.Error)
+      x = x.next
   liMessage(c.config, lineInfo, errGenerated, msg, action, infoOrigin)
 
 when not defined(nimHasCallsitePragma):
@@ -531,11 +537,6 @@ proc setExceptionName(c: PCtx; e: Address) =
     c.excNames[t.id] = p
   if canWrite(c.mem, e +! off, 8):
     st[Address](e +! off, p)
-
-proc bailOut(c: PCtx; tos: PStackFrame) =
-  stackTrace(c, tos, c.exceptionInstr, "unhandled exception: " &
-             currentExceptionMsg(c, c.currentExceptionA) &
-             " [" & exceptionName(c, c.currentExceptionA) & "]")
 
 proc pushSafePoint(f: PStackFrame; pc: int) =
   f.safePoints.add(pc)
@@ -1665,9 +1666,14 @@ proc rawExecute(c: PCtx, start: int, tos: PStackFrame): Address =
         if tos != frame:
           switchFrame(frame)
       of ExceptionGotoUnhandled:
-        # Nobody handled this exception, error out. (With `nim check`
-        # execution continues after the `raise`, like it always did.)
-        bailOut(c, tos)
+        # Nobody handled this exception, error out: `stackTrace` returns from
+        # here like every VM error. Execution must not go on after the `raise`
+        # (it did with `nim check`): the `finally` sections it then runs
+        # destroy what they already destroyed ("attempt to free memory that
+        # was not allocated").
+        stackTrace(c, tos, c.exceptionInstr, "unhandled exception: " &
+                   currentExceptionMsg(c, c.currentExceptionA) &
+                   " [" & exceptionName(c, c.currentExceptionA) & "]")
     of opcTypeLit:
       setNode(ra, newNodeIT(nkType, c.debug[pc], getType(c.mem, instr.regBx - wordExcess)))
 
