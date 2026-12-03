@@ -133,6 +133,36 @@ proc isPartOf(a, b: PType): TAnalysisResult =
   # watch out: parameters reversed because I'm too lazy to change the code...
   result = isPartOfAux(b, a, marker)
 
+proc valueRoot(n: PNode): PNode =
+  ## The location that `n` is a part of without following an indirection:
+  ## `x` for `x.f[2].g`, but `x[]` for `x[].f` and `s[i]` for `s[i].f` when
+  ## `s` is a seq.
+  result = n
+  while true:
+    case result.kind
+    of nkDotExpr, nkCheckedFieldExpr, nkObjUpConv, nkObjDownConv:
+      result = result[0]
+    of nkBracketExpr:
+      if result[0].typ != nil and
+          result[0].typ.skipTypes(abstractInst).kind in {tyArray, tyTuple}:
+        result = result[0]
+      else:
+        break
+    of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+      result = result[1]
+    else:
+      break
+
+proc rootMayOverlap(a: PNode; t: PType): bool =
+  ## `a` lies inside its value root, so `a` can only overlap a location of
+  ## type `t` if its root can: one of the two types has to contain the other
+  ## (bug #26869: in `b[] = B(data: a.data)` the field `a.data` has a type that
+  ## is part of `B`, but `a: A` cannot overlap a `B`).
+  let r = valueRoot(a)
+  if r == a or r.typ == nil: return true
+  let rt = r.typ.skipTypes(abstractInst + {tyVar, tyLent})
+  result = isPartOf(rt, t) != arNo or isPartOf(t, rt) != arNo
+
 proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
   ## Checks if location `a` can be part of location `b`: i.e. whether writing to
   ## `b` could affect what `a` reads. We treat seqs and strings as pointers
@@ -269,7 +299,7 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         # a compiler introduced temporary is a local whose address is not
         # taken, it cannot live behind a pointer
         discard
-      elif isPartOf(a.typ, b.typ) != arNo:
+      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
