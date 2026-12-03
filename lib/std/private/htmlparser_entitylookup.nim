@@ -112,22 +112,28 @@ const
   EntityValues = entityTables.values
   EntityAsso = entityTables.asso
 
+template whenNotVmJsNims(normalBody, restrictedBody: untyped) =
+  ## Same guard shape as `system.whenNotVmJsNims`: the native body is only
+  ## available outside the VM, JS and NimScript.
+  when nimvm:
+    restrictedBody
+  else:
+    when not defined(js) and not defined(nimscript):
+      normalBody
+    else:
+      restrictedBody
+
 func poolEquals(entity: openArray[char]; offset, length: int): bool =
   ## Compares `entity` with a name in `EntityPool`.
-  when defined(js) or defined(nimscript):
-    # NimScript must take this branch: `equalMem` is not declared there.
+  result = false
+  whenNotVmJsNims():
+    result = equalMem(unsafeAddr entity[0],
+                      cast[pointer](cast[uint](EntityPool.cstring) + uint(offset)),
+                      length)
+  do:
     for i in 0 ..< length:
       if entity[i] != EntityPool[offset + i]: return false
-    true
-  else:
-    when nimvm:
-      for i in 0 ..< length:
-        if entity[i] != EntityPool[offset + i]: return false
-      true
-    else:
-      equalMem(unsafeAddr entity[0],
-               cast[pointer](cast[uint](EntityPool.cstring) + uint(offset)),
-               length)
+    result = true
 
 func numericToRune(entity: openArray[char]): Rune =
   ## Decodes `#decimal` and `#xhex` with the historical grammar.
