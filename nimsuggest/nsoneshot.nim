@@ -752,6 +752,17 @@ proc queryProject(conf: ConfigRef; q: Query; cache: string): string =
       result = project
       depth = dir.len
 
+iterator sortedErrors(graph: ModuleGraph): Suggest =
+  ## `suggestErrors` file by file, in file-index order, with the messages of no
+  ## file (the `Processing` hints) last: the table's own order depends on the
+  ## file indexes, which differ between machines.
+  proc order(f: FileIndex): int = (if f.int < 0: high(int) else: f.int)
+  var files = toSeq(graph.suggestErrors.keys)
+  files.sort(proc (a, b: FileIndex): int = cmp(order(a), order(b)))
+  for f in files:
+    for sug in graph.suggestErrors[f]:
+      yield sug
+
 proc answer(graph: ModuleGraph; cmd: IdeCmd; file: string; fileIndex: FileIndex;
             line, col: int; tag: string) =
   let conf = graph.config
@@ -813,7 +824,7 @@ proc answer(graph: ModuleGraph; cmd: IdeCmd; file: string; fileIndex: FileIndex;
       var owners: seq[string] = @[]
       graph.outline2(n, splitFile(toFullPath(conf, gRoot)).name, owners, false)
   of ideChk:
-    for sug in graph.suggestErrorsIter:
+    for sug in graph.sortedErrors:
       suggestResult(conf, sug)
   of ideChkFile:
     for error in graph.suggestErrors.getOrDefault(fileIndex, @[]):
