@@ -366,6 +366,10 @@ proc myImportModule(c: PContext, n: var PNode, importStmtResult: PNode): PSym =
     # test: modules/import_in_config) # xxx is that still true?
     if realModule == c.module:
       localError(c.config, n.info, "module '$1' cannot import itself" % realModule.name.s)
+    elif c.config.ideNsNifs and f.int in c.graph.modulesWithErrors:
+      # nimsuggest2 marks the import of a module with errors, so the importer
+      # is marked as having errors too: every import up the chain gets one.
+      localError(c.config, n.info, "module '$1' has errors" % realModule.name.s)
     if sfDeprecated in realModule.flags:
       var prefix = ""
       if realModule.constraint != nil: prefix = realModule.constraint.strVal & "; "

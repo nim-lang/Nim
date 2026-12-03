@@ -685,8 +685,14 @@ proc compilePipelineModule*(graph: ModuleGraph; fileIdx: FileIndex; flags: TSymF
     if sfMainModule in flags:
       if graph.config.projectIsStdin: s = stdin.llStreamOpen
       elif graph.config.projectIsCmd: s = llStreamOpen(graph.config.cmdInput)
+    when defined(nimsuggest):
+      let errorsBefore = graph.config.errorCounter
     discard processPipelineModule(graph, result, idGeneratorFromModule(result), s)
     when defined(nimsuggest):
+      if graph.config.errorCounter > errorsBefore:
+        graph.modulesWithErrors.incl fileIdx.int
+      else:
+        graph.modulesWithErrors.excl fileIdx.int
       if graph.config.ideActive:
         graph.setSuggestDataComplete(fileIdx, not (graph.config.ideCmd in {ideSug, ideCon} and
           fileIdx == graph.config.m.trackPos.fileIndex))

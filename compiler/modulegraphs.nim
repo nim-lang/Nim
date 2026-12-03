@@ -77,6 +77,8 @@ type
                                   # `setInstanceDisamb`
     icCnifFiles*: seq[string]     # `.c.nif` artifacts written by this run
     icFromSource: IntSet          # `ideNsNifs`: modules compiled from source
+    modulesWithErrors*: IntSet    # modules whose compilation from source
+                                  # reported an error
     icStale: Table[int32, bool]   # `ideNsNifs`: memoized `icNifIsStale`
     icStaleImporters: Table[int32, seq[int32]] # `ideNsNifs`: module ->
                                   # its importers in `icStale`
