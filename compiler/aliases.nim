@@ -127,7 +127,7 @@ proc isPartOfAux(a, b: PType, marker: var IntSet): TAnalysisResult =
       if result == arYes: return
   else: discard
 
-proc isPartOf(a, b: PType): TAnalysisResult =
+proc isPartOf*(a, b: PType): TAnalysisResult =
   ## checks iff 'a' can be part of 'b'. Iterates over VALUE types!
   var marker = initIntSet()
   # watch out: parameters reversed because I'm too lazy to change the code...
@@ -152,6 +152,26 @@ proc valueRoot(n: PNode): PNode =
       result = result[1]
     else:
       break
+
+proc isPrivateValue(a: PNode): bool =
+  ## Whether `a` cannot live behind a pointer, so it cannot be part of `p[]`:
+  ## the result of a side effect free call (its arguments are checked
+  ## separately) or a scalar local or parameter whose address is not taken.
+  ## For a scalar every way to take the address marks the symbol itself.
+  let r = valueRoot(a)
+  case r.kind
+  of nkCallKinds:
+    result = r.typ != nil and r.typ.kind notin {tyVar, tyLent} and
+      r[0].kind == nkSym and
+      (r[0].sym.magic != mNone or sfNoSideEffect in r[0].sym.flags)
+  of nkSym:
+    let s = r.sym
+    result = s.kind in {skVar, skLet, skParam, skTemp} and
+      {sfGlobal, sfAddrTaken} * s.flags == {} and s.typ != nil and
+      s.typ.skipTypes(abstractInst).kind in {tyBool, tyChar, tyEnum,
+        tyInt..tyUInt64, tyPointer, tyPtr, tyRef, tyCstring}
+  else:
+    result = false
 
 proc rootMayOverlap(a: PNode; t: PType): bool =
   ## `a` lies inside its value root, so `a` can only overlap a location of
@@ -299,7 +319,8 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         # a compiler introduced temporary is a local whose address is not
         # taken, it cannot live behind a pointer
         discard
-      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
+      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ) and
+          not isPrivateValue(a):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
