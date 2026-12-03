@@ -114,12 +114,13 @@ const
 
 func poolEquals(entity: openArray[char]; offset, length: int): bool =
   ## Compares `entity` with a name in `EntityPool`.
-  when nimvm:
+  when defined(js) or defined(nimscript):
+    # NimScript must take this branch: `equalMem` is not declared there.
     for i in 0 ..< length:
       if entity[i] != EntityPool[offset + i]: return false
     true
   else:
-    when defined(js):
+    when nimvm:
       for i in 0 ..< length:
         if entity[i] != EntityPool[offset + i]: return false
       true
