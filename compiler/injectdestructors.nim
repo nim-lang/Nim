@@ -19,7 +19,7 @@ import
   lineinfos, parampatterns, sighashes, liftdestructors, optimizer,
   varpartitions, aliasanalysis, dfa, wordrecg
 
-from aliases import isInertValue
+from aliases import isInertValue, isPartOf, TAnalysisResult
 
 import std/[strtabs, tables, strutils, intsets]
 
@@ -330,6 +330,91 @@ proc deepAliases(dest, ri: PNode): bool =
   else:
     return aliases(dest, ri) != no
 
+proc collectOwnedTypes(c: var Con; t: PType; owned: var seq[PType]; marker: var IntSet): bool
+
+proc collectOwnedTypes(c: var Con; n: PNode; owned: var seq[PType]; marker: var IntSet): bool =
+  case n.kind
+  of nkSym:
+    result = collectOwnedTypes(c, n.sym.typ, owned, marker)
+  of nkRecList, nkRecCase, nkOfBranch, nkElse:
+    result = true
+    for it in n:
+      if not collectOwnedTypes(c, it, owned, marker): return false
+  else:
+    result = true
+
+proc collectOwnedTypes(c: var Con; t: PType; owned: var seq[PType]; marker: var IntSet): bool =
+  ## Collects the types of the heap blocks that `=destroy` of a `t` frees.
+  ## Returns false if that cannot be known: a ref (subtypes), a closure or a
+  ## user defined `=destroy` can free anything.
+  let t = t.skipTypes({tyGenericInst, tyAlias, tySink, tyDistinct})
+  if containsOrIncl(marker, t.id): return true
+  let op = getAttachedOp(c.graph, t, attachedDestructor)
+  if op != nil and sfOverridden in op.flags: return false
+  case t.kind
+  of tyRef, tyProc, tyOwned, tyGenericParam, tyTypeDesc, tyUntyped, tyTyped,
+     tyAnything, tyError:
+    result = t.kind == tyProc and t.callConv != ccClosure
+  of tyObject:
+    if t.baseClass != nil and
+        not collectOwnedTypes(c, t.baseClass, owned, marker): return false
+    result = t.n == nil or collectOwnedTypes(c, t.n, owned, marker)
+  of tyTuple:
+    result = true
+    for it in t.kids:
+      if not collectOwnedTypes(c, it, owned, marker): return false
+  of tyArray:
+    result = collectOwnedTypes(c, t.elementType, owned, marker)
+  of tySequence:
+    owned.add t.elementType
+    result = collectOwnedTypes(c, t.elementType, owned, marker)
+  else:
+    # strings own chars only, ptr and plain values own nothing
+    result = true
+
+proc readRoot(n: PNode): PNode =
+  ## The location that `n` reads if `n` is a plain read that cannot raise:
+  ## fields and constant array indexes of a symbol, or of `p[]` for a `var`
+  ## parameter `p`. nil otherwise.
+  case n.kind
+  of nkSym:
+    result = if n.sym.kind in {skVar, skLet, skParam, skResult, skTemp, skForVar}: n
+             else: nil
+  of nkDotExpr:
+    result = readRoot(n[0])
+  of nkBracketExpr:
+    let k = n[0].typ.skipTypes(abstractInst).kind
+    if k == tyTuple or (k == tyArray and n[1].kind in nkLiterals):
+      result = readRoot(n[0])
+    else:
+      result = nil
+  of nkHiddenStdConv, nkHiddenSubConv:
+    result = readRoot(n[1])
+  of nkHiddenDeref:
+    result = if n[0].kind == nkSym and n[0].sym.kind == skParam: n else: nil
+  else:
+    result = nil
+
+proc readableAfterDestroy(c: var Con; dest, value: PNode): bool =
+  ## Whether `value` can still be evaluated after `=destroy(dest)`, in the
+  ## constructor of `dest = T(f: value)`: it is a plain read of a plain value
+  ## and `=destroy(dest)` cannot free the location that it reads. The in place
+  ## construction reads it before it writes `dest` if they overlap (bug #26867).
+  if value.typ == nil or hasDestructor(c, value.typ): return false
+  let root = readRoot(value)
+  if root == nil: return false
+  if root.kind == nkSym and root.sym.kind in {skVar, skLet, skTemp} and
+      sfGlobal notin root.sym.flags:
+    # a local is on the stack, not in a heap block owned by `dest`
+    return true
+  var owned: seq[PType] = @[]
+  var marker = initIntSet()
+  if not collectOwnedTypes(c, dest.typ, owned, marker): return false
+  let rootType = root.typ.skipTypes(abstractInst + {tyVar, tyLent})
+  result = true
+  for t in owned:
+    if isPartOf(rootType, t) != arNo: return false
+
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
       (isAnalysableFieldAccess(dest, c.owner) and isFirstWrite(dest, c)))) or
@@ -355,7 +440,8 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
         let it = ri[i]
         # an inert value like `default(T)` is constructed in place: a
         # temporary for a huge field overflows the stack (bug #26707)
-        if it.kind == nkExprColonExpr and not isInertValue(it[1]):
+        if it.kind == nkExprColonExpr and not isInertValue(it[1]) and
+            not readableAfterDestroy(c, dest, it[1]):
           let tmp = c.getTemp(s, it[1].typ, it[1].info, needsInit = false)
           result.add newTree(nkFastAsgn, tmp, it[1])
           let field = shallowCopy(it)
@@ -595,6 +681,37 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
   # Since we know somebody will take over the produced copy, there is
   # no need to destroy it.
   result.add tmp
+
+proc moveInPlace(n: PNode; afterConstr: var seq[PNode]): PNode =
+  ## `destructiveMoveVar` produces `(let blitTmp = x; wasMoved(x); blitTmp)`.
+  ## A field of a `ref` constructor can read `x` directly instead, the
+  ## `wasMoved(x)` then follows the constructor. Later field values do not
+  ## read `x` as this was its last read. The temporary would be a full sized
+  ## copy on the stack (bug #26867).
+  result = n
+  if n.kind == nkStmtListExpr and n.len >= 3 and n[0].kind == nkLetSection and
+      n[0].len == 1 and n[0][0].kind == nkIdentDefs and n[0][0][0].kind == nkSym and
+      n[^1].kind == nkSym and n[^1].sym == n[0][0][0].sym:
+    for i in 1..<n.len-1:
+      if n[i].kind notin nkCallKinds: return
+    for i in 1..<n.len-1: afterConstr.add n[i]
+    result = n[0][0][2]
+
+proc dupInPlace(c: var Con; s: var Scope; n: PNode): PNode =
+  ## `passCopyToSink` produces `(tmp = =dup(x); tmp)`. A constructor field
+  ## takes over the result of `=dup(x)` directly: the temporary would be a
+  ## full sized copy on the stack (bug #26867).
+  result = n
+  if n.kind == nkStmtListExpr and n.len == 2 and n[0].kind == nkFastAsgn and
+      n[1].kind == nkSym and n[1].sym.kind == skTemp and
+      n[0][0].kind == nkSym and n[0][0].sym == n[1].sym and
+      n[0][1].kind == nkCall and n[0][1][0].kind == nkSym:
+    let t = n[1].typ.skipTypes({tyGenericInst, tyAlias, tySink})
+    if getAttachedOp(c.graph, t, attachedDup) == n[0][1][0].sym:
+      let i = find(s.vars, n[1].sym)
+      if i >= 0:
+        s.vars.delete i
+        result = n[0][1]
 
 proc isDangerousSeq(t: PType): bool {.inline.} =
   let t = t.skipTypes(abstractInst)
@@ -1155,6 +1272,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               else: sinkArg
 
       result = copyTree(n)
+      var afterConstr: seq[PNode] = @[]
       for i in 1..<n.len:
         if n[i].kind == nkExprColonExpr:
           let field = lookupFieldAgain(t, n[i][0].sym)
@@ -1162,9 +1280,22 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
             # don't sink fields with openarray types
             result[i][1] = p(n[i][1], c, s, normal)
           else:
-            result[i][1] = p(n[i][1], c, s, m)
+            result[i][1] = dupInPlace(c, s, p(n[i][1], c, s, m))
+            if isRefConstr and mode != normal:
+              result[i][1] = moveInPlace(result[i][1], afterConstr)
         else:
           result[i] = p(n[i], c, s, m)
+      if afterConstr.len > 0:
+        # `(let r = (ref T)(f: x); wasMoved(x); r)`: only a pointer is
+        # copied, not the moved value (bug #26867)
+        let constr = result
+        result = newNodeIT(nkStmtListExpr, n.info, n.typ)
+        let r = newSym(skLet, getIdent(c.graph.cache, "constrTmp"), c.idgen, c.owner, n.info)
+        r.typ = n.typ
+        result.add newTree(nkLetSection,
+          newTree(nkIdentDefs, newSymNode(r), newNodeI(nkEmpty, n.info), constr))
+        for it in afterConstr: result.add it
+        result.add newSymNode(r)
       if mode == normal and (isRefConstr or hasCustomDestructor(c, t)):
         result = ensureDestruction(result, n, c, s)
     of nkCallKinds:
