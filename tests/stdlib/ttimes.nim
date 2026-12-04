@@ -5,6 +5,16 @@ discard """
 import times, strutils, unittest
 import std/assertions
 
+static: # public time ranges reject values above their declared bounds
+  doAssert not compiles(block:
+    var invalidDay: MonthdayRange = 32)
+  doAssert not compiles(block:
+    var invalidYearDay: YeardayRange = 366)
+  doAssert not compiles(block:
+    var invalidNanosecond: NanosecondRange = 1_000_000_000)
+  doAssert not compiles(block:
+    var invalidWeek: IsoWeekRange = 54)
+
 when not defined(js):
   import os
 
@@ -287,6 +297,7 @@ block: # ttimes
     check $dt == "2000-01-01T12:00:00+02:30"
     check $dt.utc == "2000-01-01T09:30:00Z"
     check $dt.utc.inZone(tz) == $dt
+    check not utc().zonedTimeFromTime(fromUnix(0)).isDst
 
   block: # isLeapYear
     check isLeapYear(2016)
@@ -330,6 +341,7 @@ block: # ttimes
     check d(seconds = 0) - d(milliseconds = 1500) == d(milliseconds = -1500)
     check d(milliseconds = -1500) == d(seconds = -1, milliseconds = -500)
     check d(seconds = -1, milliseconds = 500) == d(milliseconds = -500)
+    check d(milliseconds = -1500).abs == d(milliseconds = 1500)
     check initDuration(seconds = 1, nanoseconds = 2) <=
       initDuration(seconds = 1, nanoseconds = 3)
     check (initDuration(seconds = 1, nanoseconds = 3) <=
@@ -661,6 +673,11 @@ block: # ttimes
     doAssert initDuration(milliseconds = 500).inMilliseconds == 500
     doAssert initDuration(milliseconds = -500).inMilliseconds == -500
     doAssert initDuration(nanoseconds = -999999999).inMilliseconds == -999
+    doAssert initDuration(days = 14).inWeeks == 2
+    doAssert initDuration(hours = -50).inDays == -2
+    doAssert initDuration(minutes = 60, days = 2).inHours == 49
+    doAssert initDuration(hours = 2, seconds = 10).inMinutes == 120
+    doAssert initDuration(seconds = -2).inMicroseconds == -2_000_000
 
   block: # getIsoWeekAndYear
     doAssert getIsoWeekAndYear(initDateTime(04, mNov, 2019, 00, 00, 00)) == (isoweek: 45.IsoWeekRange, isoyear: 2019.IsoYear)
@@ -1136,6 +1153,10 @@ block: # ttimes
     check getDayOfWeek(1, mJan, 1900) == dMon
     check getDayOfWeek(1, mJan, 2000) == dSat
     check getDayOfWeek(1, mJan, 2100) == dFri
+    check getDaysInYear(0) == 366
+    check getDaysInYear(400) == 366
+    check getDaysInYear(1900) == 365
+    check getDaysInYear(2000) == 366
 
   block: # TimeInterval arithmetic adds and subtracts every calendar field
     let a = initTimeInterval(years = 2, months = 3, weeks = 4, days = 5,
@@ -1156,6 +1177,11 @@ block: # ttimes
     check sum.microseconds == 19
     check sum.nanoseconds == 21
     check sum - b == a
+    var adjusted = a
+    adjusted += b
+    check adjusted == sum
+    adjusted -= b
+    check adjusted == a
 
   block: # hour format tokens distinguish midnight, noon and afternoon
     let midnight = dateTime(2017, mApr, 15, 0, 1, 2, zone = utc())
@@ -1180,6 +1206,7 @@ block: # ttimes
       staticTz(hours = 5, minutes = 45))
     let west = east.toTime.inZone(staticTz(hours = -3, minutes = -30))
     check west.toTime == east.toTime
+    check west == east
     check west.utcOffset == -12_600
     check west.nanosecond == 123_456_789
 
@@ -1205,3 +1232,84 @@ block: # ttimes
     check nextMonth.second == startDt.second
     check nextMonth.nanosecond == startDt.nanosecond
     check nextMonth.utcOffset == startDt.utcOffset
+
+  block: # invalid leap days are rejected by calendar helpers
+    expect AssertionDefect:
+      discard getDayOfYear(29, mFeb, 2019)
+    expect AssertionDefect:
+      discard getDayOfWeek(29, mFeb, 2019)
+    expect AssertionDefect:
+      discard dateTime(2019, mFeb, 29, zone = utc())
+
+  block: # epoch conversion preserves dates around the start of year zero
+    check dateTime(1, mJan, 1, zone = utc()).toTime.toUnix == -62_135_596_800'i64
+    check dateTime(0, mJan, 1, zone = utc()).toTime.toUnix == -62_167_219_200'i64
+    check dateTime(-1, mJan, 1, zone = utc()).toTime.toUnix == -62_198_755_200'i64
+    check fromUnix(-62_167_219_200'i64).utc.format("uuuu-MM-dd") == "0000-01-01"
+    check fromUnix(0).nanosecond == 0
+
+  block: # ISO week counts follow the calendar across negative year boundaries
+    for year in [-401, -400, -1, 0, 1, 399, 400, 401]:
+      let firstDay = getDayOfWeek(1, mJan, year)
+      let expected = if firstDay == dThu or
+          (firstDay == dWed and isLeapYear(year)): 53 else: 52
+      check int(getWeeksInIsoYear(IsoYear(year))) == expected
+
+  block: # Duration extrema and subsecond division retain their exact values
+    check high(Duration) == initDuration(seconds = high(int64),
+      nanoseconds = high(NanosecondRange))
+    check low(Duration) == initDuration(seconds = low(int64))
+    check high(Time) == initTime(high(int64), high(NanosecondRange))
+    check initDuration(microseconds = 1_000_001).inNanoseconds == 1_000_001_000
+    check initDuration(seconds = 7) div 4 ==
+      initDuration(seconds = 1, milliseconds = 750)
+
+  block: # in-place fixed-time arithmetic matches its value operators
+    var duration = initDuration(seconds = 17, nanoseconds = 23)
+    duration += initDuration(seconds = 5, nanoseconds = 7)
+    check duration == initDuration(seconds = 22, nanoseconds = 30)
+    duration -= initDuration(seconds = 9, nanoseconds = 11)
+    check duration == initDuration(seconds = 13, nanoseconds = 19)
+    var instant = fromUnix(100)
+    instant += initDuration(seconds = 5)
+    check instant.toUnix == 105
+    instant -= initDuration(seconds = 9)
+    check instant.toUnix == 96
+
+  block: # date and clock string helpers format supplied fields
+    let dt = dateTime(2004, mFeb, 9, 3, 4, 5, zone = utc())
+    check getDateStr(dt) == "2004-02-09"
+    check getClockStr(dt) == "03:04:05"
+    let midnight = dateTime(2004, mFeb, 9, zone = utc())
+    check midnight.hour == 0
+    check midnight.minute == 0
+    check midnight.second == 0
+    check midnight.nanosecond == 0
+
+  block: # ISO week parsing rejects conflicting calendar fields
+    expect ValueError:
+      discard parse("2019-2019-01-Mon", "yyyy-GGGG-V-ddd", utc())
+    expect ValueError:
+      discard parse("2019-01-01-Mon", "GGGG-V-MM-ddd", utc())
+    expect ValueError:
+      discard parse("2019-01-01-Mon", "GGGG-V-dd-ddd", utc())
+    expect ValueError:
+      discard parse("2019-01-Mon 1 PM", "GGGG-V-ddd h tt", utc())
+
+  block: # parse rejects a date that does not exist and hour 0 with AM
+    expect ValueError:
+      discard parse("2019-02-29", "yyyy-MM-dd", utc())
+    expect ValueError:
+      discard parse("0 AM", "h tt", utc())
+
+  block: # ISO week parsing applies the UTC offset of the input
+    let offsetWeek = parse("2019-W01-Mon+01:00", "GGGG-'W'VV-dddzzz", utc())
+    check offsetWeek == dateTime(2018, mDec, 30, 23, zone = utc())
+
+  block: # a time format literal of 255 bytes is accepted
+    discard initTimeFormat("'" & repeat("x", 255) & "'")
+
+  block: # parseTime preserves fractional seconds with an explicit UTC offset
+    let parsed = parseTime("1970-01-01T00:00:01.123456789+00:00",
+      "yyyy-MM-dd'T'HH:mm:ss.fffffffffzzz", utc())
+    check parsed == fromUnix(1) + initDuration(nanoseconds = 123_456_789)
