@@ -691,6 +691,9 @@ proc setFilePointer*(hFile: Handle, lDistanceToMove: LONG,
 proc getFileSize*(hFile: Handle, lpFileSizeHigh: ptr DWORD): DWORD{.stdcall,
     dynlib: "kernel32", importc: "GetFileSize".}
 
+proc getFileSizeEx*(hFile: Handle, lpFileSize: ptr int64): WINBOOL {.stdcall,
+    dynlib: "kernel32", importc: "GetFileSizeEx".}
+
 when defined(cpu32):
   type
     WinSizeT* = uint32
@@ -710,6 +713,10 @@ proc createFileMappingW*(hFile: Handle,
                        dwMaximumSizeLow: DWORD,
                        lpName: pointer): Handle {.
   stdcall, dynlib: "kernel32", importc: "CreateFileMappingW".}
+
+proc openFileMappingW*(dwDesiredAccess: DWORD, bInheritHandle: WINBOOL,
+                       lpName: WideCString): Handle {.
+  stdcall, dynlib: "kernel32", importc: "OpenFileMappingW".}
 
 proc unmapViewOfFile*(lpBaseAddress: pointer): WINBOOL {.stdcall,
     dynlib: "kernel32", importc: "UnmapViewOfFile".}
