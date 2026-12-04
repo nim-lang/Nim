@@ -182,6 +182,9 @@ parameter and result types, not just their source-level shape. Use
   (e.g. ``[^\n]``) raise `EInvalidPeg` instead of `IndexDefect`. An empty
   capture `{}` with no previous capture is now a no-op instead of
   underflowing the matcher's capture array.
+- `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
+  past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
+  `IndexDefect`.
 
 ## Language changes
 
