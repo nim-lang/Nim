@@ -1108,6 +1108,14 @@ proc pathSubs*(conf: ConfigRef; p, config: string): string =
     "projectdir", conf.projectPath.string,
     "nimcache", getNimcacheDir(conf).string]).expandTilde
 
+proc pathSubs*(conf: ConfigRef; p, config, base: string): string =
+  ## Like `pathSubs`, but a relative path is resolved against `base`. For a
+  ## path with `$` variables this happens after the substitution, so that
+  ## e.g. `build/$projectname` also becomes absolute (#26296).
+  result = pathSubs(conf, if isAbsolute(p) or '$' in p: p else: base / p, config)
+  if '$' in p and not isAbsolute(result):
+    result = base / result
+
 iterator nimbleSubs*(conf: ConfigRef; p: string): string =
   let pl = p.toLowerAscii
   if "$nimblepath" in pl or "$nimbledir" in pl:
