@@ -577,7 +577,9 @@ proc emitTok*(em: var Emitter; L: Lexer; tok: Token) =
     if endsInAlpha(em): wrSpace(em)
     wr em, lit, ltIdent
 
-  em.lastTok = tok.tokType
+  if tok.tokType != tkComment:
+    # a comment does not change the context of the tokens after it (#26694)
+    em.lastTok = tok.tokType
   em.lastTokWasTerse = lastTokWasTerse
   em.lastLineNumber = tok.line + em.lineSpan
   em.lineSpan = 0
