@@ -168,6 +168,10 @@ parameter and result types, not just their source-level shape. Use
   they raise `XmlError`, `IOError`, `OSError` and `ValueError`.
 - `htmlparser.parseHtml` and `htmlparser.loadHtml` no longer have the effect
   `Exception`; they raise `IOError`, `OSError` and `ValueError`.
+- `htmlparser` now decodes named entities through compile-time lookup tables
+  instead of a large generated `case`. Void elements no longer swallow
+  following siblings, and `HtmlTag`/`tagToStr` is now alphabetical.
+  This changes ordinals for tags after `tagBase`.
 - `os.moveFile`, `os.copyFileWithPermissions` and `os.copyDirWithPermissions`
   no longer have the effect `Exception`; they raise `OSError` and `IOError`.
 - `dynlib.loadLibPattern` and `dynlib.checkedSymAddr` no longer have the
