@@ -521,18 +521,16 @@ proc formatFloat(
     result: var string, value: SomeFloat, fmode: FloatFormatMode,
     spec: StandardFormatSpecifier) =
   var f = formatBiggestFloat(value, fmode, spec.precision)
-  var sign = false
   if value >= 0.0:
     if spec.sign != '-':
-      sign = true
       if value == 0.0:
         if 1.0 / value == Inf:
           # only insert the sign if value != negZero
           f.insert($spec.sign, 0)
       else:
         f.insert($spec.sign, 0)
-  else:
-    sign = true
+  # -0.0 and NaN fall through the checks above, so look at the string itself
+  let sign = f.len > 0 and f[0] in {'-', '+', ' '}
 
   if spec.padWithZero:
     var signStr = ""
