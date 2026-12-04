@@ -797,7 +797,10 @@ proc binaryArith(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
     res = cCast(t, cOp(Sub, ot, cCast(ot, ra), cCast(ot, rb)))
   of mMulU:
     let t = getType()
-    let ot = cUintType(s)
+    # C promotes operands narrower than `int` to signed `int`, so a 16 bit
+    # multiplication such as 65535 * 65535 would overflow (undefined behaviour).
+    # Multiply in at least 32 bits and truncate back to the result type.
+    let ot = cUintType(max(s, 32))
     res = cCast(t, cOp(Mul, ot, cCast(ot, ra), cCast(ot, rb)))
   of mDivU:
     let t = getType()
