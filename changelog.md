@@ -89,6 +89,12 @@ parameter and result types, not just their source-level shape. Use
 
 ## Standard library additions and changes
 
+- `std/times` adds `anchoredBetween`, which returns an `AnchoredInterval`:
+  the difference between two `DateTime` values counted from the first one,
+  so that `a + anchoredBetween(a, b) == b` holds in both directions.
+  `between` keeps `between(a, b) == -between(b, a)` and guarantees the round
+  trip only for `a <= b`.
+
 [//]: # "Additions:"
 
 - On Windows, `osproc.startProcess` now raises `OSError` when `command` is a
