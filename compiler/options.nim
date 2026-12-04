@@ -1109,11 +1109,10 @@ proc pathSubs*(conf: ConfigRef; p, config: string): string =
     "nimcache", getNimcacheDir(conf).string]).expandTilde
 
 proc pathSubs*(conf: ConfigRef; p, config, base: string): string =
-  ## Like `pathSubs`, but when `p` contains `$` variables and the
-  ## substitution still yields a relative path (e.g. one built only from
-  ## `$projectname`), the result is resolved against `base`, the same base
-  ## a path written without `$` would be resolved against (#26296).
-  result = pathSubs(conf, p, config)
+  ## Like `pathSubs`, but a relative path is resolved against `base`. For a
+  ## path with `$` variables this happens after the substitution, so that
+  ## e.g. `build/$projectname` also becomes absolute (#26296).
+  result = pathSubs(conf, if isAbsolute(p) or '$' in p: p else: base / p, config)
   if '$' in p and not isAbsolute(result):
     result = base / result
 
