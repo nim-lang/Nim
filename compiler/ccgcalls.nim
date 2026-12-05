@@ -66,11 +66,13 @@ proc locationEscapes(p: BProc; le: PNode; inTryStmt: bool): bool =
       # we don't own the location so it escapes:
       if n.sym.owner != p.prc:
         return true
-      elif inTryStmt and n.sym.kind != skTemp:
+      elif inTryStmt and n.sym.kind notin {skTemp, skResult}:
         # it is also an observable store if the location is used
         # in 'except' or 'finally' or after the 'try' statement that
         # caught the exception. Compiler temporaries are not observable,
-        # see bug #25919.
+        # see bug #25919. Neither is `result` deemed to be: a partially
+        # written `result` is accepted, a stack copy of a huge `result`
+        # is not (bug #26835).
         return true
       return false
     of nkDotExpr, nkBracketExpr, nkObjUpConv, nkObjDownConv,
@@ -354,6 +356,12 @@ proc openArrayLoc(p: BProc, formalType: PType, n: PNode; result: var Builder) =
         result.add(cIfExpr(dataFieldAccessor(p, t.snippet), dataField(p, t.snippet), NimNil))
         result.addArgumentSeparator()
         result.add(lt)
+      elif a.lode.kind in {nkStrLit..nkTripleStrLit} and a.lode.strVal.len == 0:
+        # do not produce `nil->data` that is never evaluated, it upsets
+        # clang's UBSan (#26549):
+        result.add(NimNil)
+        result.addArgumentSeparator()
+        result.addIntValue(0)
       else:
         let ra = a.rdLoc
         let la = lenExpr(p, a)

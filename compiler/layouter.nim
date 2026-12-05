@@ -132,6 +132,9 @@ proc optionalIsGood(em: var Emitter; pos, currentLen: int): bool =
       inc p
       em.findNewline(p, lineLenTotal)
       if isLongEnough(lineLenTotal, nlPos, p):
+        # an optional newline's token is the indentation used when the line
+        # is split there; the token of a real newline is "\n" (#26693)
+        em.tokens[nlPos] = repeat(' ', ourIndent)
         em.kinds[nlPos] = ltOptionalNewline
         if em.kinds[nlPos+1] == ltSpaces:
           # inhibit extra spaces when concatenating two lines

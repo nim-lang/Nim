@@ -310,10 +310,12 @@ proc genDestroy(c: var Con; dest: PNode): PNode =
 
 proc canBeMoved(c: Con; t: PType): bool {.inline.} =
   let t = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  # `findOp` also consults the canonical type: an instance like `Box[seq[int]]`
+  # created by a generic instantiation may not carry the hooks itself (#26821).
   if optOwnedRefs in c.graph.config.globalOptions:
-    result = t.kind != tyRef and getAttachedOp(c.graph, t, attachedSink) != nil
+    result = t.kind != tyRef and findOp(c, t, attachedSink) != nil
   else:
-    result = getAttachedOp(c.graph, t, attachedSink) != nil
+    result = findOp(c, t, attachedSink) != nil
 
 proc isNoInit(dest: PNode): bool {.inline.} =
   result = dest.kind == nkSym and sfNoInit in dest.sym.flags
@@ -331,7 +333,7 @@ proc deepAliases(dest, ri: PNode): bool =
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
       (isAnalysableFieldAccess(dest, c.owner) and isFirstWrite(dest, c)))) or
-      isNoInit(dest) or IsReturn in flags:
+      isNoInit(dest):
     # optimize sink call into a bitwise memcopy
     result = newTree(nkFastAsgn, dest, ri)
   else:
@@ -545,7 +547,7 @@ proc isCapturedVar(n: PNode): bool =
   if root != nil: result = root.name.s[0] == ':'
   else: result = false
 
-proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
+proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
   let nTyp = n.typ.skipTypes(tyUserTypeClasses)
   if not hasDestructorOrAsgn(c, nTyp):
     # Non-managed (plain-old-data) type: no ownership transfer is needed.
@@ -583,7 +585,7 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
     m.add p(n, c, s, normal)
     c.finishCopy(m, n, {}, isFromSink = true)
     result.add m
-  if isLValue(n) and not isCapturedVar(n) and nTyp.skipTypes(abstractInst).kind != tyRef and c.inSpawn == 0:
+  if hint and isLValue(n) and not isCapturedVar(n) and nTyp.skipTypes(abstractInst).kind != tyRef and c.inSpawn == 0:
     message(c.graph.config, n.info, hintPerformance,
       ("passing '$1' to a sink parameter introduces an implicit copy; " &
       "if possible, rearrange your program's control flow to prevent it") % $n)
@@ -980,14 +982,22 @@ const
   exprBranchKinds = {nkStmtListExpr, nkBlockExpr, nkIfExpr, nkCaseStmt,
                      nkTryStmt, nkPragmaBlock}
 
-proc usesSym(n: PNode; s: PSym): bool =
+proc readsSym(n: PNode; s: PSym): bool =
+  ## Whether `n` might read `s`.
   case n.kind
   of nkSym: result = n.sym == s
-  of nkNone..pred(nkSym), succ(nkSym)..nkNilLit: result = false
+  of nkNone..pred(nkSym), succ(nkSym)..nkNilLit, nkTypeOfExpr: result = false
+  of nkAsgn, nkFastAsgn, nkSinkAsgn:
+    if n[0].kind == nkSym and n[0].sym == s:
+      # `s = x` replaces `s` as a whole, it does not read it. Typical case:
+      # `return result = x` in a branch (bugs #26821, #26836).
+      result = readsSym(n[1], s)
+    else:
+      result = readsSym(n[0], s) or readsSym(n[1], s)
   else:
     result = false
     for child in n:
-      if usesSym(child, s): return true
+      if readsSym(child, s): return true
 
 proc aliasesTarget(dest, ri: PNode): bool =
   ## Whether ``ri`` might read the location ``dest``. If so, the assignment
@@ -1001,7 +1011,7 @@ proc aliasesTarget(dest, ri: PNode): bool =
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
       root = root[1]
     else: break
-  result = root.kind != nkSym or usesSym(ri, root.sym)
+  result = root.kind != nkSym or readsSym(ri, root.sym)
 
 proc distributeAsgn(asgnKind: TNodeKind; dest, ri: PNode; c: var Con; s: var Scope): PNode =
   ## Distributes an assignment ``dest = ri`` into the leaf expressions of
@@ -1482,6 +1492,59 @@ proc ownsData(c: var Con; s: var Scope; orig: PNode; flags: set[MoveOrCopyFlag])
   else:
     result = nil
 
+proc isMovableLocation(n: PNode; owner: PSym; viaRef: var bool): bool =
+  ## `n` is a field path into a local, or into the object that a local,
+  ## non-cursor `ref` points to. Destroying another location cannot free it.
+  ## That is not true for other derefs: in `head = move(head.next[])` the
+  ## destination owns the source.
+  case n.kind
+  of nkSym:
+    let s = n.sym
+    result = s.owner == owner and {sfGlobal, sfThread, sfCursor} * s.flags == {} and
+      (s.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(s))
+  of nkDotExpr, nkCheckedFieldExpr:
+    result = isMovableLocation(n[0], owner, viaRef)
+  of nkDerefExpr, nkHiddenDeref:
+    viaRef = true
+    result = n[0].kind == nkSym and n[0].typ.skipTypes(abstractInst).kind == tyRef and
+      isMovableLocation(n[0], owner, viaRef)
+  else:
+    result = false
+
+proc isPlainPath(n: PNode): bool =
+  var n = n
+  while n.kind in {nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref}: n = n[0]
+  result = n.kind == nkSym
+
+proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrCopyFlag]): PNode =
+  ## `dest = move(src)` as `=sink(dest, src); wasMoved(src)`. The default
+  ## lowering moves `src` into a temporary first, a stack copy of the whole
+  ## value. Returns nil when the rewrite is not known to be safe.
+  var viaRef = false
+  if not isMovableLocation(src, c.owner, viaRef) or not canBeMoved(c, dest.typ) or
+      aliases(dest, src) != no or aliases(src, dest) != no:
+    return nil
+  result = newTree(nkStmtList, c.genSink(s, dest, src, flags), c.genWasMoved(src))
+  if viaRef:
+    # `dest` can be `src` itself, as in `x[] = move(y[])` with `x == y`
+    if not isPlainPath(dest): return nil
+    let ptrT = makePtrType(c, src.typ)
+    let boolT = getSysType(c.graph, dest.info, tyBool)
+    let same = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(getSysMagic(c.graph, dest.info, "==", mEqRef)),
+      newTreeIT(nkAddr, dest.info, ptrT, dest), newTreeIT(nkAddr, src.info, ptrT, src))
+    let notSame = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(createMagic(c.graph, c.idgen, "not", mNot)), same)
+    result = newTree(nkIfStmt, newTree(nkElifBranch, notSame, result))
+
+proc isOwningRefVar(n: PNode): bool =
+  ## `n` is a variable that holds a counted reference of its own: the object
+  ## it points to stays alive while the destination is destroyed (bug #26850).
+  ## A parameter or a cursor borrows it, as does any other path.
+  result = n.kind == nkSym and n.typ.skipTypes(abstractInst).kind == tyRef and
+    sfCursor notin n.sym.flags and
+    (n.sym.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(n.sym))
+
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopyFlag] = {}): PNode =
   var ri = ri
   var isEnsureMove = 0
@@ -1506,6 +1569,11 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
     let ri2 = if ri.kind == nkWhen: ri[1][0] else: ri
     case ri2.kind
     of nkCallKinds:
+      if ri2.len == 2 and ri2[0].kind == nkSym and ri2[0].sym.magic == mMove and
+          IsDecl notin flags and isEnsureMove == 0:
+        let src = if ri2[1].kind in {nkHiddenAddr, nkAddr}: ri2[1][0] else: ri2[1]
+        result = genMoveOutOf(c, s, dest, src, flags)
+        if result != nil: return
       result = c.genSink(s, dest, p(ri, c, s, consumed), flags)
     of nkBracketExpr:
       if isFullyUnpackedTuple(ri[0]):
@@ -1577,6 +1645,13 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
         # Rule 3: `=sink`(x, z); wasMoved(z)
         let snk = c.genSink(s, dest, ri, flags)
         result = newTree(nkStmtList, snk, c.genWasMoved(ri))
+      elif ri2.kind == nkDerefExpr and IsDecl notin flags and c.inEnsureMove == 0 and isEnsureMove == 0 and
+          not isOwningRefVar(ri2[0]):
+        # `x = x.next[]`: the source can be kept alive only by `dest`, so
+        # `=copy(dest, src)` could free it while it copies it field by
+        # field. Copy into a temporary first: `=sink(dest, =dup(src))`
+        # (bug #26773).
+        result = c.genSink(s, dest, passCopyToSink(ri, c, s, hint = false), flags)
       else:
         inc c.inEnsureMove, isEnsureMove
         result = c.genCopy(dest, ri, flags)

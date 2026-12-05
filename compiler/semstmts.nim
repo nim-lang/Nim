@@ -88,6 +88,8 @@ proc semBreakOrContinue(c: PContext, n: PNode): PNode =
   elif (c.p.nestedLoopCounter <= 0) and ((c.p.nestedBlockCounter <= 0) or n.kind == nkContinueStmt):
     localError(c.config, n.info, errInvalidControlFlowX %
                renderTree(n, {renderNoComments}))
+  elif n.kind == nkContinueStmt and c.p.inFieldsLoop:
+    localError(c.config, n.info, "'continue' not supported in a 'fields' loop")
 
 proc semAsm(c: PContext, n: PNode): PNode =
   checkSonsLen(n, 2, c.config)
@@ -103,15 +105,21 @@ proc semWhile(c: PContext, n: PNode; flags: TExprFlags): PNode =
   inc(c.p.nestedLoopCounter)
   let oldBreakInLoop = c.p.breakInLoop
   c.p.breakInLoop = true
+  let oldInFieldsLoop = c.p.inFieldsLoop
+  c.p.inFieldsLoop = false
   n[1] = semStmt(c, n[1], flags)
   c.p.breakInLoop = oldBreakInLoop
+  c.p.inFieldsLoop = oldInFieldsLoop
   dec(c.p.nestedLoopCounter)
   closeScope(c)
   if n[1].typ == c.enforceVoidContext:
     result.typ = c.enforceVoidContext
   elif efInTypeof in flags:
     result.typ = n[1].typ
-  elif implicitlyDiscardable(n[1]):
+  elif not isEmptyType(n[1].typ) and implicitlyDiscardable(n[1]):
+    # only a body that produces a value needs to be marked as discarded; marking
+    # a `break` body would turn the loop into a void context when it is sem'checked
+    # again (typed macro arguments), see #26487
     result[1].typ = c.enforceVoidContext
 
 proc semProc(c: PContext, n: PNode): PNode
@@ -1195,12 +1203,15 @@ proc semForVars(c: PContext, n: PNode; flags: TExprFlags): PNode =
   inc(c.p.nestedLoopCounter)
   let oldBreakInLoop = c.p.breakInLoop
   c.p.breakInLoop = true
+  let oldInFieldsLoop = c.p.inFieldsLoop
+  c.p.inFieldsLoop = false
   openScope(c)
   n[^1] = semExprBranch(c, n[^1], flags)
   if efInTypeof notin flags:
     discardCheck(c, n[^1], flags)
   closeScope(c)
   c.p.breakInLoop = oldBreakInLoop
+  c.p.inFieldsLoop = oldInFieldsLoop
   dec(c.p.nestedLoopCounter)
 
 proc implicitIterator(c: PContext, it: string, arg: PNode, flags: TExprFlags): PNode =
@@ -2413,20 +2424,13 @@ proc bindDupHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
 proc bindTypeHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
   let t = s.typ
   var noError = false
-  template notRefc: bool =
-    # fixes refc with non-var destructor; cancel warnings (#23156)
-    c.config.backend == backendJs or
-      c.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc}
   let cond = case op
              of attachedWasMoved:
                t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
              of attachedTrace:
                t.len == 3 and t.returnType == nil and t.firstParamType.kind == tyVar and t[2].kind == tyPointer
              of attachedDestructor:
-               if notRefc:
-                 t.len == 2 and t.returnType == nil
-               else:
-                 t.len == 2 and t.returnType == nil and t.firstParamType.kind == tyVar
+               t.len == 2 and t.returnType == nil
              else:
                t.len >= 2 and t.returnType == nil
 
@@ -2439,12 +2443,8 @@ proc bindTypeHook(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp) =
       localError(c.config, n.info, errGenerated,
         "signature for '=trace' must be proc[T: object](x: var T; env: pointer)")
     of attachedDestructor:
-      if notRefc:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
-      else:
-        localError(c.config, n.info, errGenerated,
-          "signature for '=destroy' must be proc[T: object](x: var T)")
+      localError(c.config, n.info, errGenerated,
+        "signature for '=destroy' must be proc[T: object](x: var T) or proc[T: object](x: T)")
     else:
       localError(c.config, n.info, errGenerated,
         "signature for '" & s.name.s & "' must be proc[T: object](x: var T)")

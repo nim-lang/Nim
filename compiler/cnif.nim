@@ -743,6 +743,16 @@ proc cPartFile*(cfile: string; k: int): string =
   let (dir, name, ext) = splitFile(cfile)
   result = dir / (name & "_p" & $k & ext)
 
+proc cPartFiles*(cfile: string): seq[string] =
+  ## The extra C files of `cfile`'s module, as listed by its `CPartsExt`
+  ## manifest; empty if it was not split.
+  result = @[]
+  let manifest = cfile & CPartsExt
+  if fileExists(manifest):
+    for line in lines(manifest):
+      let sp = line.rfind(' ')
+      if sp > 0: result.add line[0 ..< sp]
+
 const LiveModulesFile* = "ic.backend.live.txt"
   ## One `.c.nif` path per line: exactly the artifacts of the modules the CURRENT
   ## build graph considers live. The `merge` stage reads this instead of globbing

@@ -12,7 +12,7 @@
 ## support.
 
 import ".." / [ast, modulegraphs, trees, extccomp, btrees,
-  msgs, lineinfos, pathutils, options, cgmeth]
+  msgs, lineinfos, pathutils, options, cgmeth, cnif]
 
 import std/[tables, os, strutils, syncio]
 
@@ -107,6 +107,8 @@ proc applyBackendActions*(g: ModuleGraph; cfile: string) =
     of "localpassc":
       if f.len == 2:
         extccomp.addLocalCompileOptionForCFile(g.config, f[1], AbsoluteFile cfile)
+        for part in cPartFiles(cfile):
+          extccomp.addLocalCompileOptionForCFile(g.config, f[1], AbsoluteFile part)
     of "cppdefine":
       if f.len == 2: options.cppDefine(g.config, f[1])
     else: discard
