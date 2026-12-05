@@ -3629,14 +3629,15 @@ proc genConstDefinition(q: BModule; p: BProc; sym: PSym) =
     # prototype) so a TU whose copy the merge stage drops still has a valid
     # declaration; wrap the definition as a droppable `'u'` unit the merge
     # stage assigns to a single owner. It is no root (its uses are marked)
-    # unless C code may name it.
+    # unless C code may name it, or HCR registers it from the module's init
+    # under its `_const` name, which no marked use refers to.
     let cname = stripCnifMarks(actualConstName)
     var decl = newBuilder("")
     decl.addDeclWithVisibility(Extern):
       decl.addVar(kind = Local, name = cname, typ = td)
     q.s[cfsData].add(extract(decl))
     q.s[cfsData].add(cnifDefDirective(cname,
-      if sfExportc in sym.flags: "d" else: "u", icNifName(q, sym)))
+      if sfExportc in sym.flags or q.hcrOn: "d" else: "u", icNifName(q, sym)))
     q.s[cfsData].add(extract(data))
     q.s[cfsData].add(cnifEndDefs())
     q.icDataDefs.add (cname, icNifName(q, sym))

@@ -2146,8 +2146,10 @@ proc genTypeInfoV2Impl(m: BModule; t, origType: PType, name: Rope; info: TLineIn
             typeEntry.addIntValue(flags)
   if m.config.cmd == cmdNifC:
     # 'u', not 'd': no root, its uses are marked (`rttiRef`) and it keeps the
-    # hooks it points to alive only while it is live itself
-    m.s[cfsVars].add(cnifDefDirective(name, "u", icNifName(m, origType)))
+    # hooks it points to alive only while it is live itself. Under HCR its
+    # uses look it up by its string name (`hcrGetGlobal`): a root.
+    m.s[cfsVars].add(cnifDefDirective(name, if m.hcrOn: "d" else: "u",
+      icNifName(m, origType)))
     m.s[cfsVars].add extract(typeEntry)
     m.s[cfsVars].add(cnifEndDefs())
   else:
@@ -2158,7 +2160,7 @@ proc genTypeInfoV2Impl(m: BModule; t, origType: PType, name: Rope; info: TLineIn
     if m.config.cmd == cmdNifC:
       # deepCopy reaches the V1 info through this one's `typeInfoV1` field,
       # which the V1 info's init sets: depend on it
-      m.s[cfsVars].add(cnifDefDirective(name, "u", ""))
+      m.s[cfsVars].add(cnifDefDirective(name, if m.hcrOn: "d" else: "u", ""))
       m.s[cfsVars].add(cnifUsesOf(v1))
       m.s[cfsVars].add(cnifEndDefs())
 
@@ -2351,10 +2353,12 @@ proc emitRttiInit(m: BModule; name: Rope; markers: Snippet; body: var Builder;
   # init runs if and only if the type info is live (and only in its owner;
   # every DatInit runs before any module's init code). A nested type info gets
   # its own call too, as it can outlive the enclosing one.
+  # Under HCR the type info is no cnif unit (`declareTypeInfoForHcr`) and so
+  # never live: the call stays at the top level, a liveness root.
   var call = newBuilder("")
-  call.add(cnifDefDirective(name, "u", ""))
+  if not m.hcrOn: call.add(cnifDefDirective(name, "u", ""))
   call.addCallStmt(markCName(initName))
-  call.add(cnifEndDefs())
+  if not m.hcrOn: call.add(cnifEndDefs())
   if m.rttiInitDepth > 0:
     m.rttiInitCalls.add(extract(call))
   else:
