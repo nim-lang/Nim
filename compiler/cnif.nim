@@ -69,7 +69,9 @@ proc cnifUsesOf*(s: string): string =
     if s[i] == CnifSymStart:
       let e = s.find(CnifSymEnd, i+1)
       if e < 0: break
-      result.add cnifUse(s.substr(i+1, e-1))
+      # `cnifUse` inlined: no temporary for the name
+      result.add CnifUseStart
+      for j in i+1..e: result.add s[j] # the name and its CnifSymEnd
       i = e + 1
     else:
       inc i

@@ -147,8 +147,7 @@ proc fillBackendName(m: BModule; s: PSym) =
   elif m.config.cmd == cmdNifC and not m.hcrOn and s.kind in routineKinds and
       sfImportc notin s.flags and
       (sfExportc notin s.flags or sfCompilerProc in s.flags) and
-      not hasCnifMarks(s.loc.snippet) and
-      allCharsInSet(s.loc.snippet, IdentChars):
+      not hasCnifMarks(s.loc.snippet):
     # A C name from an `extern:` pragma (most of the stdlib's `rtl` procs) or
     # of a compilerproc is set at sem time. Mark it too: otherwise the merge
     # stage's liveness walk cannot see its uses and has to keep every such
@@ -1781,8 +1780,7 @@ proc genDeepCopyProc(m: BModule; s: PSym; result: Rope) =
 proc rttiRef(m: BModule; name: Snippet): Snippet =
   ## A reference to the type info `name`. In the per-module backend it is
   ## cnif-marked: the type info is a DCE'd unit, live only when used.
-  if m.config.cmd == cmdNifC and not m.hcrOn and name.startsWith("NTI") and
-      allCharsInSet(name, IdentChars):
+  if m.config.cmd == cmdNifC and not m.hcrOn:
     markCName(name)
   else:
     name
