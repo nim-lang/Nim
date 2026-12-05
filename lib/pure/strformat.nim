@@ -546,13 +546,14 @@ proc formatFloat(
     if sign:
       f = signStr & f
 
+  if spec.typ in {'A'..'Z'}:
+    # the uppercase presentation types only affect the number itself,
+    # the fill character must be left alone
+    f = toUpperAscii(f)
+
   # the default for numbers is right-alignment:
   let align = if spec.align == '\0': '>' else: spec.align
-  let res = alignString(f, spec.minimumWidth, align, spec.fill)
-  if spec.typ in {'A'..'Z'}:
-    result.add toUpperAscii(res)
-  else:
-    result.add res
+  result.add alignString(f, spec.minimumWidth, align, spec.fill)
 
 proc toFloatFormatMode(typ: char): FloatFormatMode =
   case typ
