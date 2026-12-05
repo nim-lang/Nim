@@ -596,6 +596,15 @@ proc main() =
 
     noraises()
 
+  block: # the uppercase float types must not uppercase the fill character
+    doAssert &"{2.5:x>10.1F}" == "xxxxxxx2.5"
+    doAssert &"{2.5:x>10.1f}" == "xxxxxxx2.5"
+    doAssert &"{1.5:a>16E}" == "aaaa1.500000E+00"
+    doAssert &"{1.5:a>16e}" == "aaaa1.500000e+00"
+    doAssert &"{1.5:a^16G}" == "aaaaaa1.5aaaaaaa"
+    doAssert &"{1.5:a<16G}" == "1.5aaaaaaaaaaaaa"
+    doAssert &"{-2.5:z>9.1E}" == "z-2.5E+00"
+
   block:
     doAssert not compiles(fmt"{formatting errors detected at compile time")
 
