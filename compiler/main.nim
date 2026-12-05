@@ -296,12 +296,13 @@ proc mainCommand*(graph: ModuleGraph) =
       wantMainModule(conf)
       setOutFile(conf)
       when not defined(nimKochBootstrap):
-        if conf.icPreparsedConfig.len == 0:
+        if conf.icPreparsedConfig.len == 0 or conf.icConfigOfPlainCommand:
           # `--ic:on` came from a `nim.cfg`/`config.nims` rather than the command
           # line, so `nim.nim` could not see it before config loading and the
-          # precompiled config the children replay does not exist yet. Produce it
-          # now. (The driver then keeps the config IT parsed instead of replaying
-          # the artifact; both come from the same files.)
+          # precompiled config the children replay does not exist yet (or is the
+          # one of `nim c`, which `commandIc` would wipe with the stale cache).
+          # Produce it now. (The driver then keeps the config IT parsed instead
+          # of replaying the artifact; both come from the same files.)
           ensureIcConfig(conf)
         commandIc(conf)
       else:

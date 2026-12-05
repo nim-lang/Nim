@@ -238,6 +238,20 @@ directories (in this order; later files overwrite previous settings):
 
 Command-line settings have priority over configuration file settings.
 
+The commands `c`, `cpp`, `objc`, `js` and `check` evaluate the configuration
+files once and record the result in the nimcache as a precompiled
+configuration; later runs replay it instead of running the NimScript files
+again, as long as nothing the configuration was made from has changed: a
+configuration file, a file or environment variable a NimScript read, the
+command line, the working directory or the compiler itself. A NimScript that
+runs a command (`exec`, `gorge`, `staticExec`) or writes a file is evaluated
+again on every run, and so is one that prints something. One that changes the
+working directory or the environment (`setCurrentDir`, `putEnv`, `delEnv`) is
+run by the compiler process itself, as without the switch. If the nimcache
+cannot be written the compiler says so (hint `User`) and loads the
+configuration as usual.
+`--precompiledConfig:off` turns this off.
+
 The default build of a project is a `debug build`:idx:. To compile a
 `release build`:idx: define the `release` symbol:
 

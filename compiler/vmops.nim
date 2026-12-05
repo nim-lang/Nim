@@ -100,11 +100,6 @@ template wrap2s(op, modop) {.dirty.} =
     setResult(a, op(getString(a, 0), getString(a, 1)))
   modop op
 
-template wrap2si(op, modop) {.dirty.} =
-  proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-    setResult(a, op(getString(a, 0), getInt(a, 1)))
-  modop op
-
 template wrap1svoid(op, modop) {.dirty.} =
   proc `op Wrapper`(a: VmArgs) {.nimcall.} =
     op(getString(a, 0))
@@ -114,6 +109,10 @@ template wrap2svoid(op, modop) {.dirty.} =
   proc `op Wrapper`(a: VmArgs) {.nimcall.} =
     op(getString(a, 0), getString(a, 1))
   modop op
+
+template configProbe(a: VmArgs; kind, key, val: string) =
+  ## An input of the config script that is running (see `options.noteConfigProbe`).
+  a.ctx.config.noteConfigProbe(kind, key, val)
 
 template wrapDangerous1svoid(op, modop) {.dirty.} =
   if vmopsDanger notin c.config.features and (defined(nimsuggest) or c.config.cmd == cmdCheck):
@@ -132,6 +131,7 @@ template wrapDangerous2svoid(op, modop) {.dirty.} =
     modop op
   else:
     proc `op Wrapper`(a: VmArgs) {.nimcall.} =
+      configProbe(a, "volatile", astToStr(op), "")
       op(getString(a, 0), getString(a, 1))
     modop op
 
@@ -193,6 +193,7 @@ proc registerAdditionalOps*(c: PCtx) =
 
   template wrapIterator(fqname: string, iter: untyped) =
     registerCallback c, fqname, proc(a: VmArgs) =
+      configProbe(a, "volatile", fqname, "")
       setResult(a, toLit(toSeq(iter)))
 
 
@@ -260,17 +261,30 @@ proc registerAdditionalOps*(c: PCtx) =
     wrap1s(fileExists, oscommonop)
     wrapDangerous2svoid(writeFile, ioop)
     wrapDangerous1svoid(createDir, osdirsop)
-    wrap1s(readFile, ioop)
-    wrap2si(readLines, ioop)
+    # what a config script reads with these is an input of the config
+    # (`icConfigProbes`)
+    proc readFileWrapper(a: VmArgs) {.nimcall.} =
+      configProbe(a, "hash", getString(a, 0), "")
+      setResult(a, readFile(getString(a, 0)))
+    ioop readFile
+    proc readLinesWrapper(a: VmArgs) {.nimcall.} =
+      configProbe(a, "hash", getString(a, 0), "")
+      setResult(a, readLines(getString(a, 0), getInt(a, 1)))
+    ioop readLines
     systemop getCurrentExceptionMsg
     systemop getCurrentException
     systemop raiseDefect
     registerCallback c, "stdlib.staticos.staticWalkDir", proc (a: VmArgs) {.nimcall.} =
+      configProbe(a, "volatile", "staticWalkDir", "")
       setResult(a, staticWalkDirImpl(getString(a, 0), getBool(a, 1)))
     registerCallback c, "stdlib.staticos.staticDirExists", proc (a: VmArgs) {.nimcall.} =
-      setResult(a, dirExists(getString(a, 0)))
+      let found = dirExists(getString(a, 0))
+      configProbe(a, "dir", getString(a, 0), if found: "1" else: "0")
+      setResult(a, found)
     registerCallback c, "stdlib.staticos.staticFileExists", proc (a: VmArgs) {.nimcall.} =
-      setResult(a, fileExists(getString(a, 0)))
+      let found = fileExists(getString(a, 0))
+      configProbe(a, "file", getString(a, 0), if found: "1" else: "0")
+      setResult(a, found)
     registerCallback c, "stdlib.compilesettings.querySetting", proc (a: VmArgs) =
       setResult(a, querySettingImpl(c.config, getInt(a, 0)))
     registerCallback c, "stdlib.compilesettings.querySettingSeq", proc (a: VmArgs) =

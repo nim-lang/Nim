@@ -47,8 +47,14 @@ proc moduleSuffix*(path: string; searchPaths: openArray[string]): string =
   let m = splitFile(f).name
   var id = uhash(f)
   result = newStringOfCap(10)
-  for i in 0 ..< min(m.len, PrefixLen):
-    result.add m[i]
+  # ASCII only: the suffix names files and C symbols, and a prefix cut inside a
+  # UTF-8 sequence is neither a valid file name nor a valid identifier.
+  var kept = 0
+  for ch in m:
+    if kept == PrefixLen: break
+    if ch < '\x80':
+      result.add ch
+      inc kept
   # base-36 of the hash, low digit first (order is irrelevant for identity).
   while id > 0'u32:
     result.add Base36[int(id mod 36'u32)]
