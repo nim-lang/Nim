@@ -943,6 +943,13 @@ bar
       # Don't use SI prefix as number is too small
       doAssert formatEng(3.1e-25, siPrefix = true, unit = "A",
           useUnitSpace = true) == "310e-27 A"
+      # NaN and the infinities are written as `$` writes them, with no exponent
+      doAssert formatEng(Inf) == "inf"
+      doAssert formatEng(NegInf) == "-inf"
+      doAssert formatEng(NaN) == "nan"
+      doAssert formatEng(Inf, 2, trim = false) == "inf"
+      doAssert formatEng(Inf, siPrefix = true) == "inf"
+      doAssert formatEng(NegInf, unit = "V", useUnitSpace = true) == "-inf V"
 
   block: # align
     doAssert align("abc", 4) == " abc"
