@@ -127,6 +127,18 @@ proc e5(): ref C2 =
     b.x = 3
   b
 
+proc e6(): ref C2 =
+  var b = new C2
+  let cl = proc (): int = b.x
+  b.x = 3
+  b[] = C2(y: cl())
+  b
+
+proc e7(): ref C2 =
+  var (b, i) = (gp, 1)
+  b[] = C2(y: readG() + i)
+  b
+
 doAssert e1().y == 3
 doAssert e2().y == 3
 doAssert e3().y == 3
@@ -134,6 +146,9 @@ gp.x = 7
 doAssert e4(true).y == 7
 gp = C2.new
 doAssert e5().y == 3
+doAssert e6().y == 3
+gp.x = 7
+doAssert e7().y == 8
 
 # the field value can really live inside the destination: it must be read
 # before the destination is overwritten
