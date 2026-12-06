@@ -2293,6 +2293,14 @@ proc semProcBody(c: PContext, n: PNode; expectedType: PType = nil): PNode =
       #   # comment
       # are not expressions:
       fixNilType(c, result)
+    elif result.typ.kind == tyError:
+      # the error was already reported: build `result = <error>` without
+      # sem'ing it again (that aborts with "illformed AST"), so that later
+      # checks see `result` as assigned and report nothing further
+      if c.p.resultSym.typ.isMetaType:
+        c.p.resultSym.typ = result.typ
+        c.p.owner.typ.setReturnType result.typ
+      result = newTreeI(nkAsgn, n.info, newSymNode(c.p.resultSym), result)
     else:
       var a = newNodeI(nkAsgn, n.info, 2)
       a[0] = newSymNode(c.p.resultSym)
