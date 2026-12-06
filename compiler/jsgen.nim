@@ -2233,8 +2233,9 @@ proc genConstant(p: PProc, c: PSym) =
 proc genNew(p: PProc, n: PNode) =
   var a: TCompRes = default(TCompRes)
   gen(p, n[1], a)
-  var t = skipTypes(n[1].typ, abstractVar)[0]
-  if mapType(t) == etyObject:
+  let refType = skipTypes(n[1].typ, abstractVar)
+  let t = refType[0]
+  if mapType(refType) == etyObject:
     lineF(p, "$1 = $2;$n", [a.rdLoc, createVar(p, t, false)])
   elif a.typ == etyBaseIndex:
     lineF(p, "$1 = [$3]; $2 = 0;$n", [a.address, a.res, createVar(p, t, false)])
