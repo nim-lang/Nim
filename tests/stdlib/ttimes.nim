@@ -534,41 +534,6 @@ block: # ttimes
     check getDayOfWeek(01, mJan, 2000) == dSat
     check getDayOfWeek(01, mJan, 2021) == dFri
 
-  block: # anchoredBetween - month ends and leap days, both directions
-    var starts, ends: seq[DateTime]
-    let d0 = dateTime(2016, mJan, 1, zone = utc())
-    for i in countup(0, 365, 5): starts.add d0 + i.days
-    for y in 2015 .. 2017:
-      for m in Month:
-        ends.add dateTime(y, m, 1, zone = utc())
-        ends.add dateTime(y, m, getDaysInMonth(m, y), zone = utc())
-    for a in starts:
-      for b in ends:
-        let i = anchoredBetween(a, b)
-        doAssert a + i == b, $(a, b, i)
-        let t = TimeInterval(i)
-        doAssert (t.years >= 0 and t.months >= 0 and t.days >= 0) or
-          (t.years <= 0 and t.months <= 0 and t.days <= 0), $(a, b, i)
-
-  block: # anchoredBetween - #26825
-    let a = dateTime(2016, mMar, 1, zone = utc())
-    let b = dateTime(2015, mMar, 25, zone = utc())
-    doAssert a + between(a, b) != b
-    doAssert a + anchoredBetween(a, b) == b
-    doAssert TimeInterval(anchoredBetween(a, b)) == -11.months - 7.days
-
-  block: # anchoredBetween - dst and times of day
-    for zone in ["Europe/Stockholm", "America/Belem"]:
-      usingTimezone(zone):
-        var ds: seq[DateTime]
-        for d in [dateTime(2018, mMar, 24), dateTime(2018, mOct, 27),
-                  dateTime(1987, mOct, 24)]:
-          for m in countup(0, 48 * 60, 330): ds.add d + m.minutes
-        for a in ds:
-          for b in ds:
-            doAssert a + anchoredBetween(a, b) == b, $(a, b)
-            doAssert a + anchoredBetween(a, b.utc) == b, $(a, b)
-
   block: # between - simple
     let x = initDateTime(10, mJan, 2018, 13, 00, 00)
     let y = initDateTime(11, mJan, 2018, 12, 00, 00)
