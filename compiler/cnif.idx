@@ -1,0 +1,34 @@
+nimTitle	cnif	cnif.html	module cnif		0
+nim	CnifSymStart	cnif.html#CnifSymStart	const CnifSymStart		51
+nim	CnifSymEnd	cnif.html#CnifSymEnd	const CnifSymEnd		52
+nim	CnifDefStart	cnif.html#CnifDefStart	const CnifDefStart		53
+nim	CnifDefSep	cnif.html#CnifDefSep	const CnifDefSep		54
+nim	CnifDefEnd	cnif.html#CnifDefEnd	const CnifDefEnd		55
+nim	CnifUseStart	cnif.html#CnifUseStart	const CnifUseStart		56
+nim	cnifUse	cnif.html#cnifUse,string	proc cnifUse(name: string): string		58
+nim	cnifUsesOf	cnif.html#cnifUsesOf,string	proc cnifUsesOf(s: string): string		63
+nim	markCName	cnif.html#markCName,string	proc markCName(name: string): string		79
+nim	hasCnifMarks	cnif.html#hasCnifMarks,string	proc hasCnifMarks(s: string): bool		82
+nim	stripCnifMarks	cnif.html#stripCnifMarks,string	proc stripCnifMarks(s: string): string		87
+nim	CnifVersion	cnif.html#CnifVersion	const CnifVersion		108
+nim	cnifDefDirective	cnif.html#cnifDefDirective,string,string,string	proc cnifDefDirective(name, flags, nifName: string): string		122
+nim	cnifEndDefs	cnif.html#cnifEndDefs	proc cnifEndDefs(): string		125
+nim	cnifProcsSection	cnif.html#cnifProcsSection	proc cnifProcsSection(): string		128
+nim	writeCnifArtifact	cnif.html#writeCnifArtifact,string,string,openArray[tuple[string,string]],string,string,string,openArray[string],string	proc writeCnifArtifact(code: string; outfile: string; initRequired = false;\n                  datInitRequired = false;\n                  dataDefs: openArray[tuple[cname, nifname: string]] = [];\n                  semmedNif = ""; moduleBase = ""; globalDtor = "";\n                  implDeps: openArray[string] = []; extensionLoaders = "")		134
+nim	renderMarkedC	cnif.html#renderMarkedC,string,HashSet[string],int	proc renderMarkedC(code: string; live: HashSet[string]; dropped: var int): string		287
+nim	CnifHeads	cnif.html#CnifHeads	object CnifHeads		327
+nim	readCnifHeads	cnif.html#readCnifHeads,string	proc readCnifHeads(f: string): CnifHeads		345
+nim	CnifLiveness	cnif.html#CnifLiveness	object CnifLiveness		469
+nim	computeLiveFromCArtifacts	cnif.html#computeLiveFromCArtifacts,openArray[string]	proc computeLiveFromCArtifacts(files: openArray[string]): CnifLiveness		475
+nim	MergeDecision	cnif.html#MergeDecision	object MergeDecision		586
+nim	computeMergeDecision	cnif.html#computeMergeDecision,openArray[string]	proc computeMergeDecision(files: openArray[string]): MergeDecision		600
+nim	MergeDecisionFile	cnif.html#MergeDecisionFile	const MergeDecisionFile		729
+nim	LoweredBarrierFile	cnif.html#LoweredBarrierFile	const LoweredBarrierFile		730
+nim	CPartsExt	cnif.html#CPartsExt	const CPartsExt		738
+nim	cPartFile	cnif.html#cPartFile,string,int	proc cPartFile(cfile: string; k: int): string		743
+nim	cPartFiles	cnif.html#cPartFiles,string	proc cPartFiles(cfile: string): seq[string]		748
+nim	LiveModulesFile	cnif.html#LiveModulesFile	const LiveModulesFile		758
+nim	writeMergeDecision	cnif.html#writeMergeDecision,string,MergeDecision	proc writeMergeDecision(outfile: string; d: MergeDecision)		767
+nim	readMergeDecision	cnif.html#readMergeDecision,string	proc readMergeDecision(f: string): MergeDecision		788
+nim	renderCPartsFromArtifact	cnif.html#renderCPartsFromArtifact,string,MergeDecision,string,int,int	proc renderCPartsFromArtifact(artifact: string; d: MergeDecision; ownerId: string;\n                         dropped: var int; partBytes = 0): seq[string]		953
+nim	renderCFromArtifact	cnif.html#renderCFromArtifact,string,MergeDecision,string,int	proc renderCFromArtifact(artifact: string; d: MergeDecision; ownerId: string;\n                    dropped: var int): string		1004
