@@ -127,11 +127,41 @@ proc isPartOfAux(a, b: PType, marker: var IntSet): TAnalysisResult =
       if result == arYes: return
   else: discard
 
-proc isPartOf(a, b: PType): TAnalysisResult =
+proc isPartOf*(a, b: PType): TAnalysisResult =
   ## checks iff 'a' can be part of 'b'. Iterates over VALUE types!
   var marker = initIntSet()
   # watch out: parameters reversed because I'm too lazy to change the code...
   result = isPartOfAux(b, a, marker)
+
+proc valueRoot(n: PNode): PNode =
+  ## The location that `n` is a part of without following an indirection:
+  ## `x` for `x.f[2].g`, but `x[]` for `x[].f` and `s[i]` for `s[i].f` when
+  ## `s` is a seq.
+  result = n
+  while true:
+    case result.kind
+    of nkDotExpr, nkCheckedFieldExpr, nkObjUpConv, nkObjDownConv:
+      result = result[0]
+    of nkBracketExpr:
+      if result[0].typ != nil and
+          result[0].typ.skipTypes(abstractInst).kind in {tyArray, tyTuple}:
+        result = result[0]
+      else:
+        break
+    of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+      result = result[1]
+    else:
+      break
+
+proc rootMayOverlap(a: PNode; t: PType): bool =
+  ## `a` lies inside its value root, so `a` can only overlap a location of
+  ## type `t` if its root can: one of the two types has to contain the other
+  ## (bug #26869: in `b[] = B(data: a.data)` the field `a.data` has a type that
+  ## is part of `B`, but `a: A` cannot overlap a `B`).
+  let r = valueRoot(a)
+  if r == a or r.typ == nil: return true
+  let rt = r.typ.skipTypes(abstractInst + {tyVar, tyLent})
+  result = isPartOf(rt, t) != arNo or isPartOf(t, rt) != arNo
 
 proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
   ## Checks if location `a` can be part of location `b`: i.e. whether writing to
@@ -240,8 +270,9 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
 
     of nkHiddenDeref, nkDerefExpr:
       result = isPartOf(a[0], b[0], flags)
-      # weaken because of indirection:
-      if result != arYes:
+      # weaken because of indirection, unless one side is the only pointer
+      # to its object:
+      if result != arYes and {nfFreshDeref} * (a.flags + b.flags) == {}:
         if isPartOf(a.typ, b.typ) != arNo: result = arMaybe
 
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
@@ -269,7 +300,10 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         # a compiler introduced temporary is a local whose address is not
         # taken, it cannot live behind a pointer
         discard
-      elif isPartOf(a.typ, b.typ) != arNo:
+      elif nfFreshDeref in b.flags:
+        # nothing but `b[0]` points to the object
+        result = isPartOf(a, b[0], flags)
+      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
@@ -287,7 +321,9 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         result = isPartOf(a[1], b, flags)
 
       of DerefKinds:
-        if isPartOf(a.typ, b.typ) != arNo:
+        if nfFreshDeref in a.flags:
+          result = isPartOf(a[0], b, flags)
+        elif isPartOf(a.typ, b.typ) != arNo:
           result = isPartOf(a[0], b, flags)
           if result == arNo: result = arMaybe
         else:
