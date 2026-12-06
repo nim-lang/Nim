@@ -390,31 +390,22 @@ proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool 
 
 proc processPath(conf: ConfigRef; path: string, info: TLineInfo,
                  notRelativeToProj = false): AbsoluteDir =
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          elif notRelativeToProj:
-            conf.getCurrentDir() / path
-          else:
-            conf.projectPath.string / path
+  let base = if notRelativeToProj: conf.getCurrentDir() else: conf.projectPath.string
   try:
-    result = AbsoluteDir pathSubs(conf, p, toFullPath(conf, info).splitFile().dir)
+    result = AbsoluteDir pathSubs(conf, path, toFullPath(conf, info).splitFile().dir, base)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 proc processCfgPath(conf: ConfigRef; path: string, info: TLineInfo): AbsoluteDir =
   let path = if path.len > 0 and path[0] == '"': strutils.unescape(path)
              else: path
   let basedir = toFullPath(conf, info).splitFile().dir
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          else:
-            basedir / path
   try:
-    result = AbsoluteDir pathSubs(conf, p, basedir)
+    result = AbsoluteDir pathSubs(conf, path, basedir, basedir)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 const
   errInvalidNumber = "$1 is not a valid number"
