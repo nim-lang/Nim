@@ -25,6 +25,7 @@ from typekeys import modname
 from icmodnames import moduleSuffix
 from std/algorithm import sort
 import cnif
+from dfa import markFreshDerefs
 
 import pipelineutils
 
@@ -1894,6 +1895,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
   var procBody = transformBody(m.g.graph, m.idgen, prc, {})
   if sfInjectDestructors in prc.flags and not wasLoaded:
     procBody = injectDestructorCalls(m.g.graph, m.idgen, prc, procBody)
+  markFreshDerefs(prc, procBody)
   icProfStop(tTransform)
 
   let tmpInfo = prc.info

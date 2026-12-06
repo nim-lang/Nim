@@ -489,3 +489,146 @@ proc constructCfg*(s: PSym; body: PNode; root: PSym): ControlFlowGraph =
     shallowCopy(result, c.code)
   when false:
     optimizeJumps result
+
+proc isFreshAlloc(n: PNode): bool =
+  ## `n` evaluates to a pointer to a new heap block: a `ref` constructor or
+  ## `new(T)`.
+  case n.kind
+  of nkObjConstr:
+    result = n.typ != nil and n.typ.skipTypes(abstractInst).kind == tyRef
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = isFreshAlloc(n[1])
+  of nkStmtListExpr:
+    result = n.len > 0 and isFreshAlloc(n.lastSon)
+  of nkCallKinds:
+    # `new(T)` of the system module
+    result = false
+    if n.len <= 2 and n[0].kind == nkSym and n.typ != nil and
+        n.typ.skipTypes(abstractInst).kind == tyRef:
+      var fn = n[0].sym
+      if fn.instantiatedFrom != nil: fn = fn.instantiatedFrom
+      result = fn.name.s == "new" and fn.owner != nil and
+        fn.owner.kind == skModule and sfSystemModule in fn.owner.flags
+  else:
+    result = false
+
+proc throughPointer(n: PNode; x: PSym): bool =
+  ## `n` reads or writes the heap block `x` points to but neither copies
+  ## the pointer `x` nor takes an address.
+  result = false
+  var n = n
+  var deref = false
+  while true:
+    case n.kind
+    of nkSym:
+      return deref and n.sym == x
+    of nkHiddenDeref, nkDerefExpr:
+      deref = true
+      n = n[0]
+    of nkDotExpr, nkCheckedFieldExpr, nkBracketExpr, nkObjUpConv, nkObjDownConv:
+      n = n[0]
+    of PathKinds1:
+      n = n[1]
+    else:
+      # `addr x[]`, `cast[int](x)` etc.
+      return false
+
+proc markFreshDerefs*(owner: PSym; body: PNode) =
+  ## Marks `x[]` in `x[] = value` with `nfFreshDeref` if the local `x` holds
+  ## a pointer to a fresh allocation on every path: since the allocation `x`
+  ## was only used to access the object, neither copied nor was an address
+  ## of the object taken. Then `x[]` cannot alias any other location and no
+  ## code other than the current routine can read it.
+  type Candidate = object
+    x: PSym
+    lhs: seq[PNode]       # the `x[]` nodes to check
+    freshDefs: seq[PNode] # the definitions of `x` that are allocations
+
+  proc isLocalRef(s: PSym; owner: PSym): bool =
+    s.kind in {skVar, skLet, skTemp} and sfGlobal notin s.flags and
+      s.owner == owner and s.typ != nil and
+      s.typ.skipTypes(abstractInst).kind == tyRef
+
+  proc find(cands: var seq[Candidate]; x: PSym): int =
+    for i in 0..<cands.len:
+      if cands[i].x == x: return i
+    cands.add Candidate(x: x)
+    result = cands.len-1
+
+  proc collect(n: PNode; owner: PSym; cands: var seq[Candidate]) =
+    case n.kind
+    of nkAsgn, nkFastAsgn, nkSinkAsgn:
+      let le = n[0]
+      if le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
+          isLocalRef(le[0].sym, owner) and n[1].kind == nkObjConstr:
+        cands[find(cands, le[0].sym)].lhs.add le
+    of nkSym, nkEmpty, nkType, nkCharLit..nkNilLit, nkLambdaKinds,
+       nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
+       nkMacroDef, nkTemplateDef, nkTypeSection, nkConstSection:
+      return
+    else: discard
+    for it in n: collect(it, owner, cands)
+
+  proc collectDefs(n: PNode; cand: var Candidate) =
+    case n.kind
+    of nkAsgn, nkFastAsgn, nkSinkAsgn:
+      if n[0].kind == nkSym and n[0].sym == cand.x and isFreshAlloc(n[1]):
+        cand.freshDefs.add n[0]
+    of nkIdentDefs:
+      if n[0].kind == nkSym and n[0].sym == cand.x and isFreshAlloc(n[^1]):
+        cand.freshDefs.add n[0]
+    of nkCallKinds:
+      if n[0].kind == nkSym and n[0].sym.magic in {mNew, mNewFinalize} and
+          n.len > 1 and skipConvDfa(n[1]).kind in {nkSym, nkHiddenAddr, nkAddr}:
+        cand.freshDefs.add n[1]
+    of nkSym, nkEmpty, nkType, nkCharLit..nkNilLit, nkLambdaKinds,
+       nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
+       nkMacroDef, nkTemplateDef, nkTypeSection, nkConstSection:
+      return
+    else: discard
+    for it in n: collectDefs(it, cand)
+
+  var cands: seq[Candidate] = @[]
+  collect(body, owner, cands)
+  for cand in mitems(cands):
+    collectDefs(body, cand)
+    if cand.freshDefs.len == 0: continue
+    let g = constructCfg(owner, body, cand.x)
+    # 0: not reached yet, 1: fresh, 2: unknown
+    var state = newSeq[int8](g.len + 1)
+    var work = @[0]
+    state[0] = 2
+    template flow(dest: int; s: int8) =
+      # merging: "unknown" wins over "fresh"
+      if dest >= 0 and dest < state.len and state[dest] < s:
+        state[dest] = s
+        work.add dest
+    while work.len > 0:
+      let pc = work.pop()
+      if pc >= g.len: continue
+      var s = state[pc]
+      case g[pc].kind
+      of goto:
+        flow(pc + g[pc].dest, s)
+      of loop:
+        flow(pc + g[pc].dest, s)
+      of fork:
+        flow(pc + 1, s)
+        flow(pc + g[pc].dest, s)
+      of def:
+        let n = g[pc].n
+        if n.kind == nkSym or skipConvDfa(n).kind in {nkSym, nkHiddenAddr, nkAddr}:
+          var fresh = false
+          for d in cand.freshDefs:
+            if d == n: fresh = true
+          s = if fresh: 1 else: 2
+        elif not throughPointer(n, cand.x):
+          s = 2
+        flow(pc + 1, s)
+      of use:
+        if not throughPointer(g[pc].n, cand.x): s = 2
+        flow(pc + 1, s)
+    for pc in 0..<g.len:
+      if g[pc].kind == def and state[pc] == 1:
+        for le in cand.lhs:
+          if g[pc].n == le: le.flags.incl nfFreshDeref

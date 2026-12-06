@@ -1477,6 +1477,7 @@ proc genFlags*(s: set[TNodeFlag]; dest: var string) =
     of nfLazyType: dest.add "l1"
     of nfLazyBody: discard  # process-local placeholder; never serialized
     of nfBroadcast: dest.add "v"
+    of nfFreshDeref: discard  # computed by the C code generator; never serialized
 
 
 proc parse*(t: typedesc[TNodeFlag]; s: string): set[TNodeFlag] =

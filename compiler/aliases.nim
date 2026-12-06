@@ -153,26 +153,6 @@ proc valueRoot(n: PNode): PNode =
     else:
       break
 
-proc isPrivateValue(a: PNode): bool =
-  ## Whether `a` cannot live behind a pointer, so it cannot be part of `p[]`:
-  ## the result of a side effect free call (its arguments are checked
-  ## separately) or a scalar local or parameter whose address is not taken.
-  ## For a scalar every way to take the address marks the symbol itself.
-  let r = valueRoot(a)
-  case r.kind
-  of nkCallKinds:
-    result = r.typ != nil and r.typ.kind notin {tyVar, tyLent} and
-      r[0].kind == nkSym and
-      (r[0].sym.magic != mNone or sfNoSideEffect in r[0].sym.flags)
-  of nkSym:
-    let s = r.sym
-    result = s.kind in {skVar, skLet, skParam, skTemp} and
-      {sfGlobal, sfAddrTaken} * s.flags == {} and s.typ != nil and
-      s.typ.skipTypes(abstractInst).kind in {tyBool, tyChar, tyEnum,
-        tyInt..tyUInt64, tyPointer, tyPtr, tyRef, tyCstring}
-  else:
-    result = false
-
 proc rootMayOverlap(a: PNode; t: PType): bool =
   ## `a` lies inside its value root, so `a` can only overlap a location of
   ## type `t` if its root can: one of the two types has to contain the other
@@ -290,8 +270,9 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
 
     of nkHiddenDeref, nkDerefExpr:
       result = isPartOf(a[0], b[0], flags)
-      # weaken because of indirection:
-      if result != arYes:
+      # weaken because of indirection, unless one side is the only pointer
+      # to its object:
+      if result != arYes and {nfFreshDeref} * (a.flags + b.flags) == {}:
         if isPartOf(a.typ, b.typ) != arNo: result = arMaybe
 
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
@@ -319,8 +300,10 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         # a compiler introduced temporary is a local whose address is not
         # taken, it cannot live behind a pointer
         discard
-      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ) and
-          not isPrivateValue(a):
+      elif nfFreshDeref in b.flags:
+        # nothing but `b[0]` points to the object
+        result = isPartOf(a, b[0], flags)
+      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
@@ -338,7 +321,9 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         result = isPartOf(a[1], b, flags)
 
       of DerefKinds:
-        if isPartOf(a.typ, b.typ) != arNo:
+        if nfFreshDeref in a.flags:
+          result = isPartOf(a[0], b, flags)
+        elif isPartOf(a.typ, b.typ) != arNo:
           result = isPartOf(a[0], b, flags)
           if result == arNo: result = arMaybe
         else:
