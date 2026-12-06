@@ -667,6 +667,9 @@ proc genLineDir(p: BProc; t: PNode) =
       (p.prc == nil or sfPure notin p.prc.flags) and t.info.fileIndex != InvalidFileIdx:
       if freshLine:
         p.s(cpsStmts).addLineEnd(genPostprocessDir("nimln", $line, $t.info.fileIndex.int32))
+        # `#line` describes the line that FOLLOWS it and the `nimln_` line took
+        # that place, so restate it for the statement itself (bug #25923)
+        genCLineDir(p.s(cpsStmts), t.info.fileIndex, line, p, t.info, lastFileIndex)
 
 proc accessThreadLocalVar(p: BProc, s: PSym)
 proc emulatedThreadVars(conf: ConfigRef): bool {.inline.}
