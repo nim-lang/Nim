@@ -16,15 +16,12 @@ const
   ChecksumsStableCommit = "5c132cd332cce5d64a0da9ac3e4c9664313dccb4" # 0.2.2
   SatStableCommit = "9d52513b3c68bfb929dbd687d4fb2836cfee6936"
 
-  NimonyStableCommit = "95afaa04c950bca65dd34054e39aba68956b14ff" # unversioned \
+  NimonyStableCommit = "c1f4a91fc1acca0a9cda192b6f80e9cafe97d041" # unversioned \
     # Note that Nimony uses Nim as a git submodule but we don't want to install
     # Nimony's dependency to Nim as we are Nim. So a `git clone` without --recursive
     # is **required** here.
-    # Commit from 2026-09-11 -- nifmake names the command that failed. Its
-    # parallel path marked every child `Finished` whatever the exit code was,
-    # so a build that fanned out left the crash in the log and the command that
-    # produced it nowhere: a Windows CI `nim ic` run reported a bare SIGSEGV
-    # with no way to tell whether the child was `nifler` or `nim m`.
+    # nifler records module-level {.*define.} constants in its deps output
+    # (nim-lang/nimony#3205) so the IC scanner can resolve guarded imports.
 
   # examples of possible values for fusion: #head, #ea82b54, 1.2.3
   FusionStableHash = "#562467452b32cb7a97410ea177f083e6d8405734"

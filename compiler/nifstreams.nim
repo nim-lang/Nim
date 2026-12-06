@@ -23,8 +23,7 @@
 ##   `ParLe`/`ParRi`/`EofToken` members, so structural scanners (deps.nim)
 ##   see the exact classic kinds. Ident/StringLit/Symbol payloads are interned
 ##   into the global `pool`, so `pool.strings[t.litId]` works as before.
-##   Number tokens keep their KIND only (a 4-byte token cannot always carry
-##   the value); classic scanners never read those payloads.
+##   The stream keeps the most recent integer separately for the deps scanner.
 
 import std / tables
 import "../dist/nimony/src/lib" / nifpools
@@ -43,7 +42,7 @@ export nifpools except info, NoLineInfo, tagId, symName, strVal, poolSym, poolSt
 import "../dist/nimony/src/lib" / lineinfos
 export lineinfos
 
-from "../dist/nimony/src/lib" / nifreader import Reader, ExpandedToken, decodeStr
+from "../dist/nimony/src/lib" / nifreader import Reader, ExpandedToken, decodeStr, decodeInt
 
 # ── Classic names the Nim compiler side still uses ───────────────────────
 
@@ -170,6 +169,7 @@ proc floatId*(n: NifToken): FloatId {.inline.} = FloatId(uoperand(n))
 type
   Stream* = object
     r*: Reader
+    lastInt*: BiggestInt # value of the most recently read IntLit, including wide literals
 
 proc parLeToken*(t: TagId): NifToken {.inline.} =
   ## The classic surface's opening-tag token: kind `ParLe`, tag id in the
@@ -202,6 +202,9 @@ proc next*(s: var Stream): NifToken =
     result = identToken(pool.strings.getOrIncl(decodeStr(s.r, t)))
   of StrLit:
     result = strLitToken(pool.strings.getOrIncl(decodeStr(s.r, t)))
+  of IntLit:
+    s.lastInt = decodeInt(t)
+    result = NifToken(uint32(IntLit))
   of Symbol:
     result = symToken(pool.syms.getOrIncl(decodeStr(s.r, t)))
   of SymbolDef:
