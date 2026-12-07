@@ -1112,7 +1112,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     typ = constType(typ)
   if p.hcrOn:
     typ = ptrType(typ)
-  if p.config.cmd == cmdNifC and vis == Private and sfImportc notin s.flags:
+  if p.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
     # A `{.global.}` var (e.g. chronos's per-call-site `var loc {.global.} =
     # SrcLoc(...)`, or a gensym'd `var dummy`/`var topic` with no initializer)
     # declared inside a routine is emitted by every module that emit-everywhere's
@@ -1121,7 +1121,10 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # merge stage keeps exactly one (like consts / TNimType / the NimDT
     # discriminator tables / the threadvar path). This covers no-initializer
     # globals too — they collide just the same. A module-level global has a
-    # single claimant → its sole emitter is the owner merge keeps.
+    # single claimant → its sole emitter is the owner merge keeps. An
+    # `{.exportc, dynlib.}` global (`ExportLibVar`) takes this path too: as raw
+    # text its definition would be repeated in every extra C part of a split
+    # module (#26891).
     let cname = stripCnifMarks(s.loc.snippet)
     if sfCodegenDecl in s.flags:
       res.addDeclWithVisibility(Extern):
