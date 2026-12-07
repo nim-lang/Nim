@@ -42,6 +42,7 @@ type
     otherUsage: TLineInfo
     inUncheckedAssignSection: int
     inEnsureMove: int
+    afterConstr: seq[PNode] # `wasMoved` calls that follow the current `ref` constructor
 
   Scope = object # we do scope-based memory management.
     # a scope is comparable to an nkStmtListExpr like
@@ -60,6 +61,15 @@ type
     normal
     consumed
     sinkArg
+
+  ConstrField = enum
+    ## Whether the processed value is a field of an object constructor.
+    ## A constructor field takes over a `=dup` call directly, a `ref`
+    ## constructor field also a moved location: the temporaries would be
+    ## full sized copies on the stack (bug #26867).
+    notField
+    valueField
+    refField
 
 const toDebug {.strdefine.} = ""
 when toDebug.len > 0:
@@ -97,7 +107,7 @@ proc nestedScope(parent: var Scope; body: PNode): Scope =
   Scope(vars: @[], locals: @[], wasMoved: @[], final: @[], body: body, needsTry: false, parent: addr(parent))
 
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
-       inConstr = false): PNode
+       inConstr = notField): PNode
 
 type
   MoveOrCopyFlag = enum
@@ -540,14 +550,24 @@ proc stabilizeBracketIndex(n: PNode; c: var Con; body: var PNode): PNode =
   result.add n[0]
   result.add tempAsNode
 
-proc destructiveMoveVar(n: PNode; c: var Con; s: var Scope): PNode =
-  # generate: (let tmp = v; reset(v); tmp)
+proc destructiveMoveVar(n: PNode; c: var Con; s: var Scope; inConstr = notField): PNode =
+  ## `(let tmp = v; wasMoved(v); tmp)`. A field of a `ref` constructor reads
+  ## `v` directly instead, its `wasMoved(v)` follows the constructor. Later
+  ## field values do not read `v` as this was its last read.
   if (not hasDestructor(c, n.typ)) and c.inEnsureMove == 0:
     assert n.kind != nkSym or not hasDestructor(c, n.sym.typ) or
           (n.typ.kind == tyPtr and n.sym.typ.kind == tyRef)
       # bug #23505; transformed by `transf`: addr (deref ref) -> ptr
       # we know it's really a pointer; so here we assign it directly
     result = copyTree(n)
+  elif inConstr == refField and not (n.kind == nkBracketExpr and not isAtom(n[1])):
+    result = n
+    let nn = skipConv(n)
+    var after = newNodeI(nkStmtList, n.info)
+    if hasDestructor(c, n.typ):
+      c.genMarkCyclic(after, nn)
+    after.add c.genWasMoved(nn)
+    for it in after: c.afterConstr.add it
   else:
     result = newNodeIT(nkStmtListExpr, n.info, n.typ)
 
@@ -579,10 +599,8 @@ proc isCapturedVar(n: PNode): bool =
   if root != nil: result = root.name.s[0] == ':'
   else: result = false
 
-proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = false): PNode =
-  ## `(tmp = =dup(n); tmp)`. With `inConstr` the value is a field of a
-  ## constructor that takes over the result of `=dup(n)` directly: the
-  ## temporary would be a full sized copy on the stack (bug #26867).
+proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = notField): PNode =
+  ## `(tmp = =dup(n); tmp)`, or just `=dup(n)` for a constructor field.
   let nTyp = n.typ.skipTypes(tyUserTypeClasses)
   if not hasDestructorOrAsgn(c, nTyp):
     # Non-managed (plain-old-data) type: no ownership transfer is needed.
@@ -596,7 +614,7 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = 
   let typ = nTyp.skipTypes({tyGenericInst, tyAlias, tySink})
   let op = getAttachedOp(c.graph, typ, attachedDup)
   let useDup = op != nil and tfHasOwned notin typ.flags and not vmManagesItself(c, op, typ)
-  let tmp = if useDup and inConstr: nil
+  let tmp = if useDup and inConstr != notField: nil
             else: c.getTemp(s, nTyp, n.info, needsInit = false)
   if useDup:
     if sfError in op.flags:
@@ -632,21 +650,6 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = 
   # Since we know somebody will take over the produced copy, there is
   # no need to destroy it.
   if tmp != nil: result.add tmp
-
-proc moveInPlace(n: PNode; afterConstr: var seq[PNode]): PNode =
-  ## `destructiveMoveVar` produces `(let blitTmp = x; wasMoved(x); blitTmp)`.
-  ## A field of a `ref` constructor can read `x` directly instead, the
-  ## `wasMoved(x)` then follows the constructor. Later field values do not
-  ## read `x` as this was its last read. The temporary would be a full sized
-  ## copy on the stack (bug #26867).
-  result = n
-  if n.kind == nkStmtListExpr and n.len >= 3 and n[0].kind == nkLetSection and
-      n[0].len == 1 and n[0][0].kind == nkIdentDefs and n[0][0][0].kind == nkSym and
-      n[^1].kind == nkSym and n[^1].sym == n[0][0][0].sym:
-    for i in 1..<n.len-1:
-      if n[i].kind notin nkCallKinds: return
-    for i in 1..<n.len-1: afterConstr.add n[i]
-    result = n[0][0][2]
 
 proc isDangerousSeq(t: PType): bool {.inline.} =
   let t = t.skipTypes(abstractInst)
@@ -1109,7 +1112,7 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
-       inConstr = false): PNode =
+       inConstr = notField): PNode =
   if n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv} and n.len == 2 and
       checkOwnedClosure(c, n):
     return p(n[1], c, s, mode, tmpFlags, inReturn, inConstr)
@@ -1150,7 +1153,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         isLastRead(n, c, s) and not (n.kind == nkSym and isCursor(n)):
       # Sinked params can be consumed only once. We need to reset the memory
       # to disable the destructor which we have not elided
-      result = destructiveMoveVar(n, c, s)
+      result = destructiveMoveVar(n, c, s, inConstr)
     elif n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv}:
       result = copyTree(n)
       if n.typ.skipTypes(abstractInst-{tyOwned}).kind != tyOwned and
@@ -1208,7 +1211,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               else: sinkArg
 
       result = copyTree(n)
-      var afterConstr: seq[PNode] = @[]
+      let fieldKind = if isRefConstr and mode != normal: refField else: valueField
+      let outerAfterConstr = move c.afterConstr
       for i in 1..<n.len:
         if n[i].kind == nkExprColonExpr:
           let field = lookupFieldAgain(t, n[i][0].sym)
@@ -1216,11 +1220,11 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
             # don't sink fields with openarray types
             result[i][1] = p(n[i][1], c, s, normal)
           else:
-            result[i][1] = p(n[i][1], c, s, m, inConstr = true)
-            if isRefConstr and mode != normal:
-              result[i][1] = moveInPlace(result[i][1], afterConstr)
+            result[i][1] = p(n[i][1], c, s, m, inConstr = fieldKind)
         else:
           result[i] = p(n[i], c, s, m)
+      let afterConstr = move c.afterConstr
+      c.afterConstr = outerAfterConstr
       if afterConstr.len > 0:
         # `(let r = (ref T)(f: x); wasMoved(x); r)`: only a pointer is
         # copied, not the moved value (bug #26867)
