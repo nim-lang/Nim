@@ -163,6 +163,44 @@ proc rootMayOverlap(a: PNode; t: PType): bool =
   let rt = r.typ.skipTypes(abstractInst + {tyVar, tyLent})
   result = isPartOf(rt, t) != arNo or isPartOf(t, rt) != arNo
 
+const
+  ScalarKinds = {tyBool, tyChar, tyEnum, tyInt..tyUInt64, tyFloat..tyFloat128}
+  PtrScalarKinds = {tyPtr, tyRef, tyPointer, tyCstring, tyNil}
+
+proc isStackScalar(n: PNode; allowPtrs: bool): bool =
+  ## `n` is a local or a parameter passed by value that holds a scalar: it is
+  ## a location of its own on the stack, not part of any object reached
+  ## through a pointer. With `allowPtrs` the scalar can be a pointer itself.
+  if n.kind != nkSym or n.typ == nil: return false
+  let s = n.sym
+  if s.kind notin {skVar, skLet, skTemp, skParam} or
+      {sfGlobal, sfThread, sfAddrTaken} * s.flags != {}:
+    return false
+  let k = s.typ.skipTypes(abstractInst + {tyRange}).kind
+  result = k in ScalarKinds or (allowPtrs and k in PtrScalarKinds)
+
+proc readsOnlyStack(n: PNode): bool =
+  ## Evaluating `n` reads nothing but literals and stack scalars which are not
+  ## pointers: the scalar parameters and locals that `isStackScalar` accepts,
+  ## and calls of side effect free routines (they cannot read global state)
+  ## with such arguments. It cannot read the object behind any pointer
+  ## (bug #26904: `b[] = B(data: a.data, x: g(x))`).
+  case n.kind
+  of nkCharLit..nkNilLit: result = true
+  of nkSym: result = isStackScalar(n, allowPtrs = false)
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = readsOnlyStack(n[1])
+  of nkCallKinds:
+    let fn = n[0]
+    if fn.kind != nkSym or sfNoSideEffect notin fn.sym.flags or
+        n.typ == nil or
+        n.typ.skipTypes(abstractInst + {tyRange}).kind notin ScalarKinds:
+      return false
+    for i in 1..<n.len:
+      if not readsOnlyStack(n[i]): return false
+    result = true
+  else: result = n.isCompileTimeOnlyNode
+
 proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
   ## Checks if location `a` can be part of location `b`: i.e. whether writing to
   ## `b` could affect what `a` reads. We treat seqs and strings as pointers
@@ -299,6 +337,10 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
       if a.kind == nkSym and a.sym.kind == skTemp and sfGlobal notin a.sym.flags:
         # a compiler introduced temporary is a local whose address is not
         # taken, it cannot live behind a pointer
+        discard
+      elif isStackScalar(a, allowPtrs = true) or readsOnlyStack(a):
+        # neither does a scalar local or by value parameter, nor what a side
+        # effect free call computes from them (bug #26904)
         discard
       elif nfFreshDeref in b.flags:
         # nothing but `b[0]` points to the object

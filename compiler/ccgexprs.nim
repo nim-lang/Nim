@@ -1940,6 +1940,36 @@ proc constrObservesDest(p: BProc; d: TLoc; values: PNode; first: int): bool =
       return locationEscapes(p, d.lode, p.nestedTryStmts.len > 0 or
                                         p.withinTryWithExcept > 0)
 
+proc writesNothing(n: PNode): bool =
+  ## Evaluating `n` writes no location: it contains no assignment and calls only
+  ## side effect free routines without `var` parameters. It may raise.
+  case n.kind
+  of nkCallKinds:
+    let fn = n.firstSon
+    if fn.kind != nkSym or sfNoSideEffect notin fn.sym.flags or fn.typ == nil:
+      return false
+    for i in 1..<fn.typ.len:
+      if fn.typ[i] != nil and fn.typ[i].skipTypes(abstractInst).kind == tyVar:
+        return false
+  of nkAsgn, nkFastAsgn, nkSinkAsgn, nkLambdaKinds, nkStmtListExpr,
+      nkStmtList, nkBlockExpr, nkVarSection, nkLetSection, nkWhileStmt,
+      nkForStmt, nkRaiseStmt, nkTryStmt, nkHiddenAddr, nkAddr:
+    return false
+  of nkSym, nkEmpty, nkType, nkCharLit..nkNilLit:
+    return true
+  else: discard
+  result = true
+  for it in sons(n):
+    if not writesNothing(it): return false
+
+proc canStayInPlace(p: BProc; dest, val: PNode): bool =
+  ## `val` can be evaluated directly into its field of `dest`, after the field
+  ## values that are hoisted into temporaries: it neither reads `dest` nor runs
+  ## code that could observe a partially written `dest` (bug #26904).
+  result = dest != nil and not mayCallOrRaise(p, val) and
+    isPartOf(dest, val, {pfStructural}) == arNo and
+    isPartOf(val, dest, {pfStructural}) == arNo
+
 proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # inheritance in C++ does not allow struct initialization so
   # we skip this step here:
@@ -1981,9 +2011,23 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
         useTemp = true
         break
     if not useTemp:
-      for it in sonsFrom(e, 1):
+      # A value that cannot observe `d` stays in place and is evaluated after
+      # the hoisted values. That is only correct if the hoisted values do not
+      # write what it reads, so this requires them to write nothing.
+      var inPlace = newSeq[bool](e.len)
+      var reorder = true
+      for i in 1..<e.len:
+        let it = e[i]
+        if nfPreventCg in it.flags or isInertValue(it.secondSon):
+          inPlace[i] = true
+        elif canStayInPlace(p, d.lode, it.secondSon):
+          inPlace[i] = true
+        elif not writesNothing(it.secondSon):
+          reorder = false
+      for i in 1..<e.len:
+        let it = e[i]
         let val = it.secondSon
-        if nfPreventCg in it.flags or isInertValue(val):
+        if nfPreventCg in it.flags or isInertValue(val) or (reorder and inPlace[i]):
           hoisted.add default(TLoc)
         else:
           var v = getTemp(p, val.typ)
