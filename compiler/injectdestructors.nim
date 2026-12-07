@@ -42,6 +42,7 @@ type
     otherUsage: TLineInfo
     inUncheckedAssignSection: int
     inEnsureMove: int
+    prevStmt: PNode # the statement before the one `p` processes next, if any
 
   Scope = object # we do scope-based memory management.
     # a scope is comparable to an nkStmtListExpr like
@@ -853,6 +854,44 @@ template processScopeExpr(c: var Con; s: var Scope; ret: PNode, processCall: unt
 
   result
 
+proc isFreshAlloc(n: PNode): bool =
+  ## `n` evaluates to a pointer to a new heap block: a `ref` constructor or
+  ## `new(T)`.
+  case n.kind
+  of nkObjConstr:
+    result = n.typ != nil and n.typ.skipTypes(abstractInst).kind == tyRef
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = isFreshAlloc(n[1])
+  of nkCallKinds:
+    result = false
+    if n.len <= 2 and n[0].kind == nkSym and n.typ != nil and
+        n.typ.skipTypes(abstractInst).kind == tyRef:
+      var fn = n[0].sym
+      if fn.instantiatedFrom != nil: fn = fn.instantiatedFrom
+      result = fn.name.s == "new" and fn.owner != nil and
+        fn.owner.kind == skModule and sfSystemModule in fn.owner.flags
+  else:
+    result = false
+
+proc mentions(n: PNode; s: PSym): bool =
+  if n.kind == nkSym: return n.sym == s
+  for i in 0..<n.safeLen:
+    if mentions(n[i], s): return true
+  result = false
+
+proc markFreshDeref(prev, asgn: PNode) =
+  ## `var x = construct(); x[] = y`: only the local `x` points to the object
+  ## and `y` does not mention `x`, so `y` can neither alias nor read `x[]`.
+  if prev.kind notin {nkVarSection, nkLetSection} or prev.len == 0: return
+  let it = prev[^1]
+  let le = asgn[0]
+  if it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
+      le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
+      le[0].sym == it[0].sym and
+      {sfGlobal, sfThread} * it[0].sym.flags == {} and
+      isFreshAlloc(it[2]) and not mentions(asgn[1], it[0].sym):
+    le.flags.incl nfFreshDeref
+
 template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
                            tmpFlags = {sfSingleUsedTemp}) =
   template maybeVoid(child, s): untyped =
@@ -865,7 +904,9 @@ template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
     if n.len == 0: return n
     result = copyNode(n)
     for i in 0..<n.len-1:
+      if i > 0: c.prevStmt = n[i-1]
       result.add p(n[i], c, s, normal)
+    if n.len > 1 and isEmptyType(n[^1].typ): c.prevStmt = n[^2]
     result.add maybeVoid(n[^1], s)
 
   of nkCaseStmt:
@@ -1116,6 +1157,9 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
 
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
        inConstr = ConstrField()): PNode =
+  # only a statement directly in a statement list has a previous statement:
+  let prevStmt = c.prevStmt
+  c.prevStmt = nil
   if n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv} and n.len == 2 and
       checkOwnedClosure(c, n):
     return p(n[1], c, s, mode, tmpFlags, inReturn, inConstr)
@@ -1380,6 +1424,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
           v.add itCopy
           result.add v
     of nkAsgn, nkFastAsgn, nkSinkAsgn:
+      if prevStmt != nil: markFreshDeref(prevStmt, n)
       if hasDestructor(c, n[0].typ) and n[1].kind notin {nkProcDef, nkDo, nkLambda}:
         if n[0].kind in {nkDotExpr, nkCheckedFieldExpr}:
           cycleCheck(n, c)

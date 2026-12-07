@@ -352,7 +352,7 @@ type
                 # ordinary 1-element collection (e.g. a seq value that happens to
                 # carry an array type), so it must survive copies + serialization.
     nfFreshDeref # `x[]` where `x` is a local that points to a fresh allocation
-                 # which nothing else can reach (set by `sempass2`)
+                 # which nothing else can reach (set by `injectdestructors`)
 
   TNodeFlags* = set[TNodeFlag]
   TTypeFlag* = enum   # keep below 32 for efficiency reasons (now: 48)
