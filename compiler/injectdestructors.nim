@@ -96,7 +96,8 @@ proc getTemp(c: var Con; s: var Scope; typ: PType; info: TLineInfo; needsInit: b
 proc nestedScope(parent: var Scope; body: PNode): Scope =
   Scope(vars: @[], locals: @[], wasMoved: @[], final: @[], body: body, needsTry: false, parent: addr(parent))
 
-proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false): PNode
+proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
+       inConstr = false): PNode
 
 type
   MoveOrCopyFlag = enum
@@ -578,7 +579,10 @@ proc isCapturedVar(n: PNode): bool =
   if root != nil: result = root.name.s[0] == ':'
   else: result = false
 
-proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
+proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = false): PNode =
+  ## `(tmp = =dup(n); tmp)`. With `inConstr` the value is a field of a
+  ## constructor that takes over the result of `=dup(n)` directly: the
+  ## temporary would be a full sized copy on the stack (bug #26867).
   let nTyp = n.typ.skipTypes(tyUserTypeClasses)
   if not hasDestructorOrAsgn(c, nTyp):
     # Non-managed (plain-old-data) type: no ownership transfer is needed.
@@ -589,10 +593,12 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
       localError(c.graph.config, n.info, "cannot create an implicit openArray copy to be passed to a sink parameter")
     return p(n, c, s, normal)
   result = newNodeIT(nkStmtListExpr, n.info, n.typ)
-  let tmp = c.getTemp(s, nTyp, n.info, needsInit = false)
   let typ = nTyp.skipTypes({tyGenericInst, tyAlias, tySink})
   let op = getAttachedOp(c.graph, typ, attachedDup)
-  if op != nil and tfHasOwned notin typ.flags and not vmManagesItself(c, op, typ):
+  let useDup = op != nil and tfHasOwned notin typ.flags and not vmManagesItself(c, op, typ)
+  let tmp = if useDup and inConstr: nil
+            else: c.getTemp(s, nTyp, n.info, needsInit = false)
+  if useDup:
     if sfError in op.flags:
       c.checkForErrorPragma(nTyp, n, "=dup")
     else:
@@ -606,10 +612,10 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
           newSymNode(op),
           src)
     c.finishCopy(newCall, n, {}, isFromSink = true)
-    result.add newTreeI(nkFastAsgn,
-        src.info, tmp,
-        newCall
-    )
+    if tmp == nil:
+      result = newCall
+    else:
+      result.add newTreeI(nkFastAsgn, src.info, tmp, newCall)
   else:
     result.add c.genWasMoved(tmp)
     var m = c.genCopy(tmp, n, {})
@@ -625,7 +631,7 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true): PNode =
       ("cannot move '$1', passing '$1' to a sink parameter introduces an implicit copy") % $n)
   # Since we know somebody will take over the produced copy, there is
   # no need to destroy it.
-  result.add tmp
+  if tmp != nil: result.add tmp
 
 proc moveInPlace(n: PNode; afterConstr: var seq[PNode]): PNode =
   ## `destructiveMoveVar` produces `(let blitTmp = x; wasMoved(x); blitTmp)`.
@@ -641,22 +647,6 @@ proc moveInPlace(n: PNode; afterConstr: var seq[PNode]): PNode =
       if n[i].kind notin nkCallKinds: return
     for i in 1..<n.len-1: afterConstr.add n[i]
     result = n[0][0][2]
-
-proc dupInPlace(c: var Con; s: var Scope; n: PNode): PNode =
-  ## `passCopyToSink` produces `(tmp = =dup(x); tmp)`. A constructor field
-  ## takes over the result of `=dup(x)` directly: the temporary would be a
-  ## full sized copy on the stack (bug #26867).
-  result = n
-  if n.kind == nkStmtListExpr and n.len == 2 and n[0].kind == nkFastAsgn and
-      n[1].kind == nkSym and n[1].sym.kind == skTemp and
-      n[0][0].kind == nkSym and n[0][0].sym == n[1].sym and
-      n[0][1].kind == nkCall and n[0][1][0].kind == nkSym:
-    let t = n[1].typ.skipTypes({tyGenericInst, tyAlias, tySink})
-    if getAttachedOp(c.graph, t, attachedDup) == n[0][1][0].sym:
-      let i = find(s.vars, n[1].sym)
-      if i >= 0:
-        s.vars.delete i
-        result = n[0][1]
 
 proc isDangerousSeq(t: PType): bool {.inline.} =
   let t = t.skipTypes(abstractInst)
@@ -1118,10 +1108,11 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     "can be part of a cycle" &
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
-proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false): PNode =
+proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
+       inConstr = false): PNode =
   if n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv} and n.len == 2 and
       checkOwnedClosure(c, n):
-    return p(n[1], c, s, mode, tmpFlags, inReturn)
+    return p(n[1], c, s, mode, tmpFlags, inReturn, inConstr)
   if n.kind in {nkBlockExpr, nkIfExpr, nkCaseStmt, nkTryStmt} and not isEmptyType(n.typ):
     # Like Nimony's xelim: a single destination for the whole construct that
     # every branch assigns to directly. A temporary per branch would be copied
@@ -1151,7 +1142,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       # const sequences are not mutable and so we need to pass a copy to the
       # sink parameter (bug #11524). Note that the string implementation is
       # different and can deal with 'const string sunk into var'.
-      result = passCopyToSink(n, c, s)
+      result = passCopyToSink(n, c, s, inConstr = inConstr)
     elif n.kind in {nkBracket, nkObjConstr, nkTupleConstr, nkClosure, nkNilLit} +
          nkCallKinds + nkLiterals:
       result = p(n, c, s, consumed)
@@ -1182,7 +1173,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       result = p(n, c, s, normal)
     else:
       # copy objects that are not temporary but passed to a 'sink' parameter
-      result = passCopyToSink(n, c, s)
+      result = passCopyToSink(n, c, s, inConstr = inConstr)
   else:
     case n.kind
     of nkBracket, nkTupleConstr, nkClosure, nkCurly:
@@ -1225,7 +1216,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
             # don't sink fields with openarray types
             result[i][1] = p(n[i][1], c, s, normal)
           else:
-            result[i][1] = dupInPlace(c, s, p(n[i][1], c, s, m))
+            result[i][1] = p(n[i][1], c, s, m, inConstr = true)
             if isRefConstr and mode != normal:
               result[i][1] = moveInPlace(result[i][1], afterConstr)
         else:
