@@ -324,6 +324,45 @@ proc initVar(a: PEffects, n: PNode; volatileCheck: bool) =
       ]#
       n.flags.incl nfFirstWrite
 
+proc isFreshAlloc(n: PNode): bool =
+  ## `n` evaluates to a pointer to a new heap block: a `ref` constructor or
+  ## `new(T)`.
+  case n.kind
+  of nkObjConstr:
+    result = n.typ != nil and n.typ.skipTypes(abstractInst).kind == tyRef
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = isFreshAlloc(n[1])
+  of nkCallKinds:
+    result = false
+    if n.len <= 2 and n[0].kind == nkSym and n.typ != nil and
+        n.typ.skipTypes(abstractInst).kind == tyRef:
+      var fn = n[0].sym
+      if fn.instantiatedFrom != nil: fn = fn.instantiatedFrom
+      result = fn.name.s == "new" and fn.owner != nil and
+        fn.owner.kind == skModule and sfSystemModule in fn.owner.flags
+  else:
+    result = false
+
+proc mentions(n: PNode; s: PSym): bool =
+  if n.kind == nkSym: return n.sym == s
+  for i in 0..<n.safeLen:
+    if mentions(n[i], s): return true
+  result = false
+
+proc markFreshDeref(def, asgn: PNode) =
+  ## `var x = construct(); x[] = y`: only the local `x` points to the object
+  ## and `y` does not mention `x`, so `y` can neither alias nor read `x[]`.
+  if def.kind notin {nkVarSection, nkLetSection} or def.len == 0 or
+      asgn.kind notin {nkAsgn, nkFastAsgn, nkSinkAsgn}: return
+  let it = def[^1]
+  let le = asgn[0]
+  if it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
+      le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
+      le[0].sym == it[0].sym and it[0].sym.kind in {skVar, skLet} and
+      {sfGlobal, sfThread} * it[0].sym.flags == {} and
+      isFreshAlloc(it[2]) and not mentions(asgn[1], it[0].sym):
+    le.flags.incl nfFreshDeref
+
 proc initVarViaNew(a: PEffects, n: PNode) =
   let n = skipHiddenDeref(n)
   if n.kind != nkSym: return
@@ -1804,6 +1843,10 @@ proc track(tracked: PEffects, n: PNode) =
     inc tracked.leftPartOfAsgn
   of nkError:
     localError(tracked.config, n.info, errorToString(tracked.config, n))
+  of nkStmtList, nkStmtListExpr:
+    for i in 0..<n.len:
+      if i > 0: markFreshDeref(n[i-1], n[i])
+      track(tracked, n[i])
   else:
     for i in 0..<n.safeLen: track(tracked, n[i])
 

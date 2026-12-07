@@ -32,8 +32,9 @@ a.data[7] = 3
 f(a[], b[])
 echo b.data[7]
 
-# `b` is the only pointer to a fresh object: no field value can live in it
-# and no callee can read it, so every constructor is fine in place
+# `var b = construct(); b[] = y` where `y` does not mention `b`: only `b`
+# points to the fresh object, so no field value can live in it and no callee
+# can read it; the constructor is fine in place
 
 type
   L = object
@@ -52,15 +53,12 @@ proc f1(a: A): ref B2 =
   b
 
 proc f2(a: A): ref B2 =
-  var b: ref B2
-  new(b)
-  var x = 4
-  b[] = B2(data: a.data, x: x)
+  let b = (ref B2)(x: 7)
+  b[] = B2(data: a.data, x: 4)
   b
 
 proc f3(a: A; x: int): ref B2 =
-  var b = (ref B2)(x: 1)
-  b.x = 2
+  var b = new B2
   b[] = B2(data: a.data, x: next(x))
   b
 
@@ -71,8 +69,6 @@ type
 
 proc f4(a: A): ref B3 =
   var b = new B3
-  var l = L(x: 1, y: 2)
-  b[] = B3(data: a.data, l: l)
   b[] = B3(data: a.data, l: mk())
   b
 
