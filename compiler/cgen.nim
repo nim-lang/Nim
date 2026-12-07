@@ -1121,10 +1121,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # merge stage keeps exactly one (like consts / TNimType / the NimDT
     # discriminator tables / the threadvar path). This covers no-initializer
     # globals too — they collide just the same. A module-level global has a
-    # single claimant → its sole emitter is the owner merge keeps. An
-    # `{.exportc, dynlib.}` global (`ExportLibVar`) takes this path too: as raw
-    # text its definition would be repeated in every extra C part of a split
-    # module (#26891).
+    # single claimant → its sole emitter is the owner merge keeps.
     let cname = stripCnifMarks(s.loc.snippet)
     if sfCodegenDecl in s.flags:
       res.addDeclWithVisibility(Extern):
