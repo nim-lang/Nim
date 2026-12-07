@@ -875,3 +875,21 @@ type
 proc hid_open*(vendor_id: cushort; product_id: cushort;
     serial_number: cstring): ptr HidDevice {.
     importc: "hid_open", dynlib: hidapi.}
+
+# bug #26694: a comment line inside a list or a condition must not change the
+# indentation of the lines after it
+
+proc classify(p: string): string =
+  if p.anyOf([".aws", "aws.json", "aws.yml", "aws.yaml", "credential", ".ssh", "id_rsa",
+              "id_ed25519", ".npmrc",
+              # keys for paid APIs
+              "anthropic", "openai"]):
+    return "creds"
+  return "other"
+
+proc check(a, b: bool): string =
+  if a and
+      # a comment line inside the condition
+      b:
+    return "both"
+  return "not both"
