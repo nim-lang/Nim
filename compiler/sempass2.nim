@@ -80,11 +80,6 @@ type
     init: seq[int] # list of initialized variables
     written: seq[int] # locals written on *some* path so far; unlike `init`
                       # this is the union of the branches at a merge
-    escaped: seq[int] # local refs that on *some* path so far may point to
-                      # something else than a fresh allocation that nothing
-                      # else points to; see `nfFreshDeref`
-    freshDerefs: seq[PNode] # the `x[]` nodes marked with `nfFreshDeref`
-    noEscape: PNode # an occurrence of a local ref that does not let it escape
     scopes: Table[int, int] # maps var-id to its scope (see also `currentBlock`).
     guards: TModel # nested guards
     locked: seq[PNode] # locked locations
@@ -328,85 +323,6 @@ proc initVar(a: PEffects, n: PNode; volatileCheck: bool) =
       the assignment is done in the same logical block as `x` was declared in.
       ]#
       n.flags.incl nfFirstWrite
-
-proc isLocalRef(a: PEffects; s: PSym): bool =
-  s.kind in {skVar, skLet, skTemp} and {sfGlobal, sfThread} * s.flags == {} and
-    s.owner == a.owner and s.typ != nil and
-    s.typ.skipTypes(abstractInst).kind == tyRef
-
-proc escapes(a: PEffects; n: PNode) =
-  ## `n` is a use of a location rooted in a local ref `x` that copies `x`
-  ## or takes an address of (a part of) the object `x` points to: from now
-  ## on `x[]` is not known to be unaliased anymore.
-  var n = n
-  while true:
-    case n.kind
-    of nkSym:
-      if isLocalRef(a, n.sym) and n.sym.id notin a.escaped:
-        a.escaped.add n.sym.id
-      return
-    of nkDotExpr, nkCheckedFieldExpr, nkBracketExpr, nkHiddenDeref, nkDerefExpr,
-       nkObjUpConv, nkObjDownConv, nkHiddenAddr, nkAddr:
-      n = n[0]
-    of nkHiddenStdConv, nkHiddenSubConv, nkConv, nkCast:
-      n = n[1]
-    else:
-      return
-
-proc isFreshAlloc(n: PNode): bool =
-  ## `n` evaluates to a pointer to a new heap block: a `ref` constructor or
-  ## `new(T)`.
-  case n.kind
-  of nkObjConstr:
-    result = n.typ != nil and n.typ.skipTypes(abstractInst).kind == tyRef
-  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
-    result = isFreshAlloc(n[1])
-  of nkCallKinds:
-    result = false
-    if n.len <= 2 and n[0].kind == nkSym and n.typ != nil and
-        n.typ.skipTypes(abstractInst).kind == tyRef:
-      var fn = n[0].sym
-      if fn.instantiatedFrom != nil: fn = fn.instantiatedFrom
-      result = fn.name.s == "new" and fn.owner != nil and
-        fn.owner.kind == skModule and sfSystemModule in fn.owner.flags
-  else:
-    result = false
-
-proc defLocalRef(a: PEffects; le, ri: PNode) =
-  ## `le = ri` where `le` is a local ref: it then points to a fresh allocation
-  ## if `ri` is one; otherwise it can alias anything.
-  if le.kind == nkSym and isLocalRef(a, le.sym) and ri.kind != nkEmpty and
-      not isFreshAlloc(ri):
-    escapes(a, le)
-
-template noEscapeFor(a: PEffects; n: PNode) =
-  ## `n`, tracked next, is not a use that lets a local ref escape
-  a.noEscape = n
-
-proc mayEscape(a: PEffects; n: PNode): bool {.inline.} =
-  result = n != a.noEscape
-  if not result: a.noEscape = nil
-
-proc markFreshDeref(a: PEffects; asgn: PNode) =
-  ## `x[] = Obj(...)`: if no path so far lets the local `x` point to anything
-  ## but a fresh allocation nothing else points to, the object cannot alias a
-  ## field value and no callee can read it.
-  let le = asgn[0]
-  if le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
-      isLocalRef(a, le[0].sym) and le[0].sym.id notin a.escaped and
-      asgn[1].kind == nkObjConstr:
-    le.flags.incl nfFreshDeref
-    a.freshDerefs.add le
-
-proc recheckFreshDerefs(a: PEffects; oldEscaped, oldFresh: int) =
-  ## At the end of a loop: a local that escapes in the loop body escapes
-  ## before the next iteration's `x[] = Obj(...)` too.
-  for i in oldFresh..<a.freshDerefs.len:
-    let le = a.freshDerefs[i]
-    for j in oldEscaped..<a.escaped.len:
-      if a.escaped[j] == le[0].sym.id:
-        le.flags.excl nfFreshDeref
-        break
 
 proc initVarViaNew(a: PEffects, n: PNode) =
   let n = skipHiddenDeref(n)
@@ -1457,9 +1373,6 @@ proc trackCall(tracked: PEffects; n: PNode) =
   ):
     # tracked after out analysis
     for i in 0..<n.safeLen:
-      if i == 1 and a.kind == nkSym and a.sym.magic in {mNew, mNewFinalize}:
-        # `new(x)` lets `x` point to a fresh allocation
-        noEscapeFor(tracked, n[1])
       track(tracked, n[i])
 
 type
@@ -1548,7 +1461,6 @@ proc trackInnerProc(tracked: PEffects, n: PNode) =
     let s = n.sym
     if s.kind == skParam and s.owner == tracked.owner:
       tracked.escapingParams.incl s.id
-    escapes(tracked, n)
   of nkNone..pred(nkSym), succ(nkSym)..nkNilLit:
     discard
   of nkProcDef, nkConverterDef, nkMethodDef, nkIteratorDef, nkLambda, nkFuncDef, nkDo:
@@ -1577,13 +1489,11 @@ proc track(tracked: PEffects, n: PNode) =
     discard "typeof() never evaluates its operand; not a definite-assignment use"
   of nkSym:
     useVar(tracked, n)
-    if mayEscape(tracked, n): escapes(tracked, n)
     if n.sym.typ != nil and tfHasAsgn in n.sym.typ.flags:
       tracked.owner.incl sfInjectDestructors
       # bug #15038: ensure consistency
       if n.typ == nil or (not hasDestructor(n.typ) and sameType(n.typ, n.sym.typ)): n.typ = n.sym.typ
   of nkHiddenAddr, nkAddr:
-    if mayEscape(tracked, n): escapes(tracked, n[0])
     if n[0].kind == nkSym and isLocalSym(tracked, n[0].sym) and
           n.typ.kind notin {tyVar, tyLent}:
       useVarNoInitCheck(tracked, n[0], n[0].sym)
@@ -1624,20 +1534,13 @@ proc track(tracked: PEffects, n: PNode) =
     track(tracked, n[0])
     if tracked.config.hasWarn(warnProveField) or strictCaseObjects in tracked.c.features:
       checkFieldAccess(tracked.guards, n, tracked.config, strictCaseObjects in tracked.c.features)
-  of nkHiddenDeref, nkDerefExpr:
-    # reading or writing through `x` does not copy `x`
-    if n[0].kind == nkSym: noEscapeFor(tracked, n[0])
-    track(tracked, n[0])
   of nkTryStmt: trackTryStmt(tracked, n)
   of nkPragma: trackPragmaStmt(tracked, n)
   of nkAsgn, nkFastAsgn, nkSinkAsgn:
     track(tracked, n[1])
-    markFreshDeref(tracked, n)
     initVar(tracked, n[0], volatileCheck=true)
     invalidateFacts(tracked.guards, n[0])
     inc tracked.leftPartOfAsgn
-    defLocalRef(tracked, n[0], n[1])
-    if n[0].kind == nkSym: noEscapeFor(tracked, n[0])
     track(tracked, n[0])
     dec tracked.leftPartOfAsgn
     addAsgnFact(tracked.guards, n[0], n[1])
@@ -1667,7 +1570,6 @@ proc track(tracked: PEffects, n: PNode) =
         for i in 0..<child.len-2:
           let a = skipPragmaExpr(child[i])
           varDecl(tracked, a)
-          defLocalRef(tracked, a, last)
           if last.kind != nkEmpty:
             initVar(tracked, a, volatileCheck=false)
             addAsgnFact(tracked.guards, a, last)
@@ -1678,7 +1580,6 @@ proc track(tracked: PEffects, n: PNode) =
             child[i].kind == nkSym and child[i].sym.name.id == ord(wUnderscore):
             continue
           varDecl(tracked, child[i])
-          escapes(tracked, child[i])
           if last.kind != nkEmpty:
             initVar(tracked, child[i], volatileCheck=false)
           if last.kind in {nkPar, nkTupleConstr}:
@@ -1701,8 +1602,6 @@ proc track(tracked: PEffects, n: PNode) =
   of nkIfStmt, nkIfExpr: trackIf(tracked, n)
   of nkBlockStmt, nkBlockExpr: trackBlock(tracked, n[1], n.typ)
   of nkWhileStmt:
-    let oldEscaped = tracked.escaped.len
-    let oldFresh = tracked.freshDerefs.len
     # 'while true' loop?
     inc tracked.currentBlock
     if isTrue(n[0]):
@@ -1716,12 +1615,9 @@ proc track(tracked: PEffects, n: PNode) =
       track(tracked, n[1])
       setLen(tracked.init, oldState)
       setLen(tracked.guards.s, oldFacts)
-    recheckFreshDerefs(tracked, oldEscaped, oldFresh)
     dec tracked.currentBlock
   of nkForStmt, nkParForStmt:
     # we are very conservative here and assume the loop is never executed:
-    let oldEscaped = tracked.escaped.len
-    let oldFresh = tracked.freshDerefs.len
     inc tracked.currentBlock
     let oldState = tracked.init.len
 
@@ -1764,7 +1660,6 @@ proc track(tracked: PEffects, n: PNode) =
     track(tracked, loopBody)
     setLen(tracked.init, oldState)
     setLen(tracked.guards.s, oldFacts)
-    recheckFreshDerefs(tracked, oldEscaped, oldFresh)
     dec tracked.currentBlock
 
   of nkObjConstr:
