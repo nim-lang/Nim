@@ -2,7 +2,6 @@ discard """
   matrix: "--mm:orc --reportLargeStackObjects:100000 --warningAsError:LargeStackObject; --mm:orc -d:release --reportLargeStackObjects:100000 --warningAsError:LargeStackObject; --mm:arc -d:useMalloc --reportLargeStackObjects:100000 --warningAsError:LargeStackObject"
   output: '''
 3 @[1, 2]
-3
 ok
 '''
 """
@@ -27,27 +26,6 @@ echo w.a.data[5], " ", w.a.s
 # moving a `sink` parameter into a `ref` constructor; `exportc` generates the
 # proc without a caller, which would need a 16 MiB argument
 proc wrap(x: sink Big): ref W {.exportc: "wrap26867".} = (ref W)(a: x)
-
-# `=destroy(b)` before the construction cannot free `a`
-
-type
-  A = object
-    data: array[16 * 1024 * 1024, byte]
-  B = object
-    data: array[16 * 1024 * 1024, byte]
-    s: seq[int]
-
-proc f(a: A, b: var B) =
-  b = B(data: a.data)
-
-let
-  a = new A
-  b = new B
-a.data[9] = 3
-b.s = @[7]
-f(a[], b[])
-doAssert b.s.len == 0
-echo b.data[9]
 
 # the value lives in memory that `=destroy(dest)` frees: it must be read first
 

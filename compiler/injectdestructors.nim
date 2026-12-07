@@ -19,7 +19,7 @@ import
   lineinfos, parampatterns, sighashes, liftdestructors, optimizer,
   varpartitions, aliasanalysis, dfa, wordrecg
 
-from aliases import isInertValue, isPartOf, TAnalysisResult
+from aliases import isInertValue
 
 import std/[strtabs, tables, strutils, intsets]
 
@@ -330,56 +330,12 @@ proc deepAliases(dest, ri: PNode): bool =
   else:
     return aliases(dest, ri) != no
 
-proc collectOwnedTypes(c: var Con; t: PType; owned: var seq[PType]; marker: var IntSet): bool
-
-proc collectOwnedTypes(c: var Con; n: PNode; owned: var seq[PType]; marker: var IntSet): bool =
-  case n.kind
-  of nkSym:
-    result = collectOwnedTypes(c, n.sym.typ, owned, marker)
-  of nkRecList, nkRecCase, nkOfBranch, nkElse:
-    result = true
-    for it in n:
-      if not collectOwnedTypes(c, it, owned, marker): return false
-  else:
-    result = true
-
-proc collectOwnedTypes(c: var Con; t: PType; owned: var seq[PType]; marker: var IntSet): bool =
-  ## Collects the types of the heap blocks that `=destroy` of a `t` frees.
-  ## Returns false if that cannot be known: a ref (subtypes), a closure or a
-  ## user defined `=destroy` can free anything.
-  let t = t.skipTypes({tyGenericInst, tyAlias, tySink, tyDistinct})
-  if containsOrIncl(marker, t.id): return true
-  let op = getAttachedOp(c.graph, t, attachedDestructor)
-  if op != nil and sfOverridden in op.flags: return false
-  case t.kind
-  of tyRef, tyProc, tyOwned, tyGenericParam, tyTypeDesc, tyUntyped, tyTyped,
-     tyAnything, tyError:
-    result = t.kind == tyProc and t.callConv != ccClosure
-  of tyObject:
-    if t.baseClass != nil and
-        not collectOwnedTypes(c, t.baseClass, owned, marker): return false
-    result = t.n == nil or collectOwnedTypes(c, t.n, owned, marker)
-  of tyTuple:
-    result = true
-    for it in t.kids:
-      if not collectOwnedTypes(c, it, owned, marker): return false
-  of tyArray:
-    result = collectOwnedTypes(c, t.elementType, owned, marker)
-  of tySequence:
-    owned.add t.elementType
-    result = collectOwnedTypes(c, t.elementType, owned, marker)
-  else:
-    # strings own chars only, ptr and plain values own nothing
-    result = true
-
 proc readRoot(n: PNode): PNode =
-  ## The location that `n` reads if `n` is a plain read that cannot raise:
-  ## fields and constant array indexes of a symbol, or of `p[]` for a `var`
-  ## parameter `p`. nil otherwise.
+  ## The symbol that `n` reads if `n` is a plain read that cannot raise:
+  ## fields and constant array indexes of a symbol. nil otherwise.
   case n.kind
   of nkSym:
-    result = if n.sym.kind in {skVar, skLet, skParam, skResult, skTemp, skForVar}: n
-             else: nil
+    result = n
   of nkDotExpr:
     result = readRoot(n[0])
   of nkBracketExpr:
@@ -390,30 +346,19 @@ proc readRoot(n: PNode): PNode =
       result = nil
   of nkHiddenStdConv, nkHiddenSubConv:
     result = readRoot(n[1])
-  of nkHiddenDeref:
-    result = if n[0].kind == nkSym and n[0].sym.kind == skParam: n else: nil
   else:
     result = nil
 
-proc readableAfterDestroy(c: var Con; dest, value: PNode): bool =
+proc readableAfterDestroy(c: Con; value: PNode): bool =
   ## Whether `value` can still be evaluated after `=destroy(dest)`, in the
-  ## constructor of `dest = T(f: value)`: it is a plain read of a plain value
-  ## and `=destroy(dest)` cannot free the location that it reads. The in place
-  ## construction reads it before it writes `dest` if they overlap (bug #26867).
+  ## constructor of `dest = T(f: value)`: it is a plain read of a local
+  ## without hooks. A local lives on the stack, `=destroy(dest)` cannot free
+  ## it. The in place construction reads it before it writes `dest` if they
+  ## overlap (bug #26867).
   if value.typ == nil or hasDestructor(c, value.typ): return false
   let root = readRoot(value)
-  if root == nil: return false
-  if root.kind == nkSym and root.sym.kind in {skVar, skLet, skTemp} and
-      sfGlobal notin root.sym.flags:
-    # a local is on the stack, not in a heap block owned by `dest`
-    return true
-  var owned: seq[PType] = @[]
-  var marker = initIntSet()
-  if not collectOwnedTypes(c, dest.typ, owned, marker): return false
-  let rootType = root.typ.skipTypes(abstractInst + {tyVar, tyLent})
-  result = true
-  for t in owned:
-    if isPartOf(rootType, t) != arNo: return false
+  result = root != nil and root.sym.kind in {skVar, skLet, skTemp} and
+    root.sym.owner == c.owner and {sfGlobal, sfThread} * root.sym.flags == {}
 
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
@@ -441,7 +386,7 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
         # an inert value like `default(T)` is constructed in place: a
         # temporary for a huge field overflows the stack (bug #26707)
         if it.kind == nkExprColonExpr and not isInertValue(it[1]) and
-            not readableAfterDestroy(c, dest, it[1]):
+            not readableAfterDestroy(c, it[1]):
           let tmp = c.getTemp(s, it[1].typ, it[1].info, needsInit = false)
           result.add newTree(nkFastAsgn, tmp, it[1])
           let field = shallowCopy(it)
