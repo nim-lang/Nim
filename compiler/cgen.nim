@@ -1913,6 +1913,7 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
 
   # `=destroy(result)` to run when the body raises, see `resultDestructorCpp`:
   var resultCleanup: PNode = nil
+  var cleanedResult: PSym = nil
   if sfPure notin prc.flags and prc.typ.returnType != nil:
     if resultPos >= prc.ast.len:
       internalError(m.config, prc.info, "proc has no result symbol")
@@ -1929,6 +1930,7 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
         assignLocalVar(p, resNode)
         assert(res.loc.snippet != "")
         resultCleanup = resultDestructorCpp(p, prc, res, procBody)
+        if resultCleanup != nil: cleanedResult = res
         let paths = allPathsAsgnResult(p, procBody)
         if p.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc} and
             paths == InitSkippable and resultCleanup == nil:
@@ -2013,6 +2015,10 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
     p.s(cpsStmts).addLineEndIndent(" catch (...) {")
     genRestoreFrameAfterException(p)
     genStmts(p, resultCleanup)
+    # bug #26864: with NRVO plus g++'s return slot optimization for
+    # `dest = call()`, `result` can be the caller's `dest`, which the caller
+    # destroys again. Leave it in the moved-from state so that is a no-op.
+    resetLoc(p, cleanedResult.locImpl)
     p.s(cpsStmts).addLineEnd("throw;")
     p.s(cpsStmts).addLineEndDedent("}")
   icProfStop(tGenBody)
