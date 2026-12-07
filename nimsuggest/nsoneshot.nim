@@ -56,6 +56,8 @@ var
   gNsModules: HashSet[string] # the project's modules, as `nim ns` reported them
   gNsIncluders: Table[string, string] # included file -> the module including it
   gParallelBuild = "" # `--parallelBuild`'s value, passed on to `nim ns`
+  gProjectsRead = false # the project files were taken from the command line;
+                        # it is processed again for each project's config
 
 proc myLog(s: string) =
   if gLogging: log(s)
@@ -724,7 +726,7 @@ proc processCmdLine(pass: TCmdLinePass, cmd: string; conf: ConfigRef) =
         gParallelBuild = p.val
       else: processSwitch(pass, p, conf)
     of cmdArgument:
-      if pass == passCmd1:
+      if pass == passCmd1 and not gProjectsRead:
         let a = unixToNativePath(p.key)
         var project = a
         if dirExists(a) and not fileExists(a.addFileExt("nim")):
@@ -907,6 +909,111 @@ proc answer(graph: ModuleGraph; cmd: IdeCmd; file: string; fileIndex: FileIndex;
   else:
     discard
 
+proc collectErrors(graph: ModuleGraph) =
+  ## Every message is kept in `graph.suggestErrors`, which `chk` reports.
+  graph.config.setErrorMaxHighMaybe
+  graph.config.structuredErrorHook = proc (conf: ConfigRef; info: TLineInfo; msg: string; sev: Severity) =
+    let suggest = Suggest(section: ideChk, filePath: toFullPath(conf, info),
+      line: toLinenumber(info), column: toColumn(info), doc: msg, forth: $sev)
+    graph.suggestErrors.mgetOrPut(info.fileIndex, @[]).add suggest
+
+proc loadProject(self: NimProg; cache: IdentCache; conf: ConfigRef;
+                 project, main, preCache: string; configChanged: var bool): ModuleGraph =
+  ## A module graph for `project`, with its config loaded into `conf`, whose
+  ## command line is processed already. `configChanged` tells whether the
+  ## config changed since `nim ns` precompiled it.
+  conf.setFromProjectName(project)
+  if project != main:
+    conf.nimcacheDir = AbsoluteDir preCache
+  let preReport = preCache / nsReportName(project)
+  configChanged = false
+  if fileExists(preReport):
+    for line in readFile(preReport).splitLines:
+      if line.startsWith("icconfig:") and line.len > "icconfig:".len:
+        let config = line.substr("icconfig:".len)
+        configChanged = sourcesChanged(config)
+        if not configChanged: conf.icPreparsedConfig = config
+  conf.writelnHook = proc (msg: string) = discard
+  conf.prefixDir = conf.getPrefixDir()
+  result = newModuleGraph(cache, conf)
+  if not self.loadConfigsAndProcessCmdLine(cache, conf, result): quit 1
+  if project != main:
+    # Whatever nimcache its config names, `nim ns` was told the main one.
+    conf.nimcacheDir = AbsoluteDir preCache
+  if conf.selectedGC == gcUnselected and
+      conf.backend != backendJs and optWasNimscript notin conf.globalOptions:
+    initOrcDefines(conf)
+  conf.ideImportsFromNif = true
+  conf.ideNsNifs = true
+  conf.setCmd(cmdM)
+  conf.ideActive = true
+  defineSymbol(conf.symbols, $conf.backend)
+  setPipeLinePass(result, SemPass)
+  wantMainModule(conf)
+  if not fileExists(conf.projectFull):
+    quit "cannot find file: " & conf.projectFull.string
+  add(conf.searchPaths, conf.libpath)
+  gProject = project
+
+proc hasFailures(report: string): bool =
+  ## Whether a module `nim ns` read for the project of `report` failed to
+  ## build: a project whose every module built has no errors to report.
+  result = false
+  for line in readFile(report).splitLines:
+    if line.startsWith("icfailed:"): return true
+
+proc chkOtherProjects(self: NimProg; graph: ModuleGraph; q: Query; main: string) =
+  ## `chk` reports the errors of every project, not only of the one answering
+  ## it (`graph`'s), since a client replaces all its diagnostics with the
+  ## result. Stale projects are built again first. Each project with a failed
+  ## module is compiled in a module graph of its own, with its config, one after
+  ## the other; the queried file, with its unsaved changes, when the project
+  ## reaches it. The errors not reported yet are reported.
+  type ErrorKey = (string, int, int, string, string)
+  proc key(s: Suggest): ErrorKey = (s.filePath, s.line, s.column, s.doc, s.forth)
+  var seen = initHashSet[ErrorKey]()
+  for sug in graph.suggestErrorsIter: seen.incl sug.key
+  let answering = gProject
+  let file =
+    if q.file.len == 0: ""
+    else:
+      try: canonicalizePath(graph.config, AbsoluteFile q.file).string
+      except OSError: ""
+  for project in gProjects:
+    if project == answering: continue
+    let report = gCacheDir / nsReportName(project)
+    if isStale(report): runNimNs(gCacheDir, project, nsRoots(report))
+    if not hasFailures(report): continue
+    let conf = newConfigRef()
+    conf.suggestVersion = 4
+    self.initDefinesProg(conf, "nimsuggest")
+    self.processCmdLineAndProjectPath(conf)
+    conf.ideActive = true
+    var configChanged = false
+    let other = self.loadProject(newIdentCache(), conf, project, main, gCacheDir,
+      configChanged)
+    gNsModules.clear()
+    gNsIncluders.clear()
+    useNsReport(other, readFile(report))
+    other.collectErrors()
+    conf.suggestionResultHook = proc (s: Suggest) = discard
+    conf.ideCmd = ideChk
+    conf.m.trackPos = TLineInfo(fileIndex: trackPosInvalidFileIdx)
+    let reached = file.len > 0 and reaches(report, file)
+    if reached:
+      msgs.setDirtyFile(conf, fileInfoIdx(conf, AbsoluteFile file), AbsoluteFile q.dirty)
+    benchmark "chk " & project:
+      gRoot = fileInfoIdx(conf, conf.projectFull)
+      other.compileRoot()
+      if reached:
+        let fileRoot = other.moduleOf(file)
+        if other.getModule(fileRoot) == nil:
+          gRoot = fileRoot
+          other.compileRoot()
+    for sug in other.sortedErrors:
+      if not seen.containsOrIncl(sug.key):
+        suggestResult(graph.config, sug)
+
 proc oneShot*() =
   ## `nimsuggest2 --one-shot`: answers the command read from stdin and exits.
   ## Every module is loaded from the NIFs `nim ns` left in the nimcache, then
@@ -926,6 +1033,7 @@ proc oneShot*() =
   conf.suggestVersion = 4
   self.initDefinesProg(conf, "nimsuggest")
   self.processCmdLineAndProjectPath(conf)
+  gProjectsRead = true
   conf.ideActive = true
   if gProjects.len == 0:
     quit "nimsuggest2: no project file"
@@ -958,40 +1066,10 @@ proc oneShot*() =
     if other != main and not fileExists(preCache / nsReportName(other)):
       runNimNs(preCache, other, @[])
   let project = queryProject(conf, q, preCache)
-  if project != main:
-    conf.setFromProjectName(project)
-    conf.nimcacheDir = AbsoluteDir preCache
-  let preReport = preCache / nsReportName(project)
   var configChanged = false
-  if fileExists(preReport):
-    for line in readFile(preReport).splitLines:
-      if line.startsWith("icconfig:") and line.len > "icconfig:".len:
-        let config = line.substr("icconfig:".len)
-        configChanged = sourcesChanged(config)
-        if not configChanged: conf.icPreparsedConfig = config
-  conf.writelnHook = proc (msg: string) = discard
-  conf.prefixDir = conf.getPrefixDir()
-  let graph = newModuleGraph(cache, conf)
-  if not self.loadConfigsAndProcessCmdLine(cache, conf, graph): quit 1
-  if project != main:
-    # Whatever nimcache its config names, `nim ns` was told the main one.
-    conf.nimcacheDir = AbsoluteDir preCache
-  if conf.selectedGC == gcUnselected and
-      conf.backend != backendJs and optWasNimscript notin conf.globalOptions:
-    initOrcDefines(conf)
-  conf.ideImportsFromNif = true
-  conf.ideNsNifs = true
-  conf.setCmd(cmdM)
-  conf.ideActive = true
-  defineSymbol(conf.symbols, $conf.backend)
-  setPipeLinePass(graph, SemPass)
-  wantMainModule(conf)
-  if not fileExists(conf.projectFull):
-    quit "cannot find file: " & conf.projectFull.string
-  add(conf.searchPaths, conf.libpath)
+  let graph = self.loadProject(cache, conf, project, main, preCache, configChanged)
 
   let cacheDir = getNimcacheDir(conf).string
-  gProject = project
   gCacheDir = cacheDir
   if project == main:
     let moveTo = if cacheDir == cmdLineCache: "" else: cacheDir
@@ -1036,11 +1114,7 @@ proc oneShot*() =
       runNimNs(cacheDir, project, roots)
       useNsReport(graph, readFile(report))
 
-  conf.setErrorMaxHighMaybe
-  conf.structuredErrorHook = proc (conf: ConfigRef; info: TLineInfo; msg: string; sev: Severity) =
-    let suggest = Suggest(section: ideChk, filePath: toFullPath(conf, info),
-      line: toLinenumber(info), column: toColumn(info), doc: msg, forth: $sev)
-    graph.suggestErrors.mgetOrPut(info.fileIndex, @[]).add suggest
+  graph.collectErrors()
   conf.suggestionResultHook = proc (s: Suggest) = echo s
   gRoot = graph.queryRoot(q)
   if graph.answerFromNif(q): quit 0
@@ -1074,4 +1148,6 @@ proc oneShot*() =
       gRoot = fileRoot
       graph.compileRoot()
   graph.answer(q.cmd, q.file, fileIndex, q.line, q.col, q.tag)
+  if q.cmd == ideChk:
+    self.chkOtherProjects(graph, q, main)
   quit 0
