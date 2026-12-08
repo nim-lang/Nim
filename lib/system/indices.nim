@@ -58,10 +58,9 @@ template `[]=`*(s: string; i: int; val: char) = arrPut(s, i, val)
 
 # precise accessors so that in a generic body `s[i]` is not resolved to
 # a `[]` that takes the target type of a converter (bug #26839):
-template `[]`*[T](s: seq[T]; i: int): untyped = arrGet(s, i)
-template `[]=`*[T](s: seq[T]; i: int; val: T) = arrPut(s, i, val)
-template `[]`*[Idx, T](a: array[Idx, T]; i: int): untyped = arrGet(a, i)
-template `[]=`*[Idx, T](a: array[Idx, T]; i: int; val: T) = arrPut(a, i, val)
+when defined(nimHasPreciseArrGet):
+  proc `[]`*[T](s: seq[T]; i: int): T {.noSideEffect, magic: "ArrGet".}
+  proc `[]`*[Idx, T](a: array[Idx, T]; i: int): T {.noSideEffect, magic: "ArrGet".}
 
 template `^^`(s, i: untyped): untyped =
   (when i is BackwardsIndex: s.len - int(i) else: int(i))

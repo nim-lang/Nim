@@ -3290,8 +3290,15 @@ proc partialMatch*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   var marker = initIntSet()
   matchesAux(c, n, nOrig, m, marker)
 
+proc isCatchAllSubscript(m: TCandidate): bool =
+  ## the `[]`/`[]=` magics of `system` that accept every container: their
+  ## first parameter is a plain generic parameter. Precise ones like
+  ## `[]`(s: seq[T]; i: int) are matched normally (bug #26839).
+  result = m.magic in {mArrGet, mArrPut} and
+    (m.callee.len <= 1 or m.callee.firstParamType.kind == tyGenericParam)
+
 proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
-  if m.magic in {mArrGet, mArrPut}:
+  if isCatchAllSubscript(m):
     m.state = csMatch
     m.call = n
     # Note the following doesn't work as it would produce ambiguities.
