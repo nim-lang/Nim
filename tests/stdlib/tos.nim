@@ -665,16 +665,17 @@ block ospaths:
 block getTempDir:
   block TMPDIR:
     # TMPDIR env var is not used if either of these are defined.
-    when not (defined(tempDir) or defined(windows) or defined(android)):
+    when not (defined(tempDir) or defined(windows)):
+      let fallback = when defined(android): "/data/local/tmp/" else: "/tmp/"
       if existsEnv("TMPDIR"):
         let origTmpDir = getEnv("TMPDIR")
         putEnv("TMPDIR", "/mytmp")
         doAssert getTempDir() == "/mytmp/"
         delEnv("TMPDIR")
-        doAssert getTempDir() == "/tmp/"
+        doAssert getTempDir() == fallback
         putEnv("TMPDIR", origTmpDir)
       else:
-        doAssert getTempDir() == "/tmp/"
+        doAssert getTempDir() == fallback
 
 block: # getCacheDir
   doAssert getCacheDir().dirExists
