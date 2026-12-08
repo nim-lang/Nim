@@ -153,15 +153,143 @@ proc valueRoot(n: PNode): PNode =
     else:
       break
 
-proc rootMayOverlap(a: PNode; t: PType): bool =
-  ## `a` lies inside its value root, so `a` can only overlap a location of
-  ## type `t` if its root can: one of the two types has to contain the other
-  ## (bug #26869: in `b[] = B(data: a.data)` the field `a.data` has a type that
-  ## is part of `B`, but `a: A` cannot overlap a `B`).
-  let r = valueRoot(a)
-  if r == a or r.typ == nil: return true
-  let rt = r.typ.skipTypes(abstractInst + {tyVar, tyLent})
-  result = isPartOf(rt, t) != arNo or isPartOf(t, rt) != arNo
+proc typesOverlap(a, b: PType): bool =
+  ## Whether a location of type `a` and one of type `b` can share memory: one of
+  ## the two types has to contain the other.
+  let a = a.skipTypes(abstractInst + {tyVar, tyLent})
+  let b = b.skipTypes(abstractInst + {tyVar, tyLent})
+  result = isPartOf(a, b) != arNo or isPartOf(b, a) != arNo
+
+proc isStackSlot(s: PSym): bool =
+  ## `s` is a local of the current routine that nothing can point to.
+  s.kind in {skVar, skLet, skForVar, skTemp} and
+    {sfGlobal, sfThread, sfAddrTaken} * s.flags == {}
+
+proc elementsMayAlias(typ: PType; t: PType): bool =
+  ## A value of type `typ` refers to memory elsewhere (a pointer, a view, a
+  ## seq or string buffer): can a `t` live there?
+  let k = typ.skipTypes(abstractInst)
+  case k.kind
+  of tyPtr, tyRef, tyVar, tyLent, tyOpenArray, tyVarargs, tySequence,
+      tyUncheckedArray:
+    result = typesOverlap(k.elementType, t)
+  of tyString:
+    # the buffer holds only characters
+    result = t.skipTypes(abstractInst).kind == tyChar
+  of tyPointer, tyProc, tyCstring:
+    # untyped memory, or code that can read anything (a closure)
+    result = true
+  else:
+    result = false
+
+proc readMayAlias(n: PNode; t: PType): bool
+
+proc pointerMayAlias(n: PNode; t: PType): bool =
+  ## Whether reading the pointer value `n` (not what it points to) can read
+  ## memory of an object of type `t` reached through a pointer.
+  if n.kind == nkSym:
+    let s = n.sym
+    case s.kind
+    of skParam: result = false # a copy of the argument
+    of skVar, skLet, skForVar, skTemp, skResult:
+      result = not isStackSlot(s) and typesOverlap(s.typ, t)
+    else: result = false
+  else:
+    result = readMayAlias(n, t)
+
+proc readMayAlias(n: PNode; t: PType): bool =
+  ## Whether evaluating `n` can read the memory of an object of type `t` that
+  ## is reached through a pointer. This is decided by the value root of every
+  ## location `n` reads, not only by the type of what it reads (bugs #26687,
+  ## #26904): `x.f` for a local `x` reads the stack slot of `x`, which is not
+  ## part of any object behind a pointer, whatever the type of `x.f` is.
+  ## A call is a new value; what a callee reads on its own (globals, closures)
+  ## is not covered here, see `constrObservesDest` in `ccgexprs`.
+  if n == nil or n.isCompileTimeOnlyNode: return false
+  case n.kind
+  of nkDotExpr, nkCheckedFieldExpr, nkObjUpConv, nkObjDownConv, nkBracketExpr,
+      nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    let r = valueRoot(n)
+    # array indexes along the path are read too:
+    var it = n
+    while it != r:
+      case it.kind
+      of nkBracketExpr:
+        if readMayAlias(it[1], t): return true
+        it = it[0]
+      of nkHiddenStdConv, nkHiddenSubConv, nkConv: it = it[1]
+      else: it = it[0]
+    if r == n:
+      # an element of a seq, string, `openArray` or `UncheckedArray`
+      return n.typ == nil or typesOverlap(n.typ, t) or
+             pointerMayAlias(n[0], t) or readMayAlias(n[1], t)
+    # `n` is a part of `r`: unless one of the types of `n` and `t` contains
+    # the other, `n` is not part of a `t` and does not contain one
+    let partMayOverlap = n.typ == nil or typesOverlap(n.typ, t)
+    case r.kind
+    of nkSym:
+      result = partMayOverlap and readMayAlias(r, t)
+    of nkHiddenDeref, nkDerefExpr:
+      result = (partMayOverlap and (r.typ == nil or typesOverlap(r.typ, t))) or
+               pointerMayAlias(r[0], t)
+    of nkBracketExpr:
+      result = (partMayOverlap and (r.typ == nil or typesOverlap(r.typ, t))) or
+               pointerMayAlias(r[0], t) or readMayAlias(r[1], t)
+    else:
+      # a call or another expression: a new value
+      result = readMayAlias(r, t)
+  of nkHiddenDeref, nkDerefExpr:
+    # what the pointer points to can be a `t` or be inside one
+    result = n.typ == nil or typesOverlap(n.typ, t) or pointerMayAlias(n[0], t)
+  of nkSym:
+    let s = n.sym
+    if s.typ == nil: return true
+    let k = s.typ.skipTypes(abstractInst + {tyRange}).kind
+    if k in {tySequence, tyString}:
+      # reading the whole seq or string reads its buffer
+      result = elementsMayAlias(s.typ, t)
+    elif k in {tyVar, tyLent, tyOpenArray, tyVarargs}:
+      # the location behind a view is read through `nkHiddenDeref` and
+      # indexing; a call that receives the view is checked by its argument
+      result = false
+    else:
+      case s.kind
+      of skVar, skLet, skForVar, skTemp:
+        # a local is a stack slot of its own, unless something can point to it
+        result = not isStackSlot(s) and typesOverlap(s.typ, t)
+      of skParam:
+        # a scalar parameter is a copy; an object, array, tuple or set can be
+        # passed as a pointer to the caller's location
+        result = k notin {tyBool, tyChar, tyEnum, tyInt..tyUInt64,
+                          tyFloat..tyFloat128, tyPtr, tyRef, tyPointer,
+                          tyCstring, tyNil, tyProc} and
+                 typesOverlap(s.typ, t)
+      of skResult:
+        # `result` can be a hidden pointer to the caller's destination
+        result = typesOverlap(s.typ, t)
+      else:
+        # constants, routines and types
+        result = false
+  of nkHiddenAddr, nkAddr:
+    # whoever receives the address can read the location
+    result = readMayAlias(n[0], t)
+  of nkCallKinds:
+    # the result is a new value; the callee reads its arguments, and through
+    # a pointer argument also what it points to
+    result = false
+    for i in 1..<n.len:
+      let arg = n[i]
+      if arg.isCompileTimeOnlyNode: continue
+      if readMayAlias(arg, t): return true
+      if arg.kind notin {nkHiddenAddr, nkAddr} and arg.typ != nil and
+          elementsMayAlias(arg.typ, t):
+        return true
+  of nkCharLit..nkNilLit, nkEmpty, nkType, nkLambdaKinds:
+    result = false
+  else:
+    result = false
+    for it in sons(n):
+      if readMayAlias(it, t): return true
 
 proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
   ## Checks if location `a` can be part of location `b`: i.e. whether writing to
@@ -296,14 +424,10 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
     of DerefKinds:
       # a* !<| b[] iff
       result = arNo
-      if a.kind == nkSym and a.sym.kind == skTemp and sfGlobal notin a.sym.flags:
-        # a compiler introduced temporary is a local whose address is not
-        # taken, it cannot live behind a pointer
-        discard
-      elif nfFreshDeref in b.flags:
+      if nfFreshDeref in b.flags:
         # nothing but `b[0]` points to the object
         result = isPartOf(a, b[0], flags)
-      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
+      elif readMayAlias(a, b.typ):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
