@@ -119,4 +119,24 @@ block: # bug #26909: only the values that can call or raise are evaluated
     doAssert c == Obj(x: 2, y: 3), $c
   test()
 
+block: # bugs #26916, #26917: what still aliases
+  type
+    O = object
+      x: int
+      s: seq[O]
+    L = object
+      x, y: int
+  proc test() =
+    # the destination is inside the buffer of the seq that is read
+    var s = @[O(x: 1)]
+    let p = addr s[0]
+    p[] = O(x: 2, s: s)
+    doAssert s[0].x == 2 and s[0].s.len == 1 and s[0].s[0].x == 1
+    # a pointer to a local whose address was taken
+    var l = L(x: 1, y: 2)
+    let q = addr l
+    q[] = L(x: l.y, y: l.x)
+    doAssert l == L(x: 2, y: 1), $l
+  test()
+
 echo "ok"

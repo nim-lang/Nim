@@ -44,6 +44,14 @@ g(d.s[0], d)
 doAssert d.data == [1, 2, 3, 4, 5, 6, 7, 8]
 doAssert d.s.len == 0
 
+proc gv(a: var Small, d: var D) =
+  d = D(data: a.data)
+
+d = D(s: @[Small(data: [8, 7, 6, 5, 4, 3, 2, 1])])
+gv(d.s[0], d)
+doAssert d.data == [8, 7, 6, 5, 4, 3, 2, 1]
+doAssert d.s.len == 0
+
 type
   R = ref object
     data: array[8, int]

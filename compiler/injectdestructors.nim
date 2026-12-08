@@ -19,7 +19,7 @@ import
   lineinfos, parampatterns, sighashes, liftdestructors, optimizer,
   varpartitions, aliasanalysis, dfa, wordrecg
 
-from aliases import isInertValue
+from aliases import isInertValue, isPartOf, TAnalysisResult
 
 import std/[strtabs, tables, strutils, intsets]
 
@@ -347,10 +347,19 @@ proc deepAliases(dest, ri: PNode): bool =
 
 proc readRoot(n: PNode): PNode =
   ## The symbol that `n` reads if `n` is a plain read that cannot raise:
-  ## fields and constant array indexes of a symbol. nil otherwise.
+  ## fields and constant array indexes of a symbol, or of what a `var`
+  ## parameter points to. nil otherwise.
   case n.kind
   of nkSym:
     result = n
+  of nkHiddenDeref:
+    # only for a `var` parameter the type of the location is the type of the
+    # parameter; a `ref` or `ptr` parameter points to a location elsewhere
+    if n[0].kind == nkSym and n[0].sym.kind == skParam and
+        n[0].sym.typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
+      result = n[0]
+    else:
+      result = nil
   of nkDotExpr:
     result = readRoot(n[0])
   of nkBracketExpr:
@@ -364,16 +373,83 @@ proc readRoot(n: PNode): PNode =
   else:
     result = nil
 
-proc readableAfterDestroy(c: Con; value: PNode): bool =
+proc collectFreedTypes(c: Con; t: PType; freed: var seq[PType];
+                       marker: var IntSet): bool =
+  ## Adds the types of the heap blocks that destroying a `t` can free to
+  ## `freed`. Returns false if that is not known: a destructor that is not
+  ## generated or a closure whose environment can be anything.
+  var t = t
+  while true:
+    # a hook can be attached to every type along the way, also a `distinct`
+    t = t.skipTypes({tyGenericInst, tyAlias, tySink, tyOwned, tyInferred,
+                     tyOrdinal, tyTypeDesc})
+    let op = findOp(c, t, attachedDestructor)
+    if op != nil and sfOverridden in op.flags: return false
+    if t.kind != tyDistinct: break
+    t = t.elementType
+  if containsOrIncl(marker, t.id): return true
+  result = true
+  case t.kind
+  of tyObject:
+    if t.baseClass != nil and
+        not collectFreedTypes(c, t.baseClass, freed, marker):
+      return false
+    var fields: seq[PSym] = @[]
+    proc gather(n: PNode; fields: var seq[PSym]) =
+      if n == nil: return
+      case n.kind
+      of nkSym: fields.add n.sym
+      of nkRecList, nkRecCase, nkOfBranch, nkElse:
+        for it in sons(n): gather(it, fields)
+      else: discard
+    gather(t.n, fields)
+    for f in fields:
+      if not collectFreedTypes(c, f.typ, freed, marker): return false
+  of tyTuple:
+    for it in t.kids:
+      if not collectFreedTypes(c, it, freed, marker): return false
+  of tyArray:
+    result = collectFreedTypes(c, t.elementType, freed, marker)
+  of tySequence, tyRef:
+    freed.add t.elementType
+    result = collectFreedTypes(c, t.elementType, freed, marker)
+  of tyString:
+    freed.add c.graph.getSysType(unknownLineInfo, tyChar)
+  of tyProc:
+    result = t.callConv != ccClosure
+  else:
+    discard
+
+proc destroyCannotFree(c: Con; destTyp, t: PType): bool =
+  ## Whether `=destroy` of a `destTyp` cannot free the memory of a location of
+  ## type `t`: no heap block that it can free holds a `t`.
+  var freed: seq[PType] = @[]
+  var marker = initIntSet()
+  if not collectFreedTypes(c, destTyp, freed, marker): return false
+  let t = t.skipTypes(abstractInst + {tyVar, tyLent})
+  result = true
+  for e in freed:
+    if isPartOf(t, e.skipTypes(abstractInst)) != arNo: return false
+
+proc readableAfterDestroy(c: Con; dest, value: PNode): bool =
   ## Whether `value` can still be evaluated after `=destroy(dest)`, in the
-  ## constructor of `dest = T(f: value)`: it is a plain read of a local
-  ## without hooks. A local lives on the stack, `=destroy(dest)` cannot free
-  ## it. The in place construction reads it before it writes `dest` if they
+  ## constructor of `dest = T(f: value)`: it is a plain read without hooks
+  ## of a local or a parameter. A local lives on the stack, `=destroy(dest)`
+  ## cannot free it. A parameter can be a pointer into anything, but not into
+  ## a heap block that holds no location of its type (bugs #26909, #26917).
+  ## The in place construction reads it before it writes `dest` if they
   ## overlap (bug #26867).
   if value.typ == nil or hasDestructor(c, value.typ): return false
   let root = readRoot(value)
-  result = root != nil and root.sym.kind in {skVar, skLet, skTemp} and
-    root.sym.owner == c.owner and {sfGlobal, sfThread} * root.sym.flags == {}
+  if root == nil or {sfGlobal, sfThread} * root.sym.flags != {}: return false
+  case root.sym.kind
+  of skVar, skLet, skTemp:
+    result = root.sym.owner == c.owner
+  of skParam:
+    result = root.sym.owner == c.owner and dest.typ != nil and
+      root.sym.typ != nil and destroyCannotFree(c, dest.typ, root.sym.typ)
+  else:
+    result = false
 
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
@@ -401,7 +477,7 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
         # an inert value like `default(T)` is constructed in place: a
         # temporary for a huge field overflows the stack (bug #26707)
         if it.kind == nkExprColonExpr and not isInertValue(it[1]) and
-            not readableAfterDestroy(c, it[1]):
+            not readableAfterDestroy(c, dest, it[1]):
           let tmp = c.getTemp(s, it[1].typ, it[1].info, needsInit = false)
           result.add newTree(nkFastAsgn, tmp, it[1])
           let field = shallowCopy(it)
