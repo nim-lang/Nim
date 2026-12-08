@@ -33,6 +33,9 @@ jobs:
     name: '${{ matrix.os }} (batch: ${{ matrix.batch }})'
     runs-on: ${{ matrix.image }}
     timeout-minutes: 60 # refs bug #18178
+    permissions:
+      contents: read
+      actions: write # 'ccache: delete older entries'
     env:
       NIM_TEST_PACKAGES: "1"
       NIM_TESTAMENT_BATCH: ${{ matrix.batch }}
@@ -181,11 +184,32 @@ jobs:
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
       - name: 'ccache: save'
+        id: ccache-save
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.sha }}
+      # Keep one cache per job. Every devel push saves a new entry for each job, and the
+      # repository's 10 GB hold only about two pushes of them, so GitHub evicted entries
+      # before the next run could read them; the slowest jobs (macOS) were hit most.
+      # Deletes the entries of this job that are older than the one just saved.
+      - name: 'ccache: delete older entries'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1' && steps.ccache-save.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-
+          KEY: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.sha }}
+        run: |
+          set -eo pipefail
+          list="$RUNNER_TEMP/ccache-entries.json"
+          gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key,createdAt > "$list"
+          own=$(jq -r --arg k "$KEY" '.[] | select(.key == $k) | .createdAt' "$list")
+          if [ -z "$own" ]; then echo "::warning::$KEY is not listed; nothing deleted"; exit 0; fi
+          jq -r --arg k "$KEY" --arg t "$own" '.[] | select(.key != $k and .createdAt < $t) | .id' "$list" |
+            while read -r id; do echo "deleting cache $id"; gh cache delete -R "$GITHUB_REPOSITORY" "$id"; done
 
       - name: 'Save package sources'
         if: success() && steps.source-setup.outputs.populate == 'true'
