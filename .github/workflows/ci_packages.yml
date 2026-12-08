@@ -116,6 +116,12 @@ jobs:
           key: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.sha }}
           restore-keys: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-
 
+      # ccache keeps its statistics in the cache directory, so a restored cache carries the
+      # counts of the runs before. Reset them, so that 'ccache: statistics' shows this run.
+      - name: 'ccache: reset statistics'
+        if: env.CCACHE_INSTALLED == '1'
+        run: ccache --zero-stats
+
       - name: 'Add build binaries to PATH'
         shell: bash
         run: echo "${{ github.workspace }}/bin" >> "${GITHUB_PATH}"
