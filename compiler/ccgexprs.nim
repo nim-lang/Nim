@@ -1940,6 +1940,25 @@ proc constrObservesDest(p: BProc; d: TLoc; values: PNode; first: int): bool =
       return locationEscapes(p, d.lode, p.nestedTryStmts.len > 0 or
                                         p.withinTryWithExcept > 0)
 
+proc mentionsSym(n: PNode; s: PSym): bool =
+  # `typeof(x)` in `typeof(x)(f: v)` does not read `x` (bug #26417):
+  if n.isCompileTimeOnlyNode: return false
+  if n.kind == nkSym: return n.sym == s
+  for i in 0..<n.safeLen:
+    if mentionsSym(n[i], s): return true
+  result = false
+
+proc constrAliasFlags(dest, constr: PNode): set[PartFlag] =
+  ## The common `dest = Constr(...)` where `dest` is `x` or `x[]` (a `var`
+  ## parameter or a `ref`) and `x` is not mentioned by the constructor needs no reverse
+  ## check: it would treat every read of a value whose type can be part of
+  ## `dest`'s type as an alias and produce a needless temporary (bug #26274).
+  let x = if dest != nil and dest.kind in {nkHiddenDeref, nkDerefExpr}: dest[0] else: dest
+  if x != nil and x.kind == nkSym and not mentionsSym(constr, x.sym):
+    result = {pfStructural}
+  else:
+    result = {pfStructural, pfBidirectional}
+
 proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # inheritance in C++ does not allow struct initialization so
   # we skip this step here:
@@ -1970,11 +1989,7 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # evaluated into field sized temporaries first instead of constructing the
   # whole (potentially huge) object in a temporary (bug #26417).
   var hoisted: seq[TLoc] = @[]
-  # The reverse check (`pfBidirectional`) is required: a field value can read
-  # the destination through a call, a closure or another `var` parameter, or
-  # raise after the destination was already overwritten (bug #26687). Since
-  # the values are hoisted into field sized temporaries, it is cheap.
-  if not useTemp and (isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo or
+  if not useTemp and (isPartOf(d.lode, e, constrAliasFlags(d.lode, e)) != arNo or
                      constrObservesDest(p, d, e, 1)):
     for it in sonsFrom(e, 1):
       if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
