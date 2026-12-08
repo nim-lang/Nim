@@ -1112,7 +1112,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     typ = constType(typ)
   if p.hcrOn:
     typ = ptrType(typ)
-  if p.config.cmd == cmdNifC and vis == Private and sfImportc notin s.flags:
+  if p.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
     # A `{.global.}` var (e.g. chronos's per-call-site `var loc {.global.} =
     # SrcLoc(...)`, or a gensym'd `var dummy`/`var topic` with no initializer)
     # declared inside a routine is emitted by every module that emit-everywhere's
