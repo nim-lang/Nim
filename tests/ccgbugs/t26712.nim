@@ -92,4 +92,31 @@ block: # the original report
     discard
   doAssert a == [0, 0]
 
+block: # bug #26909: only the values that can call or raise are evaluated
+       # before the destination; a plain read that is then evaluated after
+       # them must still see the value from before a call that writes
+  type Obj = object
+    x, y, z: int
+  var counter = 1
+  proc bump(): int =
+    inc counter
+    counter
+  proc mutate(o: var Obj): int =
+    o.x = 100
+    2
+  proc test() =
+    var o = Obj(x: 1)
+    var dest: Obj
+    dest = Obj(x: o.x, y: mutate(o), z: 1)
+    doAssert dest == Obj(x: 1, y: 2, z: 1), $dest
+    var c = Obj()
+    c = Obj(x: counter + 1, y: bump() + 1)
+    doAssert c == Obj(x: 2, y: 3), $c
+    try:
+      c = Obj(x: 5, y: (if c.x > 0: raise newException(ValueError, "x") else: 1))
+    except ValueError:
+      discard
+    doAssert c == Obj(x: 2, y: 3), $c
+  test()
+
 echo "ok"
