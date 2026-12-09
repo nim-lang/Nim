@@ -27,6 +27,10 @@ rounding guarantees (via the
 - With `-d:nimPreviewCheckedFlush`, the `flushFile` function in the `std/syncio`
   module raises an IO exception when the buffered data cannot be written.
 
+- On the JS backend, `json.parseJson` raises `JsonParsingError` for input that is
+  not JSON, as on the other backends. It used to let the `SyntaxError` of
+  `JSON.parse` escape, which `except JsSyntaxError` caught.
+
 - Unknown warnings and hints now gives warnings `warnUnknownNotes` instead of
 errors.
 
