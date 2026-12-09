@@ -1176,9 +1176,17 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "genscript", "gendeps":
     if switch.normalize == "gendeps": deprecatedAlias(switch, "genscript")
     processOnOffSwitchG(conf, {optGenScript}, arg, pass, info)
-    processOnOffSwitchG(conf, {optCompileOnly}, arg, pass, info)
+    # `--genScript:on` implies `--compileOnly` but `--genScript:off` must not
+    # undo an explicit `--compileOnly` (bug #26921)
+    if optGenScript in conf.globalOptions:
+      conf.globalOptions.incl optCompileOnly
   of "spawncodegen":
     processOnOffSwitchG(conf, {optSpawnCodegen}, arg, pass, info)
+  of "codegenchild":
+    # internal: passed by `spawnCodegenSubprocess` to the process it spawns.
+    # Not an on/off switch on purpose: nothing may turn the role off again.
+    expectNoArg(conf, switch, arg, pass, info)
+    conf.isCodegenChild = true
   of "mergeableccode":
     processOnOffSwitchG(conf, {optMergeableCcode}, arg, pass, info)
   of "gencdeps":
