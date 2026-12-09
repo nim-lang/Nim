@@ -2066,7 +2066,15 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         if f.len > 0 and f[0].kind != tyNone:
           result = typeRel(c, f[0], a, flags + {trDontBind, trBindGenericParam})
           if doBindGP and result notin {isNone, isGeneric}:
-            let concrete = concreteType(c, a, f)
+            # `proc p[T: uint](x: T); p(0)`: the argument only matches the
+            # concrete constraint via a conversion, so `T` is the constraint
+            # and not the type of the argument (bug #25194):
+            let concrete =
+              if result in {isConvertible, isIntConv, isFromIntLit} and
+                  not f[0].isMetaType and not containsGenericType(f[0]):
+                f[0]
+              else:
+                concreteType(c, a, f)
             if concrete == nil: return isNone
             put(c, f, concrete)
           if result in {isEqual, isSubtype}:

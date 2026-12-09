@@ -797,7 +797,10 @@ proc binaryArith(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
     res = cCast(t, cOp(Sub, ot, cCast(ot, ra), cCast(ot, rb)))
   of mMulU:
     let t = getType()
-    let ot = cUintType(s)
+    # C promotes operands narrower than `int` to signed `int`, so a 16 bit
+    # multiplication such as 65535 * 65535 would overflow (undefined behaviour).
+    # Multiply in at least 32 bits and truncate back to the result type.
+    let ot = cUintType(max(s, 32))
     res = cCast(t, cOp(Mul, ot, cCast(ot, ra), cCast(ot, rb)))
   of mDivU:
     let t = getType()
@@ -1968,9 +1971,10 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # whole (potentially huge) object in a temporary (bug #26417).
   var hoisted: seq[TLoc] = @[]
   # The reverse check (`pfBidirectional`) is required: a field value can read
-  # the destination through a call, a closure or another `var` parameter, or
-  # raise after the destination was already overwritten (bug #26687). Since
-  # the values are hoisted into field sized temporaries, it is cheap.
+  # the destination through another `var` parameter or a pointer (bug
+  # #26687). It is decided by the roots of the locations the values read, so a
+  # read of a local or of an unrelated parameter does not count (bug #26904).
+  # Reads by a callee and raises are handled by `constrObservesDest`.
   if not useTemp and (isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo or
                      constrObservesDest(p, d, e, 1)):
     for it in sonsFrom(e, 1):
@@ -3603,9 +3607,10 @@ proc genConstHeader(m, q: BModule; p: BProc, sym: PSym) =
           getModuleDllPath(q, sym),
           '"' & sym.loc.snippet & '"')
   else:
+    # unmarked: a name at the artifact's top level would be a liveness root
     var headerDecl = newBuilder("")
     headerDecl.addDeclWithVisibility(Extern):
-      headerDecl.addVar(kind = Local, name = sym.loc.snippet,
+      headerDecl.addVar(kind = Local, name = stripCnifMarks(sym.loc.snippet),
         typ = constType(getTypeDesc(m, sym.loc.t, dkVar)))
     m.s[cfsData].add(extract(headerDecl))
     if sfExportc in sym.flags and p.module.g.generatedHeader != nil:
@@ -3623,14 +3628,17 @@ proc genConstDefinition(q: BModule; p: BProc; sym: PSym) =
     # Each `cg` process that demands this const emits its definition
     # (emit-everywhere). Always declare it first (the data analogue of a proc
     # prototype) so a TU whose copy the merge stage drops still has a valid
-    # declaration; wrap the definition as a droppable `'d'` unit the merge
-    # stage assigns to a single owner.
+    # declaration; wrap the definition as a droppable `'u'` unit the merge
+    # stage assigns to a single owner. It is no root (its uses are marked)
+    # unless C code may name it, or HCR registers it from the module's init
+    # under its `_const` name, which no marked use refers to.
     let cname = stripCnifMarks(actualConstName)
     var decl = newBuilder("")
     decl.addDeclWithVisibility(Extern):
-      decl.addVar(kind = Local, name = actualConstName, typ = td)
+      decl.addVar(kind = Local, name = cname, typ = td)
     q.s[cfsData].add(extract(decl))
-    q.s[cfsData].add(cnifDefDirective(cname, "d", icNifName(q, sym)))
+    q.s[cfsData].add(cnifDefDirective(cname,
+      if sfExportc in sym.flags or q.hcrOn: "d" else: "u", icNifName(q, sym)))
     q.s[cfsData].add(extract(data))
     q.s[cfsData].add(cnifEndDefs())
     q.icDataDefs.add (cname, icNifName(q, sym))

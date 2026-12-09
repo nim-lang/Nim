@@ -2743,6 +2743,9 @@ func formatEng*(f: BiggestFloat,
   ##
   ## `decimalSep` is used as the decimal separator.
   ##
+  ## NaN and the infinities are written as `$` writes them (`"nan"`,
+  ## `"inf"`, `"-inf"`), followed by the unit as above.
+  ##
   ## See also:
   ## * `strformat module<strformat.html>`_ for string interpolation and formatting
   var
@@ -2767,7 +2770,13 @@ func formatEng*(f: BiggestFloat,
   absolute = abs(f)
   significand = f
 
-  if absolute == 0.0:
+  if f != f or absolute == Inf:
+    # NaN and the infinities have no exponent: log10 would make the
+    # significand NaN and the exponent a value no int can hold. They are
+    # written as `$` writes them.
+    exponent = 0
+    result = if f != f: "nan" elif f > 0.0: "inf" else: "-inf"
+  elif absolute == 0.0:
     # Simple case: just format it and force the exponent to 0
     exponent = 0
     result = significand.formatBiggestFloat(ffDecimal, precision,

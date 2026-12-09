@@ -331,5 +331,97 @@ template main() =
     doAssert u3.scheme.len == 0
     doAssert u3.path == "a/path"
 
+  block: # $ keeps parts that are one character long
+    doAssert $parseUri("x://h/p") == "x://h/p"
+    doAssert $parseUri("http://u@h") == "http://u@h"
+    doAssert $parseUri("http://u:p@h") == "http://u:p@h"
+    doAssert $parseUri("http://h:8/p") == "http://h:8/p"
+    doAssert $parseUri("http://h/") == "http://h/"
+    doAssert $parseUri("/p?a") == "/p?a"
+    doAssert $parseUri("/p#a") == "/p#a"
+    var u = parseUri("http://h")
+    u.path = "p"
+    doAssert $u == "http://h/p"
+
+  block: # $ brackets an IPv6 hostname that ends in a slash
+    var u = initUri(isIpv6 = true)
+    u.scheme = "http"
+    u.hostname = "::1/"
+    doAssert $u == "http://[::1]"
+
+  block: # / with a root path and with paths of one character
+    doAssert (parseUri("http://h") / "/").path == "/"
+    doAssert (parseUri("http://h/") / "/baz").path == "/baz"
+    doAssert (parseUri("http://h/") / "baz").path == "/baz"
+    doAssert (parseUri("http://h/a/") / "/").path == "/a/"
+    doAssert (parseUri("http://h/a/") / "baz").path == "/a/baz"
+    doAssert (parseUri("http://h/a") / "/b").path == "/a/b"
+    doAssert (parseUri("http://h/a") / "/").path == "/a/"
+    doAssert (parseUri("http://h/a") / "x/y").path == "/a/x/y"
+
+  block: # combine: merging paths, the authority and the query of the reference
+    doAssert combine(parseUri("http://example.com"), parseUri("baz")).path == "/baz"
+    doAssert combine(parseUri("http://h/foo"), parseUri("bar")).path == "/bar"
+    let c = combine(parseUri("http://a/b"), parseUri("//u:p@h:81/x"))
+    doAssert c.scheme == "http"
+    doAssert c.username == "u"
+    doAssert c.password == "p"
+    doAssert c.hostname == "h"
+    doAssert c.port == "81"
+    doAssert c.path == "/x"
+    doAssert combine(parseUri("http://h/p?a=1"), parseUri("?b=2")).query == "b=2"
+    doAssert combine(parseUri("http://h/p?a=1"), parseUri("")).query == "a=1"
+
+  block: # ? and encodeQuery with parts of one character
+    doAssert encodeQuery({"a": "", "b": ""}) == "a&b"
+    doAssert $(parseUri("http://h/p") ? {"a": ""}) == "http://h/p?a"
+    doAssert (parseUri("http://h/p?a") ? {"b": "c"}).query == "a&b=c"
+
+  block: # removeDotSegments: '..' as the first and as the last segment
+    doAssert removeDotSegments("../x") == "x"
+    doAssert removeDotSegments("a/../b") == "b"
+    doAssert removeDotSegments("a/../") == "/"
+
+  block: # decodeUrl keeps '+' without decodePlus; decodeQuery decodes '%xx' and '+'
+    doAssert decodeUrl("a+b", false) == "a+b"
+    doAssert toSeq(decodeQuery("a%20b=c%41")) == @[("a b", "cA")]
+    doAssert toSeq(decodeQuery("a+b=c+d")) == @[("a b", "c d")]
+
+  block: # parseUri into a Uri that was used before clears every field
+    var r = parseUri("http://u:p@h:1/x?q#a")
+    parseUri("/y", r)
+    doAssert r.path == "/y"
+    doAssert r.scheme == "" and r.username == "" and r.password == ""
+    doAssert r.hostname == "" and r.port == "" and r.query == "" and r.anchor == ""
+    parseUri("http://[::1]/", r)
+    doAssert r.isIpv6
+    parseUri("/y", r)
+    doAssert not r.isIpv6
+    doAssert not initUri().isIpv6
+
+  block: # a scheme may contain digits, '+', '-' and '.'
+    let s3 = parseUri("s3://bucket/key")
+    doAssert s3.scheme == "s3"
+    doAssert s3.hostname == "bucket"
+    doAssert s3.path == "/key"
+    doAssert parseUri("svn+ssh://h/p").scheme == "svn+ssh"
+    doAssert parseUri("a-b.c://h").scheme == "a-b.c"
+
+  block: # parseUri: an empty authority, and an authority of one character
+    doAssert parseUri("//").path == ""
+    let a = parseUri("a://")
+    doAssert a.scheme == "a"
+    doAssert not a.opaque
+    doAssert a.path == ""
+    let urn = parseUri("urn:a/b")
+    doAssert urn.opaque
+    doAssert urn.hostname == ""
+    doAssert urn.path == "a/b"
+    doAssert parseUri("http://a/b").hostname == "a"
+
+  block: # getDataUri with a mime type and an encoding of one character
+    doAssert getDataUri("a", "t") == "data:t;charset=utf-8;base64,YQ=="
+    doAssert getDataUri("a", "text/plain", "x") == "data:text/plain;charset=x;base64,YQ=="
+
 static: main()
 main()
