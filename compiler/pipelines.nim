@@ -535,6 +535,10 @@ proc processPipelineModuleImpl(graph: ModuleGraph; module: PSym; idgen: IdGenera
     if s == nil:
       rawMessage(graph.config, errCannotOpenFile, filename.string)
       return false
+    # a module a config script imports is an input of the config; the library's
+    # own modules are covered by the compiler binary
+    if not belongsToStdlib(graph, module):
+      graph.config.noteConfigProbe("hash", filename.string, "")
     graph.interactive = false
   else:
     s = stream

@@ -46,6 +46,8 @@ proc includeModule*(graph: ModuleGraph; s: PSym, fileIdx: FileIndex): PNode =
   graph.addDep(s, fileIdx)
   graph.addIncludeDep(s.position.FileIndex, fileIdx)
   let path = toFullPath(graph.config, fileIdx)
+  if not belongsToStdlib(graph, s):
+    graph.config.noteConfigProbe("hash", path, "")
   graph.cachedFiles[path] = $secureHashFile(path)
 
 proc wantMainModule*(conf: ConfigRef) =
