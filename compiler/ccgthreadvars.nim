@@ -39,7 +39,7 @@ proc declareThreadVar(m: BModule, s: PSym, isExtern: bool) =
       if isExtern: Extern
       elif lfExportLib in s.loc.flags: ExportLibVar
       else: Private
-    if m.config.cmd == cmdNifC and vis == Private and not isExtern:
+    if m.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
       # A `{.threadvar.}`/`{.global.}` thread-local declared inside a routine is
       # emitted by every module that emit-everywhere's its enclosing routine
       # (e.g. libp2p's `var keys {.global.}: HashSet`), so its content-addressed

@@ -504,7 +504,13 @@ proc genClosureVar(p: BProc, a: PNode) =
   if immediateAsgn:
     loadInto(p, a.firstSon, son(a, 2), v)
   elif sfNoInit notin a.firstSon.secondSon.sym.flags:
-    constructLoc(p, v)
+    if optSeqDestructors notin p.config.globalOptions and
+        v.t.skipTypes(abstractInst).kind notin {tyVar, tyLent}:
+      # refc: the env field can still hold the refs of a previous loop
+      # iteration, it is not a fresh location (#26706)
+      resetLoc(p, v)
+    else:
+      constructLoc(p, v)
 
 proc genVarStmt(p: BProc, n: PNode) =
   for it in sons(n):
@@ -1897,7 +1903,10 @@ proc genDiscriminantCheck(p: BProc, a, tmp: TLoc, objtype: PType,
                           field: PSym) =
   var t = skipTypes(objtype, abstractVar)
   assert t.kind == tyObject
-  discard genTypeInfoV1(p.module, t, a.lode.info)
+  let ti = genTypeInfoV1(p.module, t, a.lode.info)
+  if p.config.cmd == cmdNifC:
+    # the discriminator table below is filled by the type info's init
+    p.s(cpsStmts).add(cnifUsesOf(ti))
   if not containsOrIncl(p.module.declaredThings, field.id):
     p.module.s[cfsVars].addDeclWithVisibility(Extern):
       discriminatorTableDecl(p.module, t, field, p.module.s[cfsVars])
@@ -1959,6 +1968,14 @@ proc genAsgn(p: BProc, e: PNode, fastAsgn: bool) =
 proc genStmts(p: BProc, t: PNode) =
   var a: TLoc = default(TLoc)
 
+  if t.kind == nkSym and t.sym.kind in routineKinds and
+      t.sym.skipGenericOwner.kind != skModule:
+    # IC serializes the definition of an inner routine as a bare `nkSym`
+    # statement. Like the `nkProcDef` case of `expr` (#411), do not generate it
+    # here: lambda lifting leaves an unused inner routine untransformed, so its
+    # body can still name locals that now live in a closure environment (#26742).
+    # A used inner routine is generated at its use site instead.
+    return
   let isPush = p.config.hasHint(hintExtendedContext)
   if isPush: pushInfoContext(p.config, t.info)
   expr(p, t, a)

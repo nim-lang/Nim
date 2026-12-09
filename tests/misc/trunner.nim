@@ -512,6 +512,11 @@ mused3.nim(13, 8) Warning: imported and not used: 'mused3b' [UnusedImport]
 mused3.nim(75, 10) Hint: duplicate import of 'mused3a'; previous import here: mused3.nim(74, 10) [DuplicateModuleImport]
 """
 
+  block: # bug #26921: `--genScript:off` made the codegen subprocess spawn itself endlessly
+    for opt in ["--genScript:off", "--compileOnly:off"]:
+      let output = runNimCmdChk("misc/m26921.nim", fmt"-r --nimcache:{nimcache}/m26921 {opt}")
+      doAssert "hello 26921" in output, opt & "\noutput:\n" & output
+
   block: # FieldDefect
     proc fn(opt: string, expected: string) =
       let output = runNimCmdChk("misc/mfield_defect.nim", fmt"-r --warning:all:off --declaredlocs {opt}", status = 1)

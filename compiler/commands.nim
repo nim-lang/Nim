@@ -1099,6 +1099,12 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     discard parseSaturatedNatural(arg, value)
     if value <= 0: localError(conf, info, "maxCallDepthVM must be a positive integer greater than zero")
     conf.maxCallDepthVM = value
+  of "reportlargestackobjects":
+    expectArg(conf, switch, arg, pass, info)
+    var value: int = 0
+    discard parseSaturatedNatural(arg, value)
+    if value <= 0: localError(conf, info, "reportLargeStackObjects must be a positive integer greater than zero")
+    conf.largeStackObjectSize = value
   of "errormax":
     expectArg(conf, switch, arg, pass, info)
     # Note: `nim check` (etc) can overwrite this.
@@ -1170,9 +1176,17 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "genscript", "gendeps":
     if switch.normalize == "gendeps": deprecatedAlias(switch, "genscript")
     processOnOffSwitchG(conf, {optGenScript}, arg, pass, info)
-    processOnOffSwitchG(conf, {optCompileOnly}, arg, pass, info)
+    # `--genScript:on` implies `--compileOnly` but `--genScript:off` must not
+    # undo an explicit `--compileOnly` (bug #26921)
+    if optGenScript in conf.globalOptions:
+      conf.globalOptions.incl optCompileOnly
   of "spawncodegen":
     processOnOffSwitchG(conf, {optSpawnCodegen}, arg, pass, info)
+  of "codegenchild":
+    # internal: passed by `spawnCodegenSubprocess` to the process it spawns.
+    # Not an on/off switch on purpose: nothing may turn the role off again.
+    expectNoArg(conf, switch, arg, pass, info)
+    conf.isCodegenChild = true
   of "mergeableccode":
     processOnOffSwitchG(conf, {optMergeableCcode}, arg, pass, info)
   of "gencdeps":

@@ -178,18 +178,24 @@ jobs:
           url=https://github.com/ccache/ccache/releases/download/v$v
           bin="$RUNNER_TEMP/ccache-bin"
           mkdir -p "$bin" "$RUNNER_TEMP/ccache"
+          # A release download can fail transiently (GitHub has answered with HTTP 618). Retry,
+          # and if it still fails, build without ccache rather than fail the job.
+          fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$url/$1"; }
+          skip() { echo "::warning::could not download ccache $v; building without it"; exit 0; }
           case "$RUNNER_OS" in
             Linux)
-              curl -fsSL "$url/ccache-$v-linux-x86_64-glibc.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+              fetch ccache-$v-linux-x86_64-glibc.tar.xz || skip
+              tar -xJf "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc.tar.xz" -C "$RUNNER_TEMP"
               cp "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc/ccache" "$bin/"
               for c in gcc g++ cc c++; do ln -s ccache "$bin/$c"; done ;;
             macOS)
-              curl -fsSL "$url/ccache-$v-darwin.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+              fetch ccache-$v-darwin.tar.gz || skip
+              tar -xzf "$RUNNER_TEMP/ccache-$v-darwin.tar.gz" -C "$RUNNER_TEMP"
               cp "$RUNNER_TEMP/ccache-$v-darwin/ccache" "$bin/"
               for c in clang clang++ cc c++; do ln -s ccache "$bin/$c"; done ;;
             Windows)
-              curl -fsSL -o "$RUNNER_TEMP/ccache.zip" "$url/ccache-$v-windows-x86_64.zip"
-              7z x "$RUNNER_TEMP/ccache.zip" -o"$RUNNER_TEMP" -y > /dev/null
+              fetch ccache-$v-windows-x86_64.zip || skip
+              7z x "$RUNNER_TEMP/ccache-$v-windows-x86_64.zip" -o"$RUNNER_TEMP" -y > /dev/null
               cp "$RUNNER_TEMP/ccache-$v-windows-x86_64/ccache.exe" "$bin/"
               for c in gcc g++; do cp "$bin/ccache.exe" "$bin/$c.exe"; done ;;
           esac
@@ -200,10 +206,11 @@ jobs:
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           "$bin/ccache" --max-size=2G
           "$bin/ccache" --version | head -1
+          echo "CCACHE_INSTALLED=1" >> "$GITHUB_ENV"
 
       - name: 'ccache: restore'
-        if: runner.environment == 'github-hosted' && matrix.buildOnly != 'true'
-        uses: actions/cache/restore@v4
+        if: runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && env.CCACHE_INSTALLED == '1'
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ matrix.name }}-${{ github.sha }}
@@ -233,13 +240,13 @@ jobs:
           echo_run ./koch boot -d:release
 
       - name: 'ccache: statistics'
-        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true'
+        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && env.CCACHE_INSTALLED == '1'
         run: ccache --show-stats
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
       - name: 'ccache: save'
-        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel'
-        uses: actions/cache/save@v4
+        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ matrix.name }}-${{ github.sha }}
