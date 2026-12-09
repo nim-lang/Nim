@@ -161,7 +161,11 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
       of backendJs:
         # D20210217T215950:here this flag is needed for node < v15.0.0, otherwise
         # tasyncjs_fail` would fail, refs https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode
-        if cmdPrefix.len == 0: cmdPrefix = findNodeJs().quoteShell
+        if cmdPrefix.len == 0:
+          let nodejs = findNodeJs()
+          if nodejs.len == 0:
+            rawMessage(conf, errGenerated, "NodeJS not found in PATH; please install it first, see https://nodejs.org/en/download")
+          cmdPrefix = nodejs.quoteShell
         cmdPrefix.add " --unhandled-rejections=strict"
       else: raiseAssert $conf.backend
       if cmdPrefix.len > 0: cmdPrefix.add " "

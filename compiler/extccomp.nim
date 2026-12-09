@@ -713,9 +713,11 @@ proc externalFileChanged(conf: ConfigRef; cfile: Cfile): bool =
   let currentHash = footprint(conf, cfile)
   var f: File = default(File)
   if open(f, hashFile.string, fmRead):
-    let oldHash = parseSecureHash(f.readLine())
+    # an interrupted build can leave the file empty or truncated (bug #23364):
+    # anything but the current hash just means "changed"
+    var oldHash = ""
+    result = not f.readLine(oldHash) or oldHash != $currentHash
     close(f)
-    result = oldHash != currentHash
   else:
     result = true
   if result:

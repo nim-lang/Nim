@@ -84,30 +84,16 @@ proc ownerModule(m: BModule; s: PSym): BModule =
 
 proc findPendingModule(m: BModule, s: PSym): BModule =
   if m.config.cmd == cmdNifC and m.config.icBackendStage == "cg":
-    # Per-module backend codegen. `m.g.icEmitted` is the set of modules THIS
-    # process writes a TU for, so it — not the identity of whichever TU happened
-    # to demand `s` — decides where the definition goes:
-    #
-    # * owner in `icEmitted`: this process is writing that module's TU, so the
-    #   definition belongs in it and nowhere else. That is the ordinary
-    #   whole-program routing below, and honouring it is what lets one process
-    #   emit SEVERAL modules without their definitions collapsing into the first
-    #   TU to ask for them. With the set at its current size of one, the owner
-    #   IS `m` and this returns exactly what the old unconditional `return m`
-    #   did — the point of the branch is that it stops being a special case.
-    #
-    # * owner elsewhere: the module is not written in this process, so the
-    #   definition has nowhere else to go and is emitted here as well
-    #   (emit-everywhere). The process that owns it emits it too; `merge` keeps
-    #   one per C name and turns the rest into prototypes, which already live in
-    #   the unmarked protos section.
-    #
-    # `getModule` walks the owner chain and yields nil if it never reaches a
-    # module (backend-minted symbols can be parented outside one), which is a
-    # definition with no owning TU: emit it here.
-    let ms = getModule(s)
-    if ms != nil and ms.kind == skModule and m.g.icEmitted.contains(ms.position):
-      return ownerModule(m, s)
+    # Route a definition to its module when this worker writes that module's
+    # translation unit. Otherwise emit it in the demanding TU; merge deduplicates
+    # those copies across workers.
+    # A generic instance's owner chain reaches the generic's declaring module,
+    # while its persisted ItemId names the module that instantiated and offers
+    # it. Route by that identity, matching emitsBodyInThisModule and the seeder.
+    # Routing to the declaration's TU can mark it declared there without either
+    # TU emitting its body when both modules share a batch.
+    if m.g.icEmitted.contains(s.itemId.module):
+      return m.g.mods[s.itemId.module]
     return m
   if m.config.symbolFiles == v2Sf or optCompress in m.config.globalOptions:
     let ms = s.itemId.module  #getModule(s)
@@ -681,6 +667,9 @@ proc genLineDir(p: BProc; t: PNode) =
       (p.prc == nil or sfPure notin p.prc.flags) and t.info.fileIndex != InvalidFileIdx:
       if freshLine:
         p.s(cpsStmts).addLineEnd(genPostprocessDir("nimln", $line, $t.info.fileIndex.int32))
+        # `#line` describes the line that FOLLOWS it and the `nimln_` line took
+        # that place, so restate it for the statement itself (bug #25923)
+        genCLineDir(p.s(cpsStmts), t.info.fileIndex, line, p, t.info, lastFileIndex)
 
 proc accessThreadLocalVar(p: BProc, s: PSym)
 proc emulatedThreadVars(conf: ConfigRef): bool {.inline.}
@@ -1078,6 +1067,13 @@ include ccgthreadvars
 
 proc varInDynamicLib(m: BModule, sym: PSym)
 
+proc setDynLibSymbolName(m: BModule; sym: PSym; name: Rope): Rope =
+  # Multiple translation units can share this symbol. Save the import name
+  # before replacing it with the generated pointer name, even for declarations.
+  result = m.g.dynLibExternalNames.mgetOrPut(sym.itemId, sym.loc.snippet)
+  backendEnsureMutable sym
+  sym.locImpl.snippet = name
+
 proc treatGlobalDifferentlyForHCR(m: BModule, s: PSym): bool =
   return m.hcrOn and {sfThread, sfGlobal} * s.flags == {sfGlobal} and
       ({lfNoDecl, lfHeader} * s.loc.flags == {})
@@ -1097,7 +1093,8 @@ proc useHcrThreadVar(m: BModule, s: PSym) =
   if lfIndirect notin s.loc.flags:
     backendEnsureMutable s
     s.locImpl.snippet = cCast(ptrType(typ), cCall("hcrGetThreadVar",
-      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ)))
+      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ),
+      makeCString($hashTypeLayout(s.loc.t, m.config))))
     incl(s, lfIndirect)
 
 proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
@@ -1115,7 +1112,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     typ = constType(typ)
   if p.hcrOn:
     typ = ptrType(typ)
-  if p.config.cmd == cmdNifC and vis == Private and sfImportc notin s.flags:
+  if p.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
     # A `{.global.}` var (e.g. chronos's per-call-site `var loc {.global.} =
     # SrcLoc(...)`, or a gensym'd `var dummy`/`var topic` with no initializer)
     # declared inside a routine is emitted by every module that emit-everywhere's
@@ -1126,8 +1123,13 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # globals too — they collide just the same. A module-level global has a
     # single claimant → its sole emitter is the owner merge keeps.
     let cname = stripCnifMarks(s.loc.snippet)
-    res.addDeclWithVisibility(Extern):
-      res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    if sfCodegenDecl in s.flags:
+      res.addDeclWithVisibility(Extern):
+        res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    else:
+      # The declaration must carry the qualifiers of the definition below
+      # (`volatile`): C rejects two declarations that differ in them.
+      res.addVar(p.module, s, name = s.loc.snippet, typ = typ, visibility = Extern)
     res.add(cnifDefDirective(cname, "d", icNifName(p.module, s)))
     res.addVar(p.module, s,
       name = s.loc.snippet, typ = typ, visibility = vis,
@@ -1159,8 +1161,7 @@ proc assignGlobalVar(p: BProc; n: PNode; value: Rope) =
     if q != nil and not containsOrIncl(q.declaredThings, s.id):
       varInDynamicLib(q, s)
     else:
-      backendEnsureMutable s
-      s.locImpl.snippet = mangleDynLibProc(p.module, s)
+      discard setDynLibSymbolName(p.module, s, mangleDynLibProc(p.module, s))
     if value != "":
       internalError(p.config, n.info, ".dynlib variables cannot have a value")
     return
@@ -1339,62 +1340,64 @@ proc isGetProcAddr(lib: PLib): bool =
   result = n.kind in nkCallKinds and n.typ != nil and
     n.typ.kind in {tyPointer, tyProc}
 
-proc loadDynamicLib(m: BModule, lib: PLib) =
+proc loadDynamicLib(m: BModule, lib: PLib): Rope =
   assert(lib != nil)
-  if not lib.generated:
-    lib.generated = true
-    var tmp = getTempName(m)
-    assert(lib.name == "")
-    lib.name = tmp # BUGFIX: cgsym has awful side-effects
-    let loadFn = cgsymValue(m, "nimLoadLibrary")
-    let loadErrorFn = cgsymValue(m, "nimLoadLibraryError")
-    m.s[cfsVars].addVar(Global, name = tmp, typ = CPointer)
-    if lib.path.kind in {nkStrLit..nkTripleStrLit}:
-      var s: TStringSeq = @[]
-      libCandidates(lib.path.strVal, s)
-      rawMessage(m.config, hintDependency, lib.path.strVal)
-      let last = high(s)
-      for i in 0..last:
-        inc(m.labels)
-        template doLoad(j: int) =
-          let n = newStrNode(nkStrLit, s[j])
-          n.info = lib.path.info
-          m.s[cfsDynLibInit].addAssignmentWithValue(tmp):
-            var call: CallBuilder
-            m.s[cfsDynLibInit].addCall(call, loadFn):
-              m.s[cfsDynLibInit].addArgument(call):
-                genStringLiteral(m, n, m.s[cfsDynLibInit])
-        if i == 0:
-          doLoad(i)
-        m.s[cfsDynLibInit].addSingleIfStmt(cOp(Not, tmp)):
-          if i == last:
-            m.s[cfsDynLibInit].addStmt():
-              var call: CallBuilder
-              m.s[cfsDynLibInit].addCall(call, loadErrorFn):
-                m.s[cfsDynLibInit].addArgument(call):
-                  genStringLiteral(m, lib.path, m.s[cfsDynLibInit])
-          else:
-            doLoad(i + 1)
+  for entry in m.dynLibHandles:
+    if entry.lib == lib:
+      return entry.name
 
-    else:
-      var p = newProc(nil, m)
-      p.options.excl optStackTrace
-      p.flags.incl nimErrorFlagDisabled
-      var dest: TLoc = initLoc(locTemp, lib.path, OnStack)
-      dest.snippet = getTempName(m)
-      m.s[cfsDynLibInit].addVar(name = rdLoc(dest), typ = getTypeDesc(m, lib.path.typ, dkVar))
-      expr(p, lib.path, dest)
-
-      m.s[cfsVars].add(extract(p.s(cpsLocals)))
-      m.s[cfsDynLibInit].add(extract(p.s(cpsInit)))
-      m.s[cfsDynLibInit].add(extract(p.s(cpsStmts)))
-      let rd = rdLoc(dest)
-      m.s[cfsDynLibInit].addAssignment(tmp,
-        cCall(loadFn, rd))
+  let tmp = getTempName(m)
+  # Code generation can recursively request the same library.
+  m.dynLibHandles.add (lib, tmp)
+  let loadFn = cgsymValue(m, "nimLoadLibrary")
+  let loadErrorFn = cgsymValue(m, "nimLoadLibraryError")
+  m.s[cfsVars].addVar(Global, name = tmp, typ = CPointer)
+  if lib.path.kind in {nkStrLit..nkTripleStrLit}:
+    var s: TStringSeq = @[]
+    libCandidates(lib.path.strVal, s)
+    rawMessage(m.config, hintDependency, lib.path.strVal)
+    let last = high(s)
+    for i in 0..last:
+      inc(m.labels)
+      template doLoad(j: int) =
+        let n = newStrNode(nkStrLit, s[j])
+        n.info = lib.path.info
+        m.s[cfsDynLibInit].addAssignmentWithValue(tmp):
+          var call: CallBuilder
+          m.s[cfsDynLibInit].addCall(call, loadFn):
+            m.s[cfsDynLibInit].addArgument(call):
+              genStringLiteral(m, n, m.s[cfsDynLibInit])
+      if i == 0:
+        doLoad(i)
       m.s[cfsDynLibInit].addSingleIfStmt(cOp(Not, tmp)):
-        m.s[cfsDynLibInit].addCallStmt(loadErrorFn, rd)
+        if i == last:
+          m.s[cfsDynLibInit].addStmt():
+            var call: CallBuilder
+            m.s[cfsDynLibInit].addCall(call, loadErrorFn):
+              m.s[cfsDynLibInit].addArgument(call):
+                genStringLiteral(m, lib.path, m.s[cfsDynLibInit])
+        else:
+          doLoad(i + 1)
 
-  if lib.name == "": internalError(m.config, "loadDynamicLib")
+  else:
+    var p = newProc(nil, m)
+    p.options.excl optStackTrace
+    p.flags.incl nimErrorFlagDisabled
+    var dest: TLoc = initLoc(locTemp, lib.path, OnStack)
+    dest.snippet = getTempName(m)
+    m.s[cfsDynLibInit].addVar(name = rdLoc(dest), typ = getTypeDesc(m, lib.path.typ, dkVar))
+    expr(p, lib.path, dest)
+
+    m.s[cfsVars].add(extract(p.s(cpsLocals)))
+    m.s[cfsDynLibInit].add(extract(p.s(cpsInit)))
+    m.s[cfsDynLibInit].add(extract(p.s(cpsStmts)))
+    let rd = rdLoc(dest)
+    m.s[cfsDynLibInit].addAssignment(tmp,
+      cCall(loadFn, rd))
+    m.s[cfsDynLibInit].addSingleIfStmt(cOp(Not, tmp)):
+      m.s[cfsDynLibInit].addCallStmt(loadErrorFn, rd)
+
+  result = tmp
 
 proc isDeferredDynlib(sym: PSym): bool =
   result = false
@@ -1408,7 +1411,6 @@ proc mangleDynLibProc(m: BModule; sym: PSym): Rope =
   # we have to build this as a single rope in order not to trip the
   # optimization in genInfixCall, see test tests/cpp/t8241.nim
   if sfCompilerProc in sym.flags:
-    # NOTE: sym.loc.snippet is the external name!
     result = rope(sym.name.s)
   elif m.config.cmd == cmdNifC and isDeferredDynlib(sym):
     # Process-local symbol IDs can alias unrelated imports in another TU.
@@ -1442,14 +1444,12 @@ proc addDynLibVar(m: BModule; sym: PSym; typ: Snippet) =
     m.s[cfsVars].addVar(name = sym.loc.snippet, typ = typ)
 
 proc symInDynamicLib(m: BModule, sym: PSym) =
-  var lib = sym.annex
+  let lib = sym.annex
   let isCall = isGetProcAddr(lib)
-  var extname = sym.loc.snippet
-  if not isCall: loadDynamicLib(m, lib)
-  var tmp = mangleDynLibProc(m, sym)
+  let libName = if not isCall: loadDynamicLib(m, lib) else: ""
+  let tmp = mangleDynLibProc(m, sym)
   let deferredIc = m.config.cmd == cmdNifC and isDeferredDynlib(sym)
-  backendEnsureMutable sym
-  sym.locImpl.snippet = tmp             # from now on we only need the internal name
+  let extname = setDynLibSymbolName(m, sym, tmp)
   sym.typ.sym = nil           # generate a new name
   inc(m.labels, 2)
   if isCall:
@@ -1490,7 +1490,7 @@ proc symInDynamicLib(m: BModule, sym: PSym) =
     m.s[cfsDynLibInit].addAssignment(tmp,
       cCast(getTypeDesc(m, sym.typ, dkVar),
         cCall(fn,
-          lib.name,
+          libName,
           makeCString($extname))))
   let typ = getTypeDesc(m, sym.loc.t, dkVar)
   if deferredIc:
@@ -1504,13 +1504,10 @@ proc symInDynamicLib(m: BModule, sym: PSym) =
     addDynLibVar(m, sym, typ)
 
 proc varInDynamicLib(m: BModule, sym: PSym) =
-  var lib = sym.annex
-  var extname = sym.loc.snippet
-  loadDynamicLib(m, lib)
+  let libName = loadDynamicLib(m, sym.annex)
   incl(sym, lfIndirect)
-  var tmp = mangleDynLibProc(m, sym)
-  backendEnsureMutable sym
-  sym.locImpl.snippet = tmp             # from now on we only need the internal name
+  let tmp = mangleDynLibProc(m, sym)
+  let extname = setDynLibSymbolName(m, sym, tmp)
   inc(m.labels, 2)
   let t = ptrType(getTypeDesc(m, sym.typ, dkVar))
   # cgsym has side effects, do it first:
@@ -1518,13 +1515,12 @@ proc varInDynamicLib(m: BModule, sym: PSym) =
   m.s[cfsDynLibInit].addAssignment(tmp,
     cCast(t,
       cCall(fn,
-        lib.name,
+        libName,
         makeCString($extname))))
   addDynLibVar(m, sym, t)
 
 proc symInDynamicLibPartial(m: BModule, sym: PSym) =
-  backendEnsureMutable sym
-  sym.locImpl.snippet = mangleDynLibProc(m, sym)
+  discard setDynLibSymbolName(m, sym, mangleDynLibProc(m, sym))
   sym.typ.sym = nil           # generate a new name
 
 proc cgsymImpl(m: BModule; sym: PSym) {.inline.} =
@@ -1538,6 +1534,15 @@ proc cgsym(m: BModule, name: string) =
   let sym = magicsys.getCompilerProc(m.g.graph, name)
   if sym != nil:
     cgsymImpl m, sym
+    if m.config.cmd == cmdNifC and sym.kind in routineKinds:
+      # The caller writes `name` into the C text itself, unmarked: the merge
+      # stage cannot see that use, so it is recorded explicitly. Uses
+      # through `cgsymValue` (and `#name` in `ropecg`) carry the marked name.
+      # Inside a proc (or RTTI init) it is an invisible use of that definition.
+      let r = stripCnifMarks(sym.loc.snippet)
+      if m.icProcDepth > 0:
+        if r notin m.icProcUses: m.icProcUses.add r
+      elif r notin m.icCgsymRoots: m.icCgsymRoots.add r
   else:
     rawMessage(m.config, errGenerated, "system module needs: " & name)
 
@@ -1833,7 +1838,7 @@ proc resultDestructorCpp(p: BProc; prc: PSym; res: PSym; procBody: PNode): PNode
         arg = newTreeIT(nkHiddenAddr, res.info, makePtrType(res.typ, p.module.idgen), arg)
       result = newTreeI(nkCall, res.info, newSymNode(op), arg)
 
-proc genProcLvl3*(m: BModule, prc: PSym) =
+proc genProcLvl3Impl(m: BModule, prc: PSym) =
   if m.config.cmd == cmdNifC:
     fillBackendName(m, prc)
     if (prc.disamb and (InstanceDisambBit or HookDisambBit)) != 0'i32 and
@@ -1908,6 +1913,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
 
   # `=destroy(result)` to run when the body raises, see `resultDestructorCpp`:
   var resultCleanup: PNode = nil
+  var cleanedResult: PSym = nil
   if sfPure notin prc.flags and prc.typ.returnType != nil:
     if resultPos >= prc.ast.len:
       internalError(m.config, prc.info, "proc has no result symbol")
@@ -1924,6 +1930,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
         assignLocalVar(p, resNode)
         assert(res.loc.snippet != "")
         resultCleanup = resultDestructorCpp(p, prc, res, procBody)
+        if resultCleanup != nil: cleanedResult = res
         let paths = allPathsAsgnResult(p, procBody)
         if p.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc} and
             paths == InitSkippable and resultCleanup == nil:
@@ -2008,6 +2015,10 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
     p.s(cpsStmts).addLineEndIndent(" catch (...) {")
     genRestoreFrameAfterException(p)
     genStmts(p, resultCleanup)
+    # bug #26864: with NRVO plus g++'s return slot optimization for
+    # `dest = call()`, `result` can be the caller's `dest`, which the caller
+    # destroys again. Leave it in the moved-from state so that is a no-op.
+    resetLoc(p, cleanedResult.locImpl)
     p.s(cpsStmts).addLineEnd("throw;")
     p.s(cpsStmts).addLineEndDedent("}")
   icProfStop(tGenBody)
@@ -2065,7 +2076,12 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
     # cfsProcs emitters (NimMain block, trav markers, ...) never end up
     # inside a definition's span.
     var defFlags = ""
-    if sfExportc in prc.flags or sfConstructor in prc.flags: defFlags.add 'x'
+    # A compilerproc is `exportc` only to fix its C name: like in whole-program
+    # codegen it is generated when used, so it is no root (unless exported
+    # from a library).
+    if (sfExportc in prc.flags and sfCompilerProc notin prc.flags) or
+        sfConstructor in prc.flags or lfExportLib in prc.loc.flags:
+      defFlags.add 'x'
     if sfCompilerProc in prc.flags: defFlags.add 'c'
     if prc.kind == skMethod or sfDispatcher in prc.flags: defFlags.add 'm'
     if (prc.typ == nil or prc.typ.callConv != ccInline) and
@@ -2094,6 +2110,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
       if sfCppMember * prc.flags != {}: icNifName(m, prc)
       else: stripCnifMarks(prc.loc.snippet)
     m.s[cfsProcs].add(cnifDefDirective(defName, defFlags, icNifName(m, prc)))
+    for u in m.icProcUses: m.s[cfsProcs].add(cnifUse(u))
     let pushed = icTargetPush(m, prc)
     m.s[cfsProcs].add(extract(generatedProc))
     if pushed: icTargetPop(m)
@@ -2111,6 +2128,17 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
           getModuleDllPath(m, prc),
           '"' & prc.loc.snippet & '"',
           cCast(CPointer, prc.loc.snippet & "_actual"))
+
+proc genProcLvl3*(m: BModule, prc: PSym) =
+  if m.config.cmd == cmdNifC:
+    # collect the compilerprocs `cgsym` demands by name for this proc's text
+    var saved = move m.icProcUses
+    inc m.icProcDepth
+    genProcLvl3Impl(m, prc)
+    dec m.icProcDepth
+    swap m.icProcUses, saved
+  else:
+    genProcLvl3Impl(m, prc)
 
 proc requiresExternC(m: BModule; sym: PSym): bool {.inline.} =
   result = (sfCompileToCpp in m.module.flags and
@@ -2143,11 +2171,9 @@ proc genProcPrototype(m: BModule, sym: PSym) =
     # the owner is another member of this process's batch. Mirrored rather than
     # called, because `findPendingModule` creates a `BModule` on demand and a
     # prototype has no business doing that.
-    let owner = getModule(sym)
     let emittedByABatchSibling =
-      owner != nil and owner.kind == skModule and
-      owner.position != m.module.position and
-      m.g.icEmitted.contains(owner.position)
+      sym.itemId.module != m.module.position and
+      m.g.icEmitted.contains(sym.itemId.module)
     if m.config.cmd == cmdNifC and m.config.icBackendStage == "cg" and
         not emittedByABatchSibling:
       # This TU emits the DEFINITION itself: `symInDynamicLib` follows this call
@@ -2402,8 +2428,14 @@ proc getCopyright(conf: ConfigRef; cfile: Cfile): Rope =
       result.add "/* Command for C compiler: assembled by the link stage\L" &
                  "   from every module's recorded C directives. */\L"
     else:
+      # The nimcache is where this file and its object live, so its location
+      # says nothing about how the file is compiled. Spelling it out would
+      # make the text, and with it every compiler cache keyed on the text,
+      # depend on where the cache directory is. The rest of the command stays,
+      # as a changed command has to recompile (see `shouldRecompile`).
+      let nimcache = getNimcacheDir(conf).string & DirSep
       result.add ("/* Command for C compiler:$n   $1 */$N") %
-          [rope(getCompileCFileCmd(conf, cfile))]
+          [rope(getCompileCFileCmd(conf, cfile).replace(nimcache, "$nimcache" & DirSep))]
 
 proc getFileHeader(conf: ConfigRef; cfile: Cfile): Rope =
   var res = newBuilder(getCopyright(conf, cfile))
@@ -2874,9 +2906,8 @@ proc hcrGetProcLoadCode(builder: var Builder, m: BModule, sym, prefix, handle, g
   assert prc != nil
   fillProcLoc(m, son(prc.ast, namePos))
 
-  var tmp = mangleDynLibProc(m, prc)
-  backendEnsureMutable prc
-  prc.locImpl.snippet = tmp
+  let tmp = mangleDynLibProc(m, prc)
+  discard setDynLibSymbolName(m, prc, tmp)
   prc.typ.sym = nil
 
   if not containsOrIncl(m.declaredThings, prc.id):
@@ -3124,6 +3155,7 @@ proc genModule(m: BModule, cfile: Cfile): Rope =
     # close the definitions section: the init procs that follow belong to
     # the artifact's top level (always-run code, hence liveness roots)
     res.add(cnifEndDefs())
+    for r in m.icCgsymRoots: res.add(cnifUse(r))
 
   if m.s[cfsInitProc].buf.len > 0:
     moduleIsEmpty = false

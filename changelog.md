@@ -209,6 +209,9 @@ parameter and result types, not just their source-level shape. Use
   (e.g. ``[^\n]``) raise `EInvalidPeg` instead of `IndexDefect`. An empty
   capture `{}` with no previous capture is now a no-op instead of
   underflowing the matcher's capture array.
+- `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
+  past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
+  `IndexDefect`.
 
 ## Language changes
 
@@ -300,6 +303,9 @@ parameter and result types, not just their source-level shape. Use
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
   reload now stops the program with a message naming the global.
+
+- Hot code reloading does the same for a `{.threadvar.}` whose type changed:
+  the slot kept for a thread was read with the new layout.
 
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.

@@ -23,7 +23,7 @@ type
                                 ## subject to change.
     queue: Deque[T]
     finished: bool
-    cb: proc () {.closure, gcsafe.}
+    cb: proc (future: FutureStream[T]) {.closure, gcsafe.}
     error*: ref Exception
 
 proc newFutureStream*[T](fromProc = "unspecified"): FutureStream[T] =
@@ -47,7 +47,7 @@ proc complete*[T](future: FutureStream[T]) =
   assert(future.error == nil, "Trying to complete failed stream")
   future.finished = true
   if not future.cb.isNil:
-    future.cb()
+    future.cb(future)
 
 proc fail*[T](future: FutureStream[T], error: ref Exception) =
   ## Completes `future` with `error`.
@@ -55,7 +55,7 @@ proc fail*[T](future: FutureStream[T], error: ref Exception) =
   future.finished = true
   future.error = error
   if not future.cb.isNil:
-    future.cb()
+    future.cb(future)
 
 proc `callback=`*[T](future: FutureStream[T],
     cb: proc (future: FutureStream[T]) {.closure, gcsafe.}) =
@@ -67,10 +67,9 @@ proc `callback=`*[T](future: FutureStream[T],
   ##
   ## If the future stream already has data or is finished then `cb` will be
   ## called immediately.
-  proc named() = cb(future)
-  future.cb = named
+  future.cb = cb
   if future.queue.len > 0 or future.finished:
-    callSoon(future.cb)
+    callSoon(proc () = cb(future))
 
 proc finished*[T](future: FutureStream[T]): bool =
   ## Check if a `FutureStream` is finished. `true` value means that
@@ -94,7 +93,7 @@ proc write*[T](future: FutureStream[T], value: T): Future[void] =
   # TODO: Implement limiting of the streams storage to prevent it growing
   # infinitely when no reads are occurring.
   future.queue.addLast(value)
-  if not future.cb.isNil: future.cb()
+  if not future.cb.isNil: future.cb(future)
   result.complete()
 
 proc read*[T](future: FutureStream[T]): owned(Future[(bool, T)]) =
@@ -113,7 +112,7 @@ proc read*[T](future: FutureStream[T]): owned(Future[(bool, T)]) =
     if resFut.finished: return
 
     # We don't want this callback called again.
-    #future.cb = nil
+    #fs.cb = nil
 
     # The return value depends on whether the FutureStream has finished.
     var res: (bool, T)
@@ -132,9 +131,9 @@ proc read*[T](future: FutureStream[T]): owned(Future[(bool, T)]) =
     # If the saved callback isn't nil then let's call it.
     if not savedCb.isNil:
       if fs.queue.len > 0:
-        savedCb()
+        savedCb(fs)
       else:
-        future.cb = savedCb
+        fs.cb = savedCb
 
   if future.queue.len > 0 or future.finished:
     newCb(future)
