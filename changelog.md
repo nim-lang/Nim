@@ -328,6 +328,11 @@ parameter and result types, not just their source-level shape. Use
   to dispatch before; `std/logging` works with it now. A thread-local
   variable keeps its value, for each thread, when its module is reloaded.
 
+- A new warning, `UnreachableExcept`, reports an `except` branch for a type
+  whose base type an earlier branch of the same `try` already catches: such a
+  branch never runs. A subtype listed next to its base type in one branch
+  (`except ValueError, KeyError:`) is not reported, since the branch runs.
+
 - A new parser warning, `NotCmp`, reports `not` as the left operand of a
   comparison: `not a == b` is `(not a) == b`, which for an integer `a`
   compares its bitwise complement. The meaning of the code does not change;
