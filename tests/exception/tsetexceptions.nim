@@ -65,17 +65,68 @@ proc passThrough() =
 passThrough()
 doAssert getCurrentException() == nil
 
-when not defined(cpp):
-  # cpp: a try nested in an except loses the outer exception (a separate problem)
-  proc nestedInExcept() =
+proc nestedInExcept() =
+  try:
+    raise newException(ValueError, "first")
+  except ValueError:
+    try:
+      raise newException(IOError, "second")
+    except IOError:
+      doAssert getCurrentExceptionMsg() == "second"
+    doAssert getCurrentExceptionMsg() == "first"
+
+nestedInExcept()
+doAssert getCurrentException() == nil
+
+# An exception that leaves an except branch some other way than a raise
+# statement of the branch: the handled one does not stay current behind it.
+proc uncaughtInNestedTry() =
+  try:
     try:
       raise newException(ValueError, "first")
     except ValueError:
       try:
         raise newException(IOError, "second")
-      except IOError:
-        doAssert getCurrentExceptionMsg() == "second"
-      doAssert getCurrentExceptionMsg() == "first"
+      except KeyError:
+        doAssert false
+  except IOError:
+    doAssert getCurrentExceptionMsg() == "second"
 
-  nestedInExcept()
-  doAssert getCurrentException() == nil
+uncaughtInNestedTry()
+doAssert getCurrentException() == nil
+
+proc raiseSecond() =
+  raise newException(IOError, "second")
+
+proc raisingCallInExcept() =
+  try:
+    try:
+      raise newException(ValueError, "first")
+    except ValueError:
+      raiseSecond()
+  except IOError:
+    doAssert getCurrentExceptionMsg() == "second"
+
+raisingCallInExcept()
+doAssert getCurrentException() == nil
+
+var raisedAgain: ref Exception
+proc raiseAgain() = raise raisedAgain
+
+proc raiseAgainFromNestedExcept() =
+  # an exception further down the chain raised again while another is current
+  try:
+    try:
+      raise newException(ValueError, "first")
+    except ValueError:
+      raisedAgain = getCurrentException()
+      try:
+        raise newException(IOError, "second")
+      except IOError:
+        raiseAgain()
+  except ValueError:
+    doAssert getCurrentExceptionMsg() == "first"
+
+raiseAgainFromNestedExcept()
+doAssert getCurrentException() == nil
+raisedAgain = nil
