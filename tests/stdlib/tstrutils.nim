@@ -834,6 +834,9 @@ bar
       # bug #6589
       when not defined(js):
         doAssert formatFloat(123.456, ffScientific, precision = -1) == "1.234560e+02"
+        # a three digit exponent comes out untouched (the Windows fix-up of
+        # "e+005" reads the same characters)
+        doAssert formatFloat(1e100, ffScientific, 3) == "1.000e+100"
 
   block: # `%`
     doAssert "$# $3 $# $#" % ["a", "b", "c"] == "a c b c"
@@ -1043,6 +1046,248 @@ bar
     doAssert "abc \0 def".find("def") == 6
     doAssert "abc \0 def".find('d') == 6
 
+
+  block: # % and format: braced names, missing keys and bad format strings
+    doAssert "${animal} eats ${food}." % ["animal", "The cat", "food", "fish"] ==
+      "The cat eats fish."
+    doAssert "$animal" % ["animal", "cat"] == "cat"
+    doAssert "${a1}" % ["a1", "v"] == "v"
+    doAssert "${10}" % ["1", "2", "3", "4", "5", "6", "7", "8", "9", "X"] == "X"
+    doAssert "$-1 $-2" % ["a", "b"] == "b a"
+    doAssert format("$1 and $2", 1, "x") == "1 and x"
+    rejectParse "${missing}" % ["a", "b"]
+    rejectParse "$missing" % ["a", "b"]
+    rejectParse "$# $#" % ["a"]
+    rejectParse "${3}" % ["a"]
+    rejectParse "${0}" % ["a"]
+    rejectParse "${abc" % ["x", "y"]
+    rejectParse "$!" % ["a"]
+
+  block: # replace, replaceWord and multiReplace with a match at the start and in the middle
+    doAssert "abcabc".replace("b", "XY") == "aXYcaXYc"
+    doAssert "Xa".replace("X", "-") == "-a"
+    doAssert "aXbX".replace("X", "-") == "a-b-"
+    doAssert "abcabxy".replace("ab", "Z") == "ZcZxy"
+    doAssert "abd".replace("bc", "X") == "abd"
+    doAssert "abcabc".replace("bc", "X") == "aXaX"
+    doAssert "abcb".replace('b', 'x') == "axcx"
+    doAssert "a b c".replaceWord("b", "X") == "a X c"
+    doAssert "foo bar".replaceWord("bar", "X") == "foo X"
+    doAssert "abc".multiReplace(("", "x")) == "abc"
+    doAssert "ab".multiReplace(("", "x"), ("a", "b")) == "bb"
+
+  block: # stripLineEnd
+    template check(input, expected: string) =
+      var s = input
+      s.stripLineEnd
+      doAssert s == expected
+    check("", "")
+    check("foo", "foo")
+    check("foo\n", "foo")
+    check("a\n", "a")
+    check("\n", "")
+    check("foo\r\n", "foo")
+    check("\r\n", "")
+    check("a\r", "a")
+    check("a\v", "a")
+    check("a\f", "a")
+    check("foo\n\n", "foo\n")
+
+  block: # abbrev
+    doAssert abbrev("foo", ["college", "faculty", "industry"]) == -1
+    doAssert abbrev("col", ["college", "faculty", "industry"]) == 0
+    doAssert abbrev("ind", ["college", "faculty", "industry"]) == 2
+    doAssert abbrev("fa", ["faculty", "faculties"]) == -2
+    doAssert abbrev("fac", ["college", "faculty", "faculties"]) == -2
+    doAssert abbrev("faculty", ["college", "faculty", "faculties"]) == 1
+
+  block: # escape and unescape
+    doAssert escape("a\\'\"\x01") == "\"a\\\\\\'\\\"\\x01\""
+    doAssert escape("\xFF", "", "") == "\\xFF"
+    doAssert escape("", "", "") == ""
+    doAssert unescape("\"abc\"") == "abc"
+    doAssert unescape("\\\\\\'\\\"", "", "") == "\\'\""
+
+  block: # validIdentifier
+    doAssert not validIdentifier("")
+    doAssert validIdentifier("a")
+    doAssert validIdentifier("ab_1")
+    doAssert not validIdentifier("1a")
+    doAssert not validIdentifier("a!")
+
+  block: # tokenize
+    var toks: seq[(string, bool)] = @[]
+    for t in tokenize("  this is an  example  "): toks.add t
+    doAssert toks == @[("  ", true), ("this", false), (" ", true), ("is", false),
+                       (" ", true), ("an", false), ("  ", true), ("example", false),
+                       ("  ", true)]
+    toks = @[]
+    for t in tokenize("ab"): toks.add t
+    doAssert toks == @[("ab", false)]
+    toks = @[]
+    for t in tokenize(""): toks.add t
+    doAssert toks.len == 0
+
+  block: # toHex without len, toHex of 0, toOctal, toBin and toOct of length 1
+    doAssert toHex(1984'i16) == "07C0"
+    doAssert toHex(0'i16) == "0000"
+    doAssert toHex(0'u16) == "0000"
+    doAssert toHex(0, 4) == "0000"
+    doAssert toHex(0'i32, 4) == "0000"
+    when hasWorkingInt64:
+      doAssert toHex(-1'i8) == "FF"
+      doAssert toHex(1984'i64) == "00000000000007C0"
+      doAssert toHex(0'u64, 4) == "0000"
+    doAssert toOctal('a') == "141"
+    doAssert toOctal('1') == "061"
+    doAssert toOctal('\0') == "000"
+    doAssert toOctal('\255') == "377"
+    doAssert toBin(1, 1) == "1"
+    doAssert toBin(0, 1) == "0"
+    doAssert toOct(7, 1) == "7"
+
+  block: # normalize and capitalizeAscii
+    doAssert normalize("ABC") == "abc"
+    doAssert normalize("AB") == "ab"
+    doAssert normalize("Foo_bar") == "foobar"
+    doAssert normalize("Foo_bar").len == 6
+    doAssert normalize("a_b_c") == "abc"
+    doAssert normalize("_") == ""
+    doAssert capitalizeAscii("") == ""
+    doAssert capitalizeAscii("a") == "A"
+    doAssert capitalizeAscii("ab") == "Ab"
+    doAssert capitalizeAscii("foo") == "Foo"
+
+  block: # fromBin, fromOct, fromHex and the parse funcs: valid input and rejection
+    doAssert fromBin[int]("1") == 1
+    doAssert fromBin[int]("0b_101") == 5
+    rejectParse fromBin[int]("")
+    rejectParse fromBin[int]("102")
+    doAssert fromOct[int]("1") == 1
+    doAssert fromOct[int]("0o17") == 15
+    rejectParse fromOct[int]("")
+    rejectParse fromOct[int]("178")
+    doAssert fromHex[int]("1") == 1
+    doAssert fromHex[int]("0xFF") == 255
+    rejectParse fromHex[int]("")
+    rejectParse fromHex[int]("12g")
+    doAssert parseInt("-0042") == -42
+    rejectParse parseInt("")
+    doAssert parseBiggestInt("12") == 12
+    rejectParse parseBiggestInt("")
+    doAssert parseUInt("12") == 12u
+    doAssert parseUInt("5") == 5u
+    rejectParse parseUInt("")
+    rejectParse parseUInt("12a")
+    rejectParse parseBiggestUInt("")
+    doAssert parseBool("yes")
+    doAssert parseBool("ON")
+    doAssert not parseBool("no")
+    doAssert not parseBool("off")
+    rejectParse parseBool("maybe")
+    rejectParse parseHexStr("\xFF\xFF")
+
+  block: # PrintableChars
+    doAssert PrintableChars == Letters + Digits + PunctuationChars + Whitespace
+    doAssert 'a' in PrintableChars and '5' in PrintableChars
+    doAssert '!' in PrintableChars and ' ' in PrintableChars and '\t' in PrintableChars
+    doAssert '\0' notin PrintableChars
+
+  block: # split with a separator that ends past the end of the string
+    doAssert "a".split("a\0") == @["a"]
+    doAssert "a".split("a\0\0") == @["a"]
+
+  block: # the split, rsplit and splitWhitespace iterators without maxsplit
+    var r: seq[string]
+    for x in "a,b,c".split(','): r.add x
+    doAssert r == @["a", "b", "c"]
+    r = @[]
+    for x in "a--b--c".split("--"): r.add x
+    doAssert r == @["a", "b", "c"]
+    r = @[]
+    for x in "a,b,c".rsplit(','): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in "a,b,c".rsplit({','}): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in "a--b--c".rsplit("--"): r.add x
+    doAssert r == @["c", "b", "a"]
+    r = @[]
+    for x in " a b c".splitWhitespace: r.add x
+    doAssert r == @["a", "b", "c"]
+
+  block: # intToStr, align and alignLeft with short input
+    doAssert intToStr(5) == "5"
+    doAssert intToStr(0) == "0"
+    doAssert align("a", 3) == "  a"
+    doAssert align("", 2) == "  "
+    doAssert alignLeft("a", 3) == "a  "
+
+  block: # startsWith, endsWith and continuesWith at the ends of the string
+    doAssert not "".startsWith('\0')
+    doAssert not "".startsWith('a')
+    doAssert "a".startsWith('a')
+    doAssert not "".endsWith('a')
+    doAssert "a".endsWith('a')
+    doAssert "abracadabra".continuesWith("ca", 4)
+    doAssert not "abracadabra".continuesWith("ca", 5)
+    doAssert not "ab".continuesWith("b\0", 1)
+
+  block: # removePrefix and removeSuffix with a set on short strings
+    var s = ""
+    s.removePrefix({'a'})
+    doAssert s == ""
+    s = "a"
+    s.removeSuffix({'a'})
+    doAssert s == ""
+
+  block: # addSep
+    var s = "a"
+    s.addSep()
+    doAssert s == "a, "
+    var e = ""
+    e.addSep()
+    doAssert e == ""
+    var p = "["
+    p.addSep(startLen = 1)
+    doAssert p == "["
+
+  block: # find with a SkipTable, and the defaults of find and rfind
+    let t = initSkipTable("ab")
+    doAssert find(t, "abab", "ab") == 0
+    doAssert find(t, "xxab", "ab") == 2
+    doAssert "abc".find('a') == 0
+    doAssert "abc".find({'a'}) == 0
+    doAssert "xxA".find({'A'}, 0, 0) == -1
+    doAssert "abc".rfind({'a'}) == 0
+    doAssert "abc".contains({'a'})
+    doAssert not "abc".contains({'z'})
+
+  block: # count with one character, and countLines with CR and CRLF
+    doAssert count("abca", {'a'}) == 2
+    doAssert count("abca", "a") == 2
+    doAssert countLines("\c\l") == 2
+    doAssert countLines("\c\c") == 3
+    doAssert countLines("a\c\lb") == 2
+    doAssert countLines("a\c") == 2
+
+  block: # insertSep when the leading non-digits are not a prefix
+    doAssert insertSep("a1bc") == "a_1bc"
+
+  block: # float formatting: default precision, -0.0, trimZeros and formatEng
+    disableVm:
+      doAssert formatBiggestFloat(0.5, ffDecimal) == "0.5000000000000000"
+      doAssert formatFloat(0.5, ffDecimal) == "0.5000000000000000"
+      doAssert formatBiggestFloat(-0.0, ffDecimal, 1) == "-0.0"
+      doAssert formatBiggestFloat(100.0, ffDecimal, 1) == "100.0"
+      when not defined(js): # js writes "1.50e+5"
+        doAssert formatBiggestFloat(1.5e5, ffScientific, 2) == "1.50e+05"
+      var x = ".5000"
+      x.trimZeros()
+      doAssert x == ".5"
+      doAssert formatEng(1.0 / 3.0) == "333.3333333333e-3"
+      doAssert formatEng(2e18, siPrefix = true) == "2 E"
 
 static: main()
 main()
