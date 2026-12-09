@@ -193,7 +193,8 @@ jobs:
       # Keep one cache per job. Every devel push saves a new entry for each job, and the
       # repository's 10 GB hold only about two pushes of them, so GitHub evicted entries
       # before the next run could read them; the slowest jobs (macOS) were hit most.
-      # Deletes the entries of this job that are older than the one just saved.
+      # ci/ccache_prune.nim deletes the entries of this job that are older than the one just saved.
+      # It is built with the nim of this job; when the build failed, the old entries stay until the next run.
       - name: 'ccache: delete older entries'
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1' && steps.ccache-save.outcome == 'success'
         continue-on-error: true
@@ -204,12 +205,8 @@ jobs:
           KEY: ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.sha }}
         run: |
           set -eo pipefail
-          list="$RUNNER_TEMP/ccache-entries.json"
-          gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key,createdAt > "$list"
-          own=$(jq -r --arg k "$KEY" '.[] | select(.key == $k) | .createdAt' "$list")
-          if [ -z "$own" ]; then echo "::warning::$KEY is not listed; nothing deleted"; exit 0; fi
-          jq -r --arg k "$KEY" --arg t "$own" '.[] | select(.key != $k and .createdAt < $t) | .id' "$list" |
-            while read -r id; do echo "deleting cache $id"; gh cache delete -R "$GITHUB_REPOSITORY" "$id"; done
+          nim c -r --hints:off --out:"$RUNNER_TEMP/test_ccache_prune" ci/test_ccache_prune.nim
+          nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
 
       - name: 'Save package sources'
         if: success() && steps.source-setup.outputs.populate == 'true'
