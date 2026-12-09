@@ -136,7 +136,13 @@ proc commandCompileToC(graph: ModuleGraph) =
   # optGenStaticLib isn't supported by the JSON build script machinery
   # a project read from stdin has been read already; the subprocess would find
   # stdin empty
-  if {optSpawnCodegen, optCompileOnly, optHotCodeReloading, optUseNimcache, optGenStaticLib} * conf.globalOptions == {optSpawnCodegen} and
+  # The child replays the parent's command line, so it must not decide its
+  # role from the user's options (which may well clear `optCompileOnly`,
+  # bug #26921): the role is fixed by `--codegenChild` instead.
+  if conf.isCodegenChild:
+    # the parent runs the C compiler and linker from the JSON build instructions
+    conf.globalOptions.incl optCompileOnly
+  elif {optSpawnCodegen, optCompileOnly, optHotCodeReloading, optUseNimcache, optGenStaticLib} * conf.globalOptions == {optSpawnCodegen} and
       not conf.projectIsStdin:
     extccomp.spawnCodegenSubprocess(conf)
     return # Subprocess handled everything; skip in-process compilation
