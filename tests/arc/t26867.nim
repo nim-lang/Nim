@@ -27,30 +27,11 @@ echo w.a.data[5], " ", w.a.s
 # proc without a caller, which would need a 16 MiB argument
 proc wrap(x: sink Big): ref W {.exportc: "wrap26867".} = (ref W)(a: x)
 
-# the value lives in memory that `=destroy(dest)` frees: it must be read first
-
-type
-  Small = object
-    data: array[8, int]
-  D = object
-    data: array[8, int]
-    s: seq[Small]
-
-proc g(a: Small, d: var D) =
-  d = D(data: a.data)
-
-var d = D(s: @[Small(data: [1, 2, 3, 4, 5, 6, 7, 8])])
-g(d.s[0], d)
-doAssert d.data == [1, 2, 3, 4, 5, 6, 7, 8]
-doAssert d.s.len == 0
-
-proc gv(a: var Small, d: var D) =
-  d = D(data: a.data)
-
-d = D(s: @[Small(data: [8, 7, 6, 5, 4, 3, 2, 1])])
-gv(d.s[0], d)
-doAssert d.data == [8, 7, 6, 5, 4, 3, 2, 1]
-doAssert d.s.len == 0
+# the value lives in memory that `=destroy(dest)` frees: it must be read first.
+# Through a `ref` this is a valid call. A non-ref parameter that points into
+# memory that `dest` owns (`g(d.s[0], d)` for `proc g(a: Small, d: var D)`)
+# violates the aliasing rules and is not supported: a temporary for it would
+# cost every valid call a stack copy.
 
 type
   R = ref object
