@@ -1902,6 +1902,7 @@ proc mayCallOrRaise(p: BProc; n: PNode): bool =
   ## Whether evaluating `n` can run code that reads a location it does not
   ## mention (a call that is not a side effect free routine) or can raise.
   ## Defects are ignored here, like for `preventNrvo`.
+  if n.isCompileTimeOnlyNode: return false
   case n.kind
   of nkCallKinds:
     let fn = n.firstSon
@@ -1920,11 +1921,69 @@ proc mayCallOrRaise(p: BProc; n: PNode): bool =
       nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
       nkMacroDef, nkTemplateDef:
     return false
+  of nkObjConstr:
+    # the first son is the type; after a template expansion it can be a
+    # generic invocation such as `G[int]` that looks like a call (bug #26907)
+    for it in sonsFrom(n, 1):
+      if mayCallOrRaise(p, it): return true
+    return false
   else:
     discard
   result = false
   for it in sons(n):
     if mayCallOrRaise(p, it): return true
+
+proc mayWrite(n: PNode): bool =
+  ## Whether evaluating `n` can write to a location. Used to decide whether
+  ## a plain read can be evaluated after `n` instead of before it.
+  if n.isCompileTimeOnlyNode: return false
+  case n.kind
+  of nkCallKinds:
+    let fn = n.firstSon
+    if fn.kind != nkSym or fn.sym.kind notin routineKinds or
+        (fn.sym.magic == mNone and sfNoSideEffect notin fn.sym.flags):
+      return true
+    # a side effect free routine can still write through what it receives
+    let t = fn.sym.typ
+    if t == nil: return true
+    for i in 1..<t.len:
+      if t[i].skipTypes(abstractInst).kind in {tyVar, tyPtr, tyPointer, tyRef,
+          tyProc, tyOpenArray, tyVarargs}:
+        return true
+  of nkAsgn, nkFastAsgn, nkSinkAsgn, nkRaiseStmt, nkVarSection, nkLetSection,
+      nkWhileStmt, nkForStmt, nkTryStmt, nkHiddenAddr, nkAddr:
+    return true
+  of nkSym, nkEmpty, nkType, nkNilLit, nkCharLit..nkUInt64Lit,
+      nkFloatLit..nkFloat128Lit, nkStrLit..nkTripleStrLit, nkLambdaKinds:
+    return false
+  of nkObjConstr:
+    for it in sonsFrom(n, 1):
+      if mayWrite(it): return true
+    return false
+  else:
+    discard
+  result = false
+  for it in sons(n):
+    if mayWrite(it): return true
+
+proc needsHoisting(p: BProc; values: seq[PNode]; aliased: bool): seq[bool] =
+  ## Which of the constructor values have to be evaluated into a temporary
+  ## before the destination is written to. If a value can read the destination
+  ## (`aliased`) every value that is not inert is hoisted. Otherwise the
+  ## destination is only observable by a call or a raise: then only the values
+  ## that can call or raise are hoisted, so that e.g. a huge array that is
+  ## merely copied does not end up in a stack temporary (bug #26909).
+  ## A plain read is evaluated after the hoisted values then, which is only
+  ## valid if no hoisted value that follows it can write to a location.
+  result = newSeq[bool](values.len)
+  var laterWrites = false
+  for i in countdown(values.high, 0):
+    let v = values[i]
+    if v == nil or isInertValue(v):
+      result[i] = false
+    elif aliased or laterWrites or mayCallOrRaise(p, v) or mayWrite(v):
+      result[i] = true
+      if mayWrite(v): laterWrites = true
 
 proc constrObservesDest(p: BProc; d: TLoc; values: PNode; first: int): bool =
   ## bug #26712: `dest = Constr(...)` is constructed in place. That is only
@@ -1971,24 +2030,29 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # whole (potentially huge) object in a temporary (bug #26417).
   var hoisted: seq[TLoc] = @[]
   # The reverse check (`pfBidirectional`) is required: a field value can read
-  # the destination through a call, a closure or another `var` parameter, or
-  # raise after the destination was already overwritten (bug #26687). Since
-  # the values are hoisted into field sized temporaries, it is cheap.
-  if not useTemp and (isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo or
-                     constrObservesDest(p, d, e, 1)):
-    for it in sonsFrom(e, 1):
-      if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
-        useTemp = true
-        break
-    if not useTemp:
+  # the destination through another `var` parameter or a pointer (bug
+  # #26687). It is decided by the roots of the locations the values read, so a
+  # read of a local or of an unrelated parameter does not count (bug #26904).
+  # Reads by a callee and raises are handled by `constrObservesDest`.
+  if not useTemp:
+    let aliased = isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo
+    if aliased or constrObservesDest(p, d, e, 1):
       for it in sonsFrom(e, 1):
-        let val = it.secondSon
-        if nfPreventCg in it.flags or isInertValue(val):
-          hoisted.add default(TLoc)
-        else:
-          var v = getTemp(p, val.typ)
-          expr(p, val, v)
-          hoisted.add v
+        if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
+          useTemp = true
+          break
+      if not useTemp:
+        var values: seq[PNode] = @[]
+        for it in sonsFrom(e, 1):
+          values.add(if nfPreventCg in it.flags: nil else: it.secondSon)
+        let mask = needsHoisting(p, values, aliased)
+        for i, val in values:
+          if mask[i]:
+            var v = getTemp(p, val.typ)
+            expr(p, val, v)
+            hoisted.add v
+          else:
+            hoisted.add default(TLoc)
 
   var tmp: TLoc = default(TLoc)
   var r: Rope
@@ -3412,15 +3476,19 @@ proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
     var hoisted: seq[TLoc] = @[]
     if d.k == locNone:
       d = getTemp(p, n.typ)
-    elif d.lode != nil and (isPartOf(d.lode, n, {pfStructural}) != arNo or
-                            constrObservesDest(p, d, n, 0)):
-      for ni in sons(n):
-        if isInertValue(ni):
-          hoisted.add default(TLoc)
-        else:
-          var v = getTemp(p, ni.typ)
-          expr(p, ni, v)
-          hoisted.add v
+    elif d.lode != nil:
+      let aliased = isPartOf(d.lode, n, {pfStructural}) != arNo
+      if aliased or constrObservesDest(p, d, n, 0):
+        var values: seq[PNode] = @[]
+        for ni in sons(n): values.add ni
+        let mask = needsHoisting(p, values, aliased)
+        for i, ni in values:
+          if mask[i]:
+            var v = getTemp(p, ni.typ)
+            expr(p, ni, v)
+            hoisted.add v
+          else:
+            hoisted.add default(TLoc)
     for i, ni in isons(n):
       arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
       let lit = cIntLiteral(i)

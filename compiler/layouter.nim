@@ -137,8 +137,9 @@ proc optionalIsGood(em: var Emitter; pos, currentLen: int): bool =
         em.tokens[nlPos] = repeat(' ', ourIndent)
         em.kinds[nlPos] = ltOptionalNewline
         if em.kinds[nlPos+1] == ltSpaces:
-          # inhibit extra spaces when concatenating two lines
-          em.tokens[nlPos+1] = if em.tokens[nlPos-2] == ",": " " else: ""
+          # inhibit extra spaces when concatenating two lines; only an
+          # opening bracket is written without a space after it (#26691, #26692)
+          em.tokens[nlPos+1] = if em.kinds[nlPos-2] == ltSomeParLe: "" else: " "
       result = true
     elif em.tokens[p+1].len < ourIndent:
       result = isLongEnough(lineLen, pos, p)
@@ -580,7 +581,9 @@ proc emitTok*(em: var Emitter; L: Lexer; tok: Token) =
     if endsInAlpha(em): wrSpace(em)
     wr em, lit, ltIdent
 
-  em.lastTok = tok.tokType
+  if tok.tokType != tkComment:
+    # a comment does not change the context of the tokens after it (#26694)
+    em.lastTok = tok.tokType
   em.lastTokWasTerse = lastTokWasTerse
   em.lastLineNumber = tok.line + em.lineSpan
   em.lineSpan = 0
