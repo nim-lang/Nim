@@ -1039,10 +1039,12 @@ when defined(js):
     when nimvm:
       return parseJson(newStringStream(buffer), "input")
     else:
+      var native: JsObject
       try:
-        result = parseNativeJson(buffer).convertObject()
+        native = parseNativeJson(buffer)
       except JsSyntaxError as e:
         raise newException(JsonParsingError, "input: " & $e.message)
+      result = native.convertObject()
 
 else:
   proc parseJson*(buffer: string; rawIntegers = false, rawFloats = false): JsonNode =

@@ -48,7 +48,7 @@ let startMemory = getOccupiedMem()
 for i in 0 .. 10000:
   try:
     discard parseJson"""{ invalid"""
-  except:
+  except JsonParsingError:
     discard
 # memory diff should less than 4M
 doAssert(abs(getOccupiedMem() - startMemory) < 4 * 1024 * 1024)
@@ -484,10 +484,9 @@ block: # parseJson nests as deep as DepthLimit allows
     doAssertRaises(JsonParsingError): discard parseJson(nestedObj(1002))
 
 block: # parseJson rejects a non-string key and a token that cannot start a value
-  when not defined(js):
-    doAssertRaises(JsonParsingError): discard parseJson("{1: 2}")
-    for s in ["]", "}", ",", ":", ""]:
-      doAssertRaises(JsonParsingError): discard parseJson(s)
+  doAssertRaises(JsonParsingError): discard parseJson("{1: 2}")
+  for s in ["]", "}", ",", ":", ""]:
+    doAssertRaises(JsonParsingError): discard parseJson(s)
 
 block: # `pretty`: nested containers, empty containers, the indent width
   let j = parseJson("""{"a": [1, {"b": true}], "c": {}, "d": [], "e": "x"}""")
