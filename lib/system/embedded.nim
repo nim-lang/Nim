@@ -19,6 +19,7 @@ proc nimFrame(s: PFrame) {.compilerRtl, inl, exportc: "nimFrame".} = discard
 proc popFrame {.compilerRtl, inl.} = discard
 
 proc setFrame(s: PFrame) {.compilerRtl, inl.} = discard
+proc getFrame(): PFrame {.compilerRtl, inl.} = nil
 when not gotoBasedExceptions:
   proc pushSafePoint(s: PSafePoint) {.compilerRtl, inl.} = discard
   proc popSafePoint {.compilerRtl, inl.} = discard
