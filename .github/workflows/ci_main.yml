@@ -227,7 +227,14 @@ jobs:
 
       - name: 'koch, Run CI'
         if: matrix.buildOnly != 'true'
-        run: . ci/funs.sh && nimInternalBuildKochAndRunCI
+        run: |
+          # Git for Windows' bash puts its own /ucrt64/bin first in PATH. The C++ test
+          # programs, built with dist/mingw64 (msvcrt), then load its libgcc_s_seh-1.dll
+          # and libwinpthread-1.dll (UCRT) and abort at exit when a threadvar has a
+          # destructor (tests/misc/ttlsemulation.nim since Git 2.56.1.windows.2). Keep
+          # Git's directory, but after the toolchain's.
+          if [ "$RUNNER_OS" = Windows ]; then PATH="${PATH#/ucrt64/bin:}:/ucrt64/bin"; fi
+          . ci/funs.sh && nimInternalBuildKochAndRunCI
 
       - name: 'koch boot (build-only)'
         # `koch boot` self-hosts until two consecutive compilers are identical, so
