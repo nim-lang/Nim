@@ -11,7 +11,7 @@
 
 const
   # examples of possible values for repos: Head, ea82b54
-  NimbleStableCommit = "d208ed8bf5dce7f2bb9841a43659b82b8152a6c5"    # 0.28.0
+  NimbleStableCommit = "9d01187fd7f350e91e108b5e4ad9373dfe3c8f6e"    # 0.28.1
   AtlasStableCommit = "fa19ace5c5d176d0e19f9b6ad08239ce2ceea676"     # 0.16.4
   ChecksumsStableCommit = "5c132cd332cce5d64a0da9ac3e4c9664313dccb4" # 0.2.2
   SatStableCommit = "9d52513b3c68bfb929dbd687d4fb2836cfee6936"
