@@ -84,6 +84,9 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.pool && fromJSON(needs.pick.outputs[matrix.pool]) || matrix.os }}
     timeout-minutes: 90 # `60` led to lots of cancelled jobs
+    permissions:
+      contents: read
+      actions: write # 'ccache: delete older entries'
 
     defaults:
       run:
@@ -216,6 +219,12 @@ jobs:
           key: ccache-${{ matrix.name }}-${{ github.sha }}
           restore-keys: ccache-${{ matrix.name }}-
 
+      # ccache keeps its statistics in the cache directory, so a restored cache carries the
+      # counts of the runs before. Reset them, so that 'ccache: statistics' shows this run.
+      - name: 'ccache: reset statistics'
+        if: runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && env.CCACHE_INSTALLED == '1'
+        run: ccache --zero-stats
+
       - name: 'Add build binaries to PATH'
         run: echo "${{ github.workspace }}/bin" >> "${GITHUB_PATH}"
 
@@ -245,8 +254,26 @@ jobs:
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
       - name: 'ccache: save'
+        id: ccache-save
         if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ matrix.name }}-${{ github.sha }}
+      # Keep one cache per job. Every devel push saves a new entry for each job, and the
+      # repository's 10 GB hold only about two pushes of them, so GitHub evicted entries
+      # before the next run could read them; the slowest jobs (macOS) were hit most.
+      # ci/ccache_prune.nim deletes the entries of this job that are older than the one just saved.
+      # It is built with the nim of this job; when the build failed, the old entries stay until the next run.
+      - name: 'ccache: delete older entries'
+        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1' && steps.ccache-save.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ccache-${{ matrix.name }}-
+          KEY: ccache-${{ matrix.name }}-${{ github.sha }}
+        run: |
+          set -eo pipefail
+          nim c -r --hints:off --out:"$RUNNER_TEMP/test_ccache_prune" ci/test_ccache_prune.nim
+          nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
