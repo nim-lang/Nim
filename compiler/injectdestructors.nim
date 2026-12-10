@@ -19,7 +19,7 @@ import
   lineinfos, parampatterns, sighashes, liftdestructors, optimizer,
   varpartitions, aliasanalysis, dfa, wordrecg
 
-from aliases import isInertValue, isPartOf, TAnalysisResult
+from aliases import isInertValue
 
 import std/[strtabs, tables, strutils, intsets]
 
@@ -347,19 +347,10 @@ proc deepAliases(dest, ri: PNode): bool =
 
 proc readRoot(n: PNode): PNode =
   ## The symbol that `n` reads if `n` is a plain read that cannot raise:
-  ## fields and constant array indexes of a symbol, or of what a `var`
-  ## parameter points to. nil otherwise.
+  ## fields and constant array indexes of a symbol. nil otherwise.
   case n.kind
   of nkSym:
     result = n
-  of nkHiddenDeref:
-    # only for a `var` parameter the type of the location is the type of the
-    # parameter; a `ref` or `ptr` parameter points to a location elsewhere
-    if n[0].kind == nkSym and n[0].sym.kind == skParam and
-        n[0].sym.typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
-      result = n[0]
-    else:
-      result = nil
   of nkDotExpr:
     result = readRoot(n[0])
   of nkBracketExpr:
@@ -373,22 +364,16 @@ proc readRoot(n: PNode): PNode =
   else:
     result = nil
 
-proc readableAfterDestroy(c: Con; dest, value: PNode): bool =
+proc readableAfterDestroy(c: Con; value: PNode): bool =
   ## Whether `value` can still be evaluated after `=destroy(dest)`, in the
-  ## constructor of `dest = T(f: value)`: it is a plain read without hooks
-  ## of a local or a parameter. A local lives on the stack, `=destroy(dest)`
-  ## cannot free it. A parameter cannot point into memory that `dest` owns:
-  ## a call like `g(d.s[0], d)` violates the aliasing rules (which Nimony
-  ## enforces). The in place construction reads it before it writes `dest`
-  ## if they overlap (bug #26867).
+  ## constructor of `dest = T(f: value)`: it is a plain read of a local
+  ## without hooks. A local lives on the stack, `=destroy(dest)` cannot free
+  ## it. The in place construction reads it before it writes `dest` if they
+  ## overlap (bug #26867).
   if value.typ == nil or hasDestructor(c, value.typ): return false
   let root = readRoot(value)
-  if root == nil or {sfGlobal, sfThread} * root.sym.flags != {}: return false
-  case root.sym.kind
-  of skVar, skLet, skTemp, skParam:
-    result = root.sym.owner == c.owner
-  else:
-    result = false
+  result = root != nil and root.sym.kind in {skVar, skLet, skTemp} and
+    root.sym.owner == c.owner and {sfGlobal, sfThread} * root.sym.flags == {}
 
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
@@ -416,7 +401,7 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
         # an inert value like `default(T)` is constructed in place: a
         # temporary for a huge field overflows the stack (bug #26707)
         if it.kind == nkExprColonExpr and not isInertValue(it[1]) and
-            not readableAfterDestroy(c, dest, it[1]):
+            not readableAfterDestroy(c, it[1]):
           let tmp = c.getTemp(s, it[1].typ, it[1].info, needsInit = false)
           result.add newTree(nkFastAsgn, tmp, it[1])
           let field = shallowCopy(it)
