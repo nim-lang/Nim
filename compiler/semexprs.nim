@@ -1070,6 +1070,10 @@ proc semStaticExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   if result.isNil:
     localError(c.config, n.info, errCannotInterpretNodeX % renderTree(n))
     result = c.graph.emptyNode
+  elif c.config.errorCounter != oldErrorCount:
+    # the evaluation failed (e.g. an unhandled exception inside `compiles`):
+    # the VM returns an untyped empty node then
+    result = errorNode(c, n)
   else:
     var producedClosure = false
     result = fixupTypeAfterEval(c, result, a, producedClosure)
