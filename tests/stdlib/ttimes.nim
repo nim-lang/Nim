@@ -1248,8 +1248,8 @@ block: # ttimes
     check fromUnix(-62_167_219_200'i64).utc.format("uuuu-MM-dd") == "0000-01-01"
     check fromUnix(0).nanosecond == 0
 
-  block: # ISO week counts follow the calendar across negative year boundaries
-    for year in [-401, -400, -1, 0, 1, 399, 400, 401]:
+  block: # ISO week counts follow the calendar over a range of years
+    for year in -1000 .. 5000:
       let firstDay = getDayOfWeek(1, mJan, year)
       let expected = if firstDay == dThu or
           (firstDay == dWed and isLeapYear(year)): 53 else: 52
@@ -1313,3 +1313,77 @@ block: # ttimes
     let parsed = parseTime("1970-01-01T00:00:01.123456789+00:00",
       "yyyy-MM-dd'T'HH:mm:ss.fffffffffzzz", utc())
     check parsed == fromUnix(1) + initDuration(nanoseconds = 123_456_789)
+
+  block: # microseconds beyond one second and negation of a Duration
+    check initDuration(microseconds = 2_500_000) ==
+      initDuration(seconds = 2, milliseconds = 500)
+    check initDuration(microseconds = 1_000_000) == initDuration(seconds = 1)
+    check -initDuration(seconds = 3, nanoseconds = 5) ==
+      initDuration(seconds = -3, nanoseconds = -5)
+    check -initDuration(seconds = -2) == initDuration(seconds = 2)
+
+  block: # a leap day is February 29 only, and UTC never observes DST
+    check dateTime(2020, mFeb, 29, zone = utc()).isLeapDay
+    check not dateTime(2020, mMar, 29, zone = utc()).isLeapDay
+    check not dateTime(2019, mFeb, 28, zone = utc()).isLeapDay
+    check not dateTime(2020, mJun, 1, zone = utc()).isDst
+    check not dateTime(2020, mDec, 1, zone = utc()).isDst
+    check not fromUnix(0).utc.isDst
+
+  block: # DateTime minus a Duration, and in-place DateTime arithmetic with a Duration
+    let dt = dateTime(2017, mMar, 30, 12, 30, 15, 7, utc())
+    check dt - initDuration(days = 5) ==
+      dateTime(2017, mMar, 25, 12, 30, 15, 7, utc())
+    check dt - initDuration(hours = 13) ==
+      dateTime(2017, mMar, 29, 23, 30, 15, 7, utc())
+    var moving = dt
+    moving -= initDuration(hours = 1)
+    check moving == dateTime(2017, mMar, 30, 11, 30, 15, 7, utc())
+    moving += initDuration(minutes = 90)
+    check moving == dateTime(2017, mMar, 30, 13, 0, 15, 7, utc())
+
+  block: # between: different time zones, and a start on the 31st
+    let fromUtc = dateTime(2018, mMar, 1, 12, zone = utc())
+    let toOther = (fromUtc.toTime + initDuration(days = 1, hours = 20)).inZone(
+      staticTz(hours = 2))
+    check between(fromUtc, toOther) == initTimeInterval(days = 1, hours = 20)
+    check between(toOther, fromUtc) == initTimeInterval(days = -1, hours = -20)
+    let thirtyFirst = dateTime(2019, mJan, 31, zone = utc())
+    for (month, monthday) in [(mMay, 1), (mJul, 1), (mOct, 1)]:
+      let later = dateTime(2019, month, monthday, zone = utc())
+      check thirtyFirst + between(thirtyFirst, later) == later
+
+  block: # microseconds and milliseconds make a TimeInterval of that unit
+    check 7.microseconds == initTimeInterval(microseconds = 7)
+    check 7.milliseconds == initTimeInterval(milliseconds = 7)
+    check 7.microseconds != 7.milliseconds
+
+  block: # a Time moves by a calendar TimeInterval, and in place by a fixed one
+    # A Time plus a calendar interval is computed in the local time zone,
+    # so the result is only compared up to two hours, more than any DST shift
+    # in these dates.
+    let base = dateTime(2020, mJun, 15, 12, zone = utc()).toTime
+    proc near(a, b: Duration): bool =
+      abs(a - b) <= initDuration(hours = 2)
+    for interval in [1.years, 1.months, 1.weeks, 1.days]:
+      let expectedUp = (base.inZone(utc()) + interval).toTime - base
+      let expectedDown = base - (base.inZone(utc()) - interval).toTime
+      check near((base + interval) - base, expectedUp)
+      check near(base - (base - interval), expectedDown)
+    var stepped = base
+    stepped += 5.seconds
+    check stepped == base + initDuration(seconds = 5)
+    stepped -= 2.seconds
+    check stepped == base + initDuration(seconds = 3)
+    var moved = dateTime(2020, mJan, 31, zone = utc())
+    moved += 1.days
+    check moved == dateTime(2020, mFeb, 1, zone = utc())
+    moved -= 2.days
+    check moved == dateTime(2020, mJan, 30, zone = utc())
+
+  block: # parseTime with a format that is not known at compile time
+    let runtimeFormat = "yyyy-MM-dd'T'HH:mm:sszzz"
+    check parseTime("1970-01-01T00:00:01+00:00", runtimeFormat, utc()) ==
+      fromUnix(1)
+    check parseTime("1970-01-01T01:00:01+01:00", runtimeFormat, utc()) ==
+      fromUnix(1)
