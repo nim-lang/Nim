@@ -46,3 +46,12 @@ wrapwords on it it will be re-wrapped to 80 characters.
 const input60Res = """This string is wrapped to 60 characters. If we call wrapwords on it it will be
 re-wrapped to 80 characters."""
 doAssert wrapWords(input60) == input60Res
+
+block: # a word exactly as wide as the line is moved to its own line, not split
+  doAssert "ab cdefg".wrapWords(5) == "ab\ncdefg"
+
+block: # a long word that follows a separator filling the line exactly is split on the next line
+  doAssert "abcd efghijklmnop".wrapWords(5) == "abcd\nefghi\njklmn\nop"
+
+block: # a long word is split after a separator that leaves one column, the separator is kept
+  doAssert "abc defghijklm".wrapWords(5) == "abc d\nefghi\njklm"
