@@ -624,6 +624,13 @@ proc setLenSeqCall(c: var TLiftCtx; t: PType; x, y: PNode; noinit = false): PNod
   lenCall.typ = getSysType(c.g, x.info, tyInt)
   let name = if noinit: "setLenUninit" else: "setLen"
   let magic = if noinit: mSetLengthSeqUninit else: mSetLengthSeq
+  if c.c == nil:
+    # Without a sem context `setLen[T]` cannot be instantiated, and
+    # `instantiateGeneric`'s fallback would return the type's attached hook
+    # instead: the very `=copy`/`=dup` being built, which then calls itself
+    # (#26928). Such a hook must be lifted by sem.
+    globalError(c.g.config, c.info, "internal error: cannot instantiate '" &
+      name & "' for " & typeToString(t) & " without a sem context")
   var op = getSysMagic(c.g, x.info, name, magic)
   op = instantiateGeneric(c, op, t, t)
   result = newTree(nkCall, newSymNode(op, x.info), x, lenCall)
