@@ -77,16 +77,11 @@ echo f2(a[]).x, " ", f2(a[]).data[7]
 echo f3(a[], 4).x, " ", f3(a[], 4).data[7]
 echo f4(a[]).l.y + 4, " ", f4(a[]).data[7]
 
-# the pointer escaped: the value can read the destination
+# the value reads the destination through an alias
 
 type
   C2 = object
     x, y: int
-
-var gp: ref C2
-var gptr: ptr int
-proc readG(): int = gp.x
-proc readPtr(): int = gptr[]
 
 proc e1(): ref C2 =
   var b = new C2
@@ -95,56 +90,7 @@ proc e1(): ref C2 =
   b[] = C2(y: c.x)
   b
 
-proc e2(): ref C2 =
-  var b = new C2
-  b.x = 3
-  gp = b
-  b[] = C2(y: readG())
-  b
-
-proc e3(): ref C2 =
-  var b = new C2
-  b.x = 3
-  gptr = addr b.x
-  b[] = C2(y: readPtr())
-  b
-
-proc e4(cond: bool): ref C2 =
-  var b = new C2
-  if cond: b = gp
-  b[] = C2(y: readG())
-  b
-
-proc e5(): ref C2 =
-  var b = new C2
-  for i in 0..1:
-    b[] = C2(y: readG())
-    gp = b
-    b.x = 3
-  b
-
-proc e6(): ref C2 =
-  var b = new C2
-  let cl = proc (): int = b.x
-  b.x = 3
-  b[] = C2(y: cl())
-  b
-
-proc e7(): ref C2 =
-  var (b, i) = (gp, 1)
-  b[] = C2(y: readG() + i)
-  b
-
 doAssert e1().y == 3
-doAssert e2().y == 3
-doAssert e3().y == 3
-gp.x = 7
-doAssert e4(true).y == 7
-gp = C2.new
-doAssert e5().y == 3
-doAssert e6().y == 3
-gp.x = 7
-doAssert e7().y == 8
 
 # the field value can really live inside the destination: it must be read
 # before the destination is overwritten

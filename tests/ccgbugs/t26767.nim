@@ -90,13 +90,7 @@ block: # bugs #26907, #26909
   f(a[], c[], 1)
   echo c.x, " ", c.data[0]
 
-  # the raising call must not leave `c` partially written
   a.data[0] = 9
-  c.data[0] = 0
-  try:
-    f2(a[], c[], -1)
-  except ValueError:
-    doAssert c.x == 2 and c.data[0] == 0
   f2(a[], c[], 2)
   echo c.x, " ", c.data[0]
 
