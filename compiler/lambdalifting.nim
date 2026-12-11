@@ -338,7 +338,6 @@ type
     capturedMacroParams: seq[PSym] # a macro body uses copies of its params
     ownerToType: Table[int, PType]
     somethingToDo: bool
-    inTypeOf: bool
     graph: ModuleGraph
     idgen: IdGenerator
 
@@ -522,10 +521,9 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
       # variable 's' is actually captured:
       if interestingVar(s):
         if not c.capturedVars.contains(s.id):
-          if not c.inTypeOf:
-            c.capturedVars.incl(s.id)
-            if s.kind == skParam and s.owner.kind == skMacro:
-              c.capturedMacroParams.add s
+          c.capturedVars.incl(s.id)
+          if s.kind == skParam and s.owner.kind == skMacro:
+            c.capturedMacroParams.add s
           let obj = c.getEnvTypeForOwner(ow, n.info).skipTypes({tyOwned, tyRef, tyPtr})
           #getHiddenParam(owner).typ.skipTypes({tyOwned, tyRef, tyPtr})
           discard addField(obj, s, c.graph.cache, c.idgen)
@@ -564,10 +562,15 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
     detectCapturedVars(n[^1], owner, c)
   else:
     if n.isCallExpr and n[0].isTypeOf:
-      c.inTypeOf = true
+      # Never evaluated, so nothing in it is captured, and `liftCapturedVars`
+      # leaves it alone (#21737, #22548). Its locals must not create env fields
+      # or `up` fields either: lifting keeps them as raw syms, so detection run
+      # again over a cached lifted body (a routine transformed twice in one
+      # process) would derive an `up` field against a fresh env type and clash
+      # with the first one ("up references do not agree", #26934).
+      return
     for i in 0..<n.len:
       detectCapturedVars(n[i], owner, c)
-    c.inTypeOf = false
 
 type
   LiftingPass = object
