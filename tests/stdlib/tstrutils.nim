@@ -765,6 +765,26 @@ template main() =
       v.assignEnum("A")
       doAssert v == A
 
+    block: # bug #24562
+      type
+        SomeEnum = enum seA, seB = "bb", seC, seD
+        SomeRange = seB..seC
+        RangeAlias = SomeRange
+        EnumAlias = SomeEnum
+        AliasRange = range[EnumAlias.seB..EnumAlias.seC]
+
+      doAssert parseEnum[SomeRange]("bb") == seB
+      doAssert parseEnum[SomeRange]("se_C") == seC
+      doAssert parseEnum[RangeAlias]("seC") == seC
+      doAssert parseEnum[AliasRange]("bb") == seB
+      doAssert parseEnum[range[seA..seB]]("seA") == seA
+      doAssert parseEnum[SomeRange]("seA", seC) == seC
+      doAssert parseEnum("seD", SomeRange(seB)) == seB
+      doAssert parseEnum[SomeRange]("bb", seC) == seB
+      rejectParse parseEnum[SomeRange]("seA")
+      rejectParse parseEnum[SomeRange]("seD")
+      rejectParse parseEnum[SomeRange]("foo")
+
   block: # indentation
     doAssert 0 == indentation """
 hey

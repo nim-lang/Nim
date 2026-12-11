@@ -22,7 +22,12 @@ macro genEnumCaseStmt*(typ: typedesc, argSym: typed, default: typed,
   # a normalized string comparison to the `argSym` input.
   # string normalization is done using passed normalizer.
   let typ = typ.getTypeInst[1]
-  let typSym = typ.getTypeImpl.getTypeInst # skip aliases etc to get type sym
+  # for a range of an enum, parse the fields of the base enum;
+  # `userMin` and `userMax` restrict them to the range
+  let rangeImpl = typ.getTypeImpl
+  let isRange = rangeImpl.kind == nnkBracketExpr and rangeImpl[0].eqIdent("range")
+  let enumTyp = if isRange: rangeImpl[1][1].getTypeInst else: typ
+  let typSym = enumTyp.getTypeImpl.getTypeInst # skip aliases etc to get type sym
   let impl = typSym.getImpl[2]
   expectKind impl, nnkEnumTy
   let normalizerNode = quote: `normalizer`
@@ -66,7 +71,10 @@ macro genEnumCaseStmt*(typ: typedesc, argSym: typed, default: typed,
     if fNum >= userMin and fNum <= userMax:
       fStr = normalizer(fStr)
       if fStr notin foundFields:
-        result.add nnkOfBranch.newTree(newLit fStr, newDotExpr(typ, ident fVal))
+        let field =
+          if isRange: newCall(typ, newDotExpr(enumTyp, ident fVal))
+          else: newDotExpr(typ, ident fVal)
+        result.add nnkOfBranch.newTree(newLit fStr, field)
         foundFields.add fStr
       else:
         error("Ambiguous enums cannot be parsed, field " & $fStr &
