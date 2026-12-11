@@ -80,11 +80,6 @@ proc locationEscapes(p: BProc; le: PNode; inTryStmt: bool): bool =
       n = n.firstSon
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
       n = n.secondSon
-    of nkHiddenDeref, nkDerefExpr:
-      if nfFreshDeref notin n.flags: return true
-      # only the local `x` points to the fresh object: it is as observable
-      # as `x` is
-      n = n.firstSon
     else:
       # cannot analyse the location; assume the worst
       return true

@@ -127,7 +127,7 @@ proc isPartOfAux(a, b: PType, marker: var IntSet): TAnalysisResult =
       if result == arYes: return
   else: discard
 
-proc isPartOf*(a, b: PType): TAnalysisResult =
+proc isPartOf(a, b: PType): TAnalysisResult =
   ## checks iff 'a' can be part of 'b'. Iterates over VALUE types!
   var marker = initIntSet()
   # watch out: parameters reversed because I'm too lazy to change the code...
@@ -422,9 +422,8 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
 
     of nkHiddenDeref, nkDerefExpr:
       result = isPartOf(a[0], b[0], flags)
-      # weaken because of indirection, unless one side is the only pointer
-      # to its object:
-      if result != arYes and {nfFreshDeref} * (a.flags + b.flags) == {}:
+      # weaken because of indirection:
+      if result != arYes:
         if isPartOf(a.typ, b.typ) != arNo: result = arMaybe
 
     of nkHiddenStdConv, nkHiddenSubConv, nkConv:
@@ -448,10 +447,7 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
     of DerefKinds:
       # a* !<| b[] iff
       result = arNo
-      if nfFreshDeref in b.flags:
-        # nothing but `b[0]` points to the object
-        result = isPartOf(a, b[0], flags)
-      elif readMayAlias(a, b.typ, freshLocals = isParamRooted(b[0])):
+      if readMayAlias(a, b.typ, freshLocals = isParamRooted(b[0])):
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
@@ -469,9 +465,7 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
         result = isPartOf(a[1], b, flags)
 
       of DerefKinds:
-        if nfFreshDeref in a.flags:
-          result = isPartOf(a[0], b, flags)
-        elif isPartOf(a.typ, b.typ) != arNo:
+        if isPartOf(a.typ, b.typ) != arNo:
           result = isPartOf(a[0], b, flags)
           if result == arNo: result = arMaybe
         else:

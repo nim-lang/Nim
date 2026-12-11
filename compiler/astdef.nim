@@ -351,8 +351,6 @@ type
                 # `broadcastArrayThreshold`). The flag disambiguates it from an
                 # ordinary 1-element collection (e.g. a seq value that happens to
                 # carry an array type), so it must survive copies + serialization.
-    nfFreshDeref # `x[]` where `x` is a local that points to a fresh allocation
-                 # which nothing else can reach (set by `injectdestructors`)
 
   TNodeFlags* = set[TNodeFlag]
   TTypeFlag* = enum   # keep below 32 for efficiency reasons (now: 48)
@@ -939,7 +937,7 @@ const
                                       nfExecuteOnReload, nfLastRead,
                                       nfFirstWrite, nfSkipFieldChecking,
                                       nfDisabledOpenSym, nfLazyType,
-                                      nfBroadcast, nfFreshDeref}
+                                      nfBroadcast}
   namePos* = 0
   patternPos* = 1    # empty except for term rewriting macros
   genericParamsPos* = 2

@@ -1477,7 +1477,6 @@ proc genFlags*(s: set[TNodeFlag]; dest: var string) =
     of nfLazyType: dest.add "l1"
     of nfLazyBody: discard  # process-local placeholder; never serialized
     of nfBroadcast: dest.add "v"
-    of nfFreshDeref: dest.add "q"
 
 
 proc parse*(t: typedesc[TNodeFlag]; s: string): set[TNodeFlag] =
@@ -1531,7 +1530,6 @@ proc parse*(t: typedesc[TNodeFlag]; s: string): set[TNodeFlag] =
         result.incl nfPreventCg
         inc i
       else: result.incl nfIsPtr
-    of 'q': result.incl nfFreshDeref
     of 'r': result.incl nfNoRewrite
     of 's':
       if i+1 < s.len and s[i+1] == '0':
