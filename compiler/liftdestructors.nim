@@ -1233,7 +1233,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       fillBody(c, base, body, x, y)
       c.ownedEdge = oldOwnedEdge
   of tyArray:
-    if tfHasAsgn in t.flags or useNoGc(c, t):
+    if hasDestructor(t) or useNoGc(c, t):
       forallElements(c, t, body, x, y)
     else:
       defaultOp(c, t, body, x, y)
@@ -1244,7 +1244,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       # note that tfHasAsgn is propagated so we need the check on
       # 'selectedGC' here to determine if we have the new runtime.
       discard considerUserDefinedOp(c, t, body, x, y)
-    elif tfHasAsgn in t.flags:
+    elif hasDestructor(t):
       # seqs with elements using custom hooks in refc
       if c.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup}:
         body.add newSeqCall(c, x, y)
