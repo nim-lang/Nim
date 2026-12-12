@@ -1198,6 +1198,14 @@ proc computeForwardedArgs(c: DepContext): seq[string] =
     if normalize(name) notin notForwarded and a notin result:
       result.add a
 
+proc searchPathArgs(conf: ConfigRef): seq[string] =
+  ## `--path:` arguments that reproduce `conf.searchPaths` in a child process.
+  ## `searchPaths` is in lookup order (first wins) and every `--path` is
+  ## inserted at the front (`addPath`), so emit them back to front.
+  result = @[]
+  for i in countdown(conf.searchPaths.high, 0):
+    result.add "--path:" & conf.searchPaths[i].string
+
 proc isSearchPathArg(arg: string): bool =
   let first = if arg.startsWith("--"): 2 else: 1
   let sep = arg.find({':', '='}, first)
@@ -1282,9 +1290,7 @@ proc generateFrontendBuildFile(c: DepContext; forwardedArgs: seq[string]): strin
   b.addStrLit "m"
   b.addStrLit "--nimcache:" & nimcache
   for a in semanticArgs(c.config): b.addStrLit a
-  # Add search paths
-  for p in c.config.searchPaths:
-    b.addStrLit "--path:" & p.string
+  for a in searchPathArgs(c.config): b.addStrLit a
   for a in forwardedArgs:
     b.addStrLit a
   b.addTree "args"
@@ -1674,8 +1680,7 @@ proc generateBackendBuildFile(c: DepContext; forwardedArgs: seq[string]): string
   b.addStrLit "nifc"
   b.addStrLit "--nimcache:" & nimcache
   for a in semanticArgs(c.config): b.addStrLit a
-  for p in c.config.searchPaths:
-    b.addStrLit "--path:" & p.string
+  for a in searchPathArgs(c.config): b.addStrLit a
   for a in forwardedArgs:
     b.addStrLit a
   b.addTree "args"

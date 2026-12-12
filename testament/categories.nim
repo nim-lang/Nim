@@ -790,6 +790,7 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
       for fn, content in vfs:
         let path = buildDir / fn
         if not fileExists(path) or readFile(path) != content:
+          createDir(path.parentDir)
           writeFile(path, content)
       let (_, cout, ccode) = compileIc()
 

@@ -1659,15 +1659,14 @@ proc writeNode(w: var Writer; dest: var IcBuilder; n: PNode; forAst = false) =
               writeNode(w, dest, ast[i], forAst)
         dec w.inProc
     of nkLambda, nkDo:
-      # Lambdas are expressions, always write full structure
+      # Lambdas are expressions, always write full structure.
+      # The `n` may be a copy with its own header, e.g. effect tracking
+      # (`sempass2.throws`) records a copy of the lambda whose `typ`
+      # is the raised/tag type; #26927.
       inc w.inProc
-      var ast = n
-      if n[namePos].kind == nkSym:
-        ast = n[namePos].sym.astImpl
-        if ast == nil: ast = n
-      w.withNode dest, ast:
-        for i in 0 ..< ast.len:
-          writeNode(w, dest, ast[i], forAst)
+      w.withNode dest, n:
+        for i in 0 ..< n.len:
+          writeNode(w, dest, n[i], forAst)
       dec w.inProc
     of nkImportStmt:
       if w.inProc > 0 or w.inReplayAction > 0:
