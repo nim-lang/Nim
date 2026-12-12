@@ -47,6 +47,11 @@ template main =
     test "0_1_2e-0", 12e0
     test "-0e0", -0.0
     test "-0e-0", -0.0
+    test ".0", 0.0
+    test "-.0", -0.0
+    test "0.", 0.0
+    test "-.000", -0.0
+    test ".00e5", 0.0
 
   reject "a"
   reject ""
@@ -55,6 +60,12 @@ template main =
   reject "infe1"
   reject "_"
   reject "1e"
+  reject "."
+  reject "-."
+  reject "+."
+  reject ".e5"
+  reject "-.e-1"
+  reject "._"
 
   when false: # gray area; these numbers should probably be invalid
     reject "1_"
