@@ -189,6 +189,9 @@ parameter and result types, not just their source-level shape. Use
 - `std/uri`: The `?` operator now appends query parameters to an existing query
   string instead of replacing it. Fixes [#19782](https://github.com/nim-lang/Nim/issues/19782).
 - `std/jsonutils`: `fromJson` now throws an exception when converting to `array`/`seq` if the JSON isn't an array instead of silently failing
+- `std/jsonutils`: `fromJson` for `HashSet`, `OrderedSet`, `Table` and `OrderedTable` now raises
+  `ValueError` (via `checkJson`) when the JSON has the wrong kind, instead of an `AssertionDefect`
+  (or, with `-d:danger`, silently accepting it). Fixes [#26958](https://github.com/nim-lang/Nim/issues/26958).
 - `std/strutils`: `rsplit` with a string separator that can overlap itself
   (e.g. `".."`, `"aa"`) no longer matches bytes already consumed by the
   separator to its right, so `"a...b".rsplit("..")` is `@["a.", "b"]` instead of

@@ -364,9 +364,7 @@ proc fromJsonHook*[K: string|cstring, V](t: var (Table[K, V] | OrderedTable[K, V
     assert foo.t == [("one", 1), ("two", 2)].toTable
     assert foo.ot == [("one", 1), ("three", 3)].toOrderedTable
 
-  assert jsonNode.kind == JObject,
-          "The kind of the `jsonNode` must be `JObject`, but its actual " &
-          "type is `" & $jsonNode.kind & "`."
+  checkJson jsonNode.kind == JObject, $jsonNode.kind
   clear(t)
   for k, v in jsonNode:
     t[k] = jsonTo(v, V, opt)
@@ -405,9 +403,7 @@ proc fromJsonHook*[A](s: var SomeSet[A], jsonNode: JsonNode, opt = Joptions()) =
     assert foo.hs == ["hash", "set"].toHashSet
     assert foo.os == ["ordered", "set"].toOrderedSet
 
-  assert jsonNode.kind == JArray,
-          "The kind of the `jsonNode` must be `JArray`, but its actual " &
-          "type is `" & $jsonNode.kind & "`."
+  checkJson jsonNode.kind == JArray, $jsonNode.kind
   clear(s)
   for v in jsonNode:
     incl(s, jsonTo(v, A, opt))
