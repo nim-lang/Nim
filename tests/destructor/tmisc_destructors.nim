@@ -41,3 +41,28 @@ proc main =
     echo buffer
 
 main()
+
+# bug #14986: a `{.global.}` local must not be destroyed when its scope ends
+block:
+  type Foo = object
+    x: seq[int]
+
+  proc `=destroy`(a: var Foo) =
+    a.x.reset
+
+  proc main() =
+    var g1: ptr Foo
+    var g2: ptr Foo
+    block:
+      var f1 {.threadvar.}: Foo
+      var f2 {.global.}: Foo
+      f1 = Foo(x: @[1])
+      f2 = Foo(x: @[2])
+      g1 = f1.addr
+      g2 = f2.addr
+      doAssert g1.x == @[1]
+      doAssert g2.x == @[2]
+    doAssert g1.x == @[1]
+    doAssert g2.x == @[2] # failed: the destructor ran at the end of the block
+
+  main()
