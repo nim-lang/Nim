@@ -1537,6 +1537,8 @@ proc track(tracked: PEffects, n: PNode) =
   of nkTryStmt: trackTryStmt(tracked, n)
   of nkPragma: trackPragmaStmt(tracked, n)
   of nkAsgn, nkFastAsgn, nkSinkAsgn:
+    if n[1].typ != nil and n[1].typ.kind == tyError:
+      return # semAsgn reported an error and left the rhs unchecked, bug #26866
     track(tracked, n[1])
     initVar(tracked, n[0], volatileCheck=true)
     invalidateFacts(tracked.guards, n[0])
