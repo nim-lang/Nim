@@ -85,10 +85,7 @@ template dbg(body) =
       body
 
 proc hasDestructor(c: Con; t: PType): bool {.inline.} =
-  # A cached sink wrapper can predate its element's lifted operations. The
-  # parameter still owns the element even if the wrapper's derived flags lag.
-  let typ = t.skipTypes({tySink})
-  result = ast.hasDestructor(typ)
+  result = types.hasDestructor(t)
   if not result and c.graph.vmInjecting and
       optSeqDestructors notin c.graph.config.globalOptions:
     # the VM manages strings and seqs like --mm:orc does, also for --mm:refc
@@ -97,7 +94,7 @@ proc hasDestructor(c: Con; t: PType): bool {.inline.} =
   when toDebug.len > 0:
     # for more effective debugging
     if not result and c.graph.config.selectedGC in {gcArc, gcOrc, gcYrc, gcAtomicArc}:
-      assert(not containsGarbageCollectedRef(typ))
+      assert(not containsGarbageCollectedRef(t))
 
 proc getTemp(c: var Con; s: var Scope; typ: PType; info: TLineInfo; needsInit: bool): PNode =
   let sym = newSym(skTemp, getIdent(c.graph.cache, ":tmpD"), c.idgen, c.owner, info)
@@ -258,7 +255,7 @@ proc vmManagesItself(c: Con; op: PSym; t: PType): bool {.inline.} =
   ## defined hooks; the VM manages their strings, seqs and NimNodes itself:
   c.graph.vmInjecting and op != nil and sfGeneratedOp in op.flags and
     optSeqDestructors notin c.graph.config.globalOptions and
-    tfHasAsgn notin t.flags
+    not types.hasDestructor(t)
 
 proc findOp(c: Con; t: PType; kind: TTypeAttachedOp): PSym =
   result = getAttachedOp(c.graph, t, kind)

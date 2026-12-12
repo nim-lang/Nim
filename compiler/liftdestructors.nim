@@ -1233,7 +1233,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       fillBody(c, base, body, x, y)
       c.ownedEdge = oldOwnedEdge
   of tyArray:
-    if tfHasAsgn in t.flags or useNoGc(c, t):
+    if hasDestructor(t) or useNoGc(c, t):
       forallElements(c, t, body, x, y)
     else:
       defaultOp(c, t, body, x, y)

@@ -340,6 +340,18 @@ proc containsGarbageCollectedRef*(typ: PType): bool =
   # things that are garbage-collected)
   result = searchTypeFor(typ, isGCRef)
 
+proc hasHookFlags(t: PType): bool =
+  result = {tfHasAsgn, tfHasOwned} * t.flags != {}
+
+proc hasDestructor*(t: PType): bool =
+  ## Whether values of `t` need destruction: `t` or a part it holds by value is
+  ## managed memory or has type-bound hooks. Those types get `tfHasAsgn` (or
+  ## `tfHasOwned`) when they are created or when a hook is bound to them.
+  ## The bit on a type built from them is only what `propagateToOwner` saw when
+  ## the type was built: a part can bind its hooks later in its module (bug
+  ## #26936), so a missing bit is not an answer and the parts are searched.
+  result = searchTypeFor(t, hasHookFlags)
+
 proc isNimNodeType*(t: PType): bool {.inline.} =
   ## `NimNode` is a `ref` type in system.nim but the VM stores it as a handle.
   ## So are the deprecated `NimIdent` (an object) and `NimSym` of `std/macros`:
