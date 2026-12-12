@@ -1008,6 +1008,117 @@ proc preventLinkCmdMaxCmdLen(conf: ConfigRef, linkCmd: string) =
   else:
     execLinkCmd(conf, linkCmd)
 
+proc staticArchiveSupported(conf: ConfigRef): bool =
+  ## Whether the C toolchain can build the static archive of the
+  ## `{.compile.}` objects: a Unix target with a compiler that knows how to
+  ## run `ar` (see `buildLib`).
+  result = ospPosix in platform.OS[conf.target.targetOS].props and
+    CC[conf.cCompiler].buildLib.len > 0
+
+proc staticCompileRequested(conf: ConfigRef): bool =
+  ## Whether the `staticCompile` experimental feature is enabled, either on
+  ## the command line (`--experimental:staticCompile`) or by a module pragma
+  ## (`{.experimental: "staticCompile".}`, which sets the global option).
+  result = optStaticCompile in conf.globalOptions or
+    staticCompile in conf.features
+
+proc staticCompileEnabled(conf: ConfigRef): bool =
+  ## Whether the objects of the `{.compile.}` files are joined into a static
+  ## archive and linked as such instead of being passed to the linker as
+  ## individual objects (see the `staticCompile` experimental feature).
+  result = staticCompileRequested(conf) and
+    staticArchiveSupported(conf) and
+    not conf.hcrOn and
+    # a dynamic library must export every symbol, and a static library is
+    # already an archive: both keep linking the objects directly
+    {optGenDynLib, optGenStaticLib} * conf.globalOptions == {}
+
+proc externalObjectFiles(conf: ConfigRef): seq[AbsoluteFile] =
+  ## The objects of the C files introduced via the `{.compile.}` pragma or the
+  ## `--compile` command line option.
+  result = @[]
+  for x in conf.toCompile:
+    if CfileFlag.External in x.flags:
+      result.add x.obj
+
+proc staticArchiveMembers(conf: ConfigRef): seq[string] =
+  ## The member paths as they appear on the `ar` command line: relative when
+  ## the commands must be (see `noAbsolutePaths`), where the objects are
+  ## actually compiled to.
+  result = @[]
+  for x in conf.toCompile:
+    if CfileFlag.External in x.flags:
+      result.add if noAbsolutePaths(conf): x.obj.extractFilename else: x.obj.string
+
+proc staticArchivePath(conf: ConfigRef): AbsoluteFile =
+  ## Where the static archive of the `{.compile.}` objects is stored.
+  result = getNimcacheDir(conf) / RelativeFile("lib" & conf.projectName & ".a")
+
+proc getStaticArchiveCmd(conf: ConfigRef): string =
+  ## The command joining the `{.compile.}` objects into the static archive,
+  ## or "" when there is nothing to archive.
+  let members = staticArchiveMembers(conf)
+  if not staticCompileEnabled(conf) or members.len == 0:
+    return ""
+  result = CC[conf.cCompiler].buildLib % [
+    "libfile", quoteShell(staticArchivePath(conf)),
+    "objfiles", members.mapIt(quoteShell(it)).join(" "),
+    "vccplatform", vccplatform(conf)]
+
+proc checkStaticArchiveSupport(conf: ConfigRef) =
+  if not staticCompileRequested(conf) or
+      externalObjectFiles(conf).len == 0 or
+      conf.hcrOn or
+      {optGenDynLib, optGenStaticLib} * conf.globalOptions != {}:
+    return
+  let reason = if ospPosix notin platform.OS[conf.target.targetOS].props:
+      "only Unix targets are supported"
+    elif CC[conf.cCompiler].buildLib.len == 0:
+      "the '" & CC[conf.cCompiler].name & "' C compiler has no static archive support"
+    else:
+      ""
+  if reason.len > 0:
+    rawMessage(conf, errGenerated, "--staticcompile is not supported: " & reason)
+
+proc archiveStale(archive, depsFile: AbsoluteFile; members: seq[string]): bool =
+  ## Whether the static archive has to be rebuilt: it is missing, its member
+  ## list (kept in the `.deps` sidecar) no longer matches, or one of the
+  ## member objects is newer than it.
+  result = not fileExists(archive.string) or not fileExists(depsFile.string)
+  if not result:
+    result = depsFile.string.readFile().strip().split('\n') != members
+  if not result:
+    for m in members:
+      if fileExists(m) and os.fileNewer(m, archive.string):
+        result = true
+        break
+
+proc runRecordedArchive(conf: ConfigRef; cmd: string; members: seq[string]) =
+  ## Run the `ar` step, rebuilding the archive when it is stale and keeping
+  ## the `.deps` sidecar up to date.
+  let archive = staticArchivePath(conf)
+  let depsFile = AbsoluteFile(archive.string & ".deps")
+  if archiveStale(archive, depsFile, members):
+    discard tryRemoveFile(archive.string)
+    execExternalProgram(conf, cmd)
+    writeFile(depsFile.string, members.join("\n"))
+
+proc runStaticArchive(conf: ConfigRef): AbsoluteFile =
+  ## Run the `ar` step, rebuilding the archive when it is stale. Returns the
+  ## archive path to put on the link line, or "" when the feature is not in
+  ## effect. The archive goes after all object files and before the `-l`
+  ## libraries: the linker scans it once, left to right, and extracts only
+  ## the members that resolve the undefined symbols accumulated by then, so
+  ## unreferenced members are dropped from the final binary.
+  checkStaticArchiveSupport(conf)
+  if not staticCompileEnabled(conf):
+    return
+  let cmd = getStaticArchiveCmd(conf)
+  if cmd.len == 0:
+    return
+  runRecordedArchive(conf, cmd, staticArchiveMembers(conf))
+  result = staticArchivePath(conf)
+
 proc callCCompiler*(conf: ConfigRef) =
   var
     linkCmd: string = ""
@@ -1122,13 +1233,32 @@ proc callCCompiler*(conf: ConfigRef) =
             not sameFileContent(src.string, dst.string):
           copyFileWithPermissions(src.string, dst.string)
     else:
+      # with `--genScript` nothing is compiled in-process: the `ar` command
+      # goes into the generated script, which the user runs after the
+      # compile commands, and only the archive path lands on the link line
+      let archive = if optGenScript in conf.globalOptions and
+          getStaticArchiveCmd(conf).len > 0:
+          staticArchivePath(conf)
+        else:
+          runStaticArchive(conf)
       for x in conf.toCompile:
+        # the objects of the `{.compile.}` files are in the static archive
+        if CfileFlag.External in x.flags and not archive.isEmpty: continue
         let objFile = if noAbsolutePaths(conf): x.obj.extractFilename else: x.obj.string
         objfiles.add(' ')
         objfiles.add(quoteShell(objFile))
+      # the archive goes after all objects and before the `-l` libraries:
+      # the linker scans it once, left to right, and extracts only the
+      # members that resolve the undefined symbols accumulated by then
+      if not archive.isEmpty:
+        objfiles.add(' ')
+        objfiles.add(quoteShell(archive))
       let mainOutput = if optGenScript notin conf.globalOptions: conf.prepareToWriteOutput
                        else: AbsoluteFile(conf.outFile)
 
+      if not archive.isEmpty and optGenScript in conf.globalOptions:
+        script.add(getStaticArchiveCmd(conf))
+        script.add("\n")
       linkCmd = getLinkCmd(conf, mainOutput, objfiles, removeStaticFile = true)
       extraCmds = getExtraCmds(conf, mainOutput)
       if optCompileOnly notin conf.globalOptions:
@@ -1157,11 +1287,13 @@ proc jsonBuildInstructionsFile*(conf: ConfigRef): AbsoluteFile =
 proc jsonBuildStateFile(conf: ConfigRef): AbsoluteFile =
   result = AbsoluteFile(conf.jsonBuildInstructionsFile.string.changeFileExt("state"))
 
-const cacheVersion = "D20260925T120000" # update when `BuildCache` spec changes
+const cacheVersion = "D20261206T000000" # update when `BuildCache` spec changes
 type BuildCache = object
   cacheVersion: string
   outputFile: string
   compile: seq[(string, string)]
+  archiveCmd: string  # the `ar` step joining the `{.compile.}` objects
+  archiveMembers: seq[string]  # the objects the archive is built from
   link: seq[string]
   linkcmd: string
   extraCmds: seq[string]
@@ -1215,16 +1347,34 @@ proc writeBuildState(conf: ConfigRef; bcache: BuildCache) =
     discard
 
 proc writeJsonBuildInstructions*(conf: ConfigRef; deps: StringTableRef) =
+  # the in-process flow already ran the `ar` step in `callCCompiler`; only the
+  # `--compileOnly` child (which skips linking) still needs the error
+  if optCompileOnly in conf.globalOptions:
+    checkStaticArchiveSupport(conf)
+  let archiveCmd = getStaticArchiveCmd(conf)
   var linkFiles = collect(for it in conf.externalToLink:
     var it = it
     if conf.noAbsolutePaths: it = it.extractFilename
     it.addFileExt(CC[conf.cCompiler].objExt))
-  for it in conf.toCompile: linkFiles.add it.obj.string
+  if archiveCmd.len > 0:
+    # the objects of the `{.compile.}` files are replaced by the archive,
+    # which the link line puts after all objects and before the `-l` libraries
+    for it in conf.toCompile:
+      if CfileFlag.External notin it.flags:
+        linkFiles.add it.obj.string
+    linkFiles.add staticArchivePath(conf).string
+  else:
+    for it in conf.toCompile: linkFiles.add it.obj.string
   var bcache = BuildCache(
     cacheVersion: cacheVersion,
     outputFile: conf.absOutFile.string,
     compile: collect(for i, it in conf.toCompile:
       if CfileFlag.Cached notin it.flags: (it.cname.string, getCompileCFileCmd(conf, it))),
+    archiveCmd: archiveCmd,
+    archiveMembers: if archiveCmd.len > 0:
+        staticArchiveMembers(conf)
+      else:
+        @[],
     link: linkFiles,
     linkcmd: getLinkCmd(conf, conf.absOutFile, linkFiles.quoteShellCommand),
     extraCmds: getExtraCmds(conf, conf.absOutFile),
@@ -1296,6 +1446,8 @@ proc runJsonBuildInstructions*(conf: ConfigRef; jsonFile: AbsoluteFile) =
     prettyCmds.add displayProgressCC(conf, name, cmd)
   execCmdsInParallel(conf, cmds, prettyCb)
   if optNoLinking notin conf.globalOptions:
+    if bcache.archiveCmd.len > 0:
+      runRecordedArchive(conf, bcache.archiveCmd, bcache.archiveMembers)
     preventLinkCmdMaxCmdLen(conf, bcache.linkcmd)
     for cmd in bcache.extraCmds: execExternalProgram(conf, cmd, hintExecuting)
   if conf.errorCounter == errorsBeforeBuild:
