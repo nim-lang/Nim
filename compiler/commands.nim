@@ -1193,7 +1193,11 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "cc":
     if conf.backend != backendJs: # bug #19330
       expectArg(conf, switch, arg, pass, info)
-      setCC(conf, arg, info)
+      if pass == passPP:
+        if not conf.cmdlineCC: setCC(conf, arg, info)
+      else:
+        conf.cmdlineCC = true
+        setCC(conf, arg, info)
   of "track":
     expectArg(conf, switch, arg, pass, info)
     track(conf, arg, info)
