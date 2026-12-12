@@ -470,9 +470,13 @@ proc fromJsonHook*(a: var StringTableRef, b: JsonNode) =
     assert t[] == newStringTable("name", "John", "surname", "Doe",
                                  modeCaseSensitive)[]
 
+  checkJson b.kind == JObject, $b.kind
+  checkJson b.hasKey("mode") and b.hasKey("table"),
+    "Expecting keys 'mode' and 'table' for StringTableRef got " & b.pretty()
+  let b2 = b["table"]
+  checkJson b2.kind == JObject, $b2.kind
   var mode = jsonTo(b["mode"], StringTableMode)
   a = newStringTable(mode)
-  let b2 = b["table"]
   for k,v in b2: a[k] = jsonTo(v, string)
 
 proc toJsonHook*(a: StringTableRef): JsonNode =

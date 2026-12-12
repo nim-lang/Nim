@@ -496,12 +496,16 @@ template fn() =
     var os: OrderedSet[int]
     var t: Table[string, int]
     var ot: OrderedTable[string, int]
+    var st: StringTableRef
     for j in [parseJson("{}"), parseJson("\"x\""), parseJson("1"), parseJson("null")]:
       doAssertRaises(ValueError): fromJson(hs, j)
       doAssertRaises(ValueError): fromJson(os, j)
     for j in [parseJson("[1]"), parseJson("\"x\""), parseJson("1"), parseJson("null")]:
       doAssertRaises(ValueError): fromJson(t, j)
       doAssertRaises(ValueError): fromJson(ot, j)
+      doAssertRaises(ValueError): fromJson(st, j)
+    doAssertRaises(ValueError): fromJson(st, parseJson("""{"mode":"modeCaseSensitive"}"""))
+    doAssertRaises(ValueError): fromJson(st, parseJson("""{"mode":"modeCaseSensitive","table":[]}"""))
     block: # a failed conversion of an element still reports the element
       doAssertRaises(ValueError): fromJson(t, parseJson("""{"a": "b"}"""))
 
