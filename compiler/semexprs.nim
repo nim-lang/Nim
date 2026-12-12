@@ -687,6 +687,8 @@ proc semIs(c: PContext, n: PNode, flags: TExprFlags): PNode =
   var liftLhs = true
 
   n[1] = semExprWithType(c, n[1], {efDetermineType, efWantIterator})
+  var decls: seq[PNode] = @[]
+  operandDecls(n[1], decls)
   if n[2].kind notin {nkStrLit..nkTripleStrLit}:
     let t2 = semTypeNode(c, n[2], nil)
     n[2] = newNodeIT(nkType, n[2].info, t2)
@@ -722,6 +724,8 @@ proc semIs(c: PContext, n: PNode, flags: TExprFlags): PNode =
       return
 
   result = isOpImpl(c, n, flags)
+  if result.kind == nkIntLit:
+    result = withOperandDecls(decls, result)
 
 proc semOpAux(c: PContext, n: PNode) =
   const flags = {efDetermineType, efAllowSymChoice}
@@ -2698,6 +2702,10 @@ proc semSizeof(c: PContext, n: PNode): PNode =
   n.typ = getSysType(c.graph, n.info, tyInt)
   result = foldSizeOf(c.config, n, n)
   if result == n: checkSizeOfType(c, n)
+  else:
+    var decls: seq[PNode] = @[]
+    if n.len == 2: operandDecls(n[1], decls)
+    result = withOperandDecls(decls, result)
 
 proc semMagic(c: PContext, n: PNode, s: PSym, flags: TExprFlags; expectedType: PType = nil): PNode =
   # this is a hotspot in the compiler!
@@ -2845,9 +2853,12 @@ proc semNimvmBranch(c: PContext, n: PNode, flags: TExprFlags): PNode =
     c.config.warningAsErrors = oldWarningAsErrors
     c.features = oldFeatures
 
-proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
+proc semWhen(c: PContext, n: PNode, semCheck = true;
+              declsOut: ptr seq[PNode] = nil): PNode =
   # If semCheck is set to false, ``when`` will return the verbatim AST of
   # the correct branch. Otherwise the AST will be passed through semStmt.
+  # The declarations of a checked condition are prepended to the result, or
+  # appended to 'declsOut' if the caller checks the branch itself.
   result = nil
   let flags = if semCheck: {efWantStmt} else: {}
 
@@ -2874,6 +2885,7 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
     if whenNimvm: n.flags.incl nfLL
 
   var cannotResolve = false
+  var decls: seq[PNode] = @[]
   for i in 0..<n.len:
     var it = n[i]
     case it.kind
@@ -2898,13 +2910,17 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
             setResult(it[1])
             return # we're not in nimvm and we already have a result
       else:
-        let e = forceBool(c, semConstExpr(c, it[0]))
+        var checked: PNode = nil
+        let e = forceBool(c, semConstExprAux(c, it[0], nil, checked))
+        operandDecls(checked, decls)
         if e.kind != nkIntLit:
           # can happen for cascading errors, assume false
           # InternalError(n.info, "semWhen")
           discard
         elif e.intVal != 0 and result == nil:
           setResult(it[1])
+          if semCheck: result = withOperandDecls(decls, result)
+          elif declsOut != nil: declsOut[].add decls
           return # we're not in nimvm and we already have a result
     of nkElse, nkElseExpr:
       checkSonsLen(it, 1, c.config)
@@ -2926,6 +2942,9 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
     return
   if result == nil:
     result = newNodeI(nkEmpty, n.info)
+  if not whenNimvm:
+    if semCheck: result = withOperandDecls(decls, result)
+    elif declsOut != nil: declsOut[].add decls
   if whenNimvm:
     result.typ = typ
     if n.len == 1:
@@ -3711,12 +3730,13 @@ proc semExpr(c: PContext, n: PNode, flags: TExprFlags = {}, expectedType: PType 
     if efWantStmt in flags:
       result = semWhen(c, n, true)
     else:
-      result = semWhen(c, n, false)
+      var decls: seq[PNode] = @[]
+      result = semWhen(c, n, false, addr decls)
       if result == n:
         # This is a "when nimvm" stmt.
         result = semWhen(c, n, true)
       else:
-        result = semExpr(c, result, flags, expectedType)
+        result = withOperandDecls(decls, semExpr(c, result, flags, expectedType))
   of nkBracketExpr:
     checkMinSonsLen(n, 1, c.config)
     result = semArrayAccess(c, n, flags, expectedType)

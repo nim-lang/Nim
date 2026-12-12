@@ -381,7 +381,8 @@ proc paramsTypeCheck(c: PContext, typ: PType) {.inline.} =
   typeAllowedCheck(c, typ.n.info, typ, skProc)
 
 proc semDirectOp(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode
-proc semWhen(c: PContext, n: PNode, semCheck: bool = true): PNode
+proc semWhen(c: PContext, n: PNode, semCheck: bool = true;
+             declsOut: ptr seq[PNode] = nil): PNode
 proc semTemplateExpr(c: PContext, n: PNode, s: PSym,
                      flags: TExprFlags = {}; expectedType: PType = nil): PNode
 proc semMacroExpr(c: PContext, n, nOrig: PNode, sym: PSym,
@@ -494,8 +495,28 @@ proc tryConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
 const
   errConstExprExpected = "constant expression expected"
 
-proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
+proc operandDecls(operand: PNode; decls: var seq[PNode]) =
+  ## Collects the declarations in front of the value of a checked operand
+  ## like '(let k = 1; k)'. The name stays visible after the operand, so these
+  ## statements must be generated: see 'withOperandDecls'.
+  if operand != nil and operand.kind == nkStmtListExpr:
+    for i in 0..<operand.len-1: decls.add operand[i]
+
+proc withOperandDecls(decls: seq[PNode]; body: PNode): PNode =
+  ## Returns 'decls; body', as a statement list expression when 'body' has a value.
+  if decls.len == 0: return body
+  let hasValue = body.kind != nkEmpty and body.typ != nil and
+                 body.typ.kind != tyVoid
+  result = newNodeI(if hasValue: nkStmtListExpr else: nkStmtList, body.info)
+  if hasValue: result.typ = body.typ
+  for d in decls: result.add d
+  if body.kind != nkEmpty: result.add body
+
+proc semConstExprAux(c: PContext, n: PNode; expectedType: PType;
+                     checked: var PNode): PNode =
+  ## 'checked' receives the type checked operand, before it is evaluated.
   var e = semExprWithType(c, n, expectedType = expectedType)
+  checked = e
   if e == nil:
     localError(c.config, n.info, errConstExprExpected)
     return n
@@ -519,6 +540,10 @@ proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
       result = fixupTypeAfterEval(c, result, e, producedClosure)
       if producedClosure:
         result = nil
+
+proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
+  var checked: PNode = nil
+  result = semConstExprAux(c, n, expectedType, checked)
 
 proc semExprFlagDispatched(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode =
   if efNeedStatic in flags:

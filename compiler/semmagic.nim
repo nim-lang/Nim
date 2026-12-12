@@ -633,12 +633,14 @@ proc magicsAfterOverloadResolution(c: PContext, n: PNode,
     result = semAddr(c, n[1])
   of mTypeOf:
     result = semTypeOf(c, n)
-  of mSizeOf:
-    result = foldSizeOf(c.config, n, n)
+  of mSizeOf, mAlignOf:
+    result = if n[0].sym.magic == mSizeOf: foldSizeOf(c.config, n, n)
+             else: foldAlignOf(c.config, n, n)
     if result == n: checkSizeOfType(c, n)
-  of mAlignOf:
-    result = foldAlignOf(c.config, n, n)
-    if result == n: checkSizeOfType(c, n)
+    else:
+      var decls: seq[PNode] = @[]
+      operandDecls(n[1], decls)
+      result = withOperandDecls(decls, result)
   of mOffsetOf:
     result = foldOffsetOf(c.config, n, n)
   of mArrGet:
