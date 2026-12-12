@@ -12,6 +12,9 @@ import std/[os, strutils, parseopt]
 when defined(nimPreviewSlimSystem):
   import std/assertions
 
+when defined(posix):
+  import std / posix
+
 when defined(windows):
   when defined(gcc):
     when defined(x86):
@@ -172,7 +175,33 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
         # without the `cmdPrefix.len > 0` check, on windows you'd get a cryptic:
         # `The parameter is incorrect`
       let cmd = cmdPrefix & output.quoteShell & ' ' & conf.arguments
-      execExternalProgram(conf, cmd.strip(leading=false,trailing=true))
+      when defined(posix):
+        # Replace ourselves with the compiled program instead of forking:
+        # the compiler's module graph otherwise stays resident for the
+        # whole run, needlessly raising the child's memory footprint
+        # (observed: large links abort under `nim r` on Android but not
+        # standalone). `exec` makes the shell replace itself too, so the
+        # program inherits our pid directly; fall through to the forked
+        # path only if exec itself fails.
+        block:
+          let fullCmd = cmd.strip(leading=false, trailing=true)
+          rawMessage(conf, hintExecuting, fullCmd)
+          let shellCmd = cstring("exec " & fullCmd)
+          var argv: seq[cstring] = @["sh", "-c", shellCmd, nil]
+          discard posix.execvp("sh", cast[cstringArray](addr argv[0]))
+      when defined(posix):
+        execExternalProgram(conf, cmd.strip(leading=false,trailing=true))
+      else:
+        # No process replacement on Windows: spawn and wait, but propagate
+        # the program's own exit code instead of masking it behind the
+        # generic failure message (which is still printed for nonzero).
+        let fullCmd = cmd.strip(leading=false, trailing=true)
+        rawMessage(conf, hintExecuting, fullCmd)
+        let code = execShellCmd(fullCmd)
+        if code != 0:
+          rawMessage(conf, errGenerated,
+                     "execution of an external program failed: '$1'" % fullCmd)
+        quit(code)
     of cmdDocLike, cmdRst2html, cmdRst2tex, cmdMd2html, cmdMd2tex: # bugfix(cmdRst2tex was missing)
       if conf.arguments.len > 0:
         # reserved for future use
