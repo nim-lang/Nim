@@ -3,7 +3,7 @@ discard """
 """
 
 import std/wrapnils
-from std/options import get, isSome
+from std/options import get, isSome, isNone, some, none
 import std/assertions
 
 proc checkNotZero(x: float): float =
@@ -220,5 +220,47 @@ proc main() =
         p3[] = 4.7
       doAssert b.b1 == 4.7
 
+
+proc mainOptions() =
+  type Foo = ref object
+    x1: string
+    x2: Foo
+    x3: ref int
+    xs: seq[int]
+
+  block: # `??.` returns an Option that is some for a safe chain
+    var f = Foo(x1: "a")
+    f.x2 = f
+    doAssert (??.f.xs).isSome
+    doAssert (??.f.x2.x1).get == "a"
+
+  block: # indexing an Option indexes the wrapped container
+    var f = Foo(xs: @[10, 20, 30])
+    doAssert (??.f.xs)[0].get == 10
+    doAssert (??.f.xs)[1].get == 20
+    doAssert (??.f.xs)[2].get == 30
+    var nilf: Foo
+    doAssert not (??.nilf.xs)[1].isSome
+
+  block: # dereferencing an Option of a ref
+    let r = new int
+    r[] = 5
+    doAssert some(r)[] == some(5)
+    doAssert (none(ref int))[].isNone
+
+  block: # an argument of a call in the chain is evaluated safely
+    type B = object
+      b0: int
+      case cond: bool
+      of false: discard
+      of true:
+        b1: float
+    proc idf(x: float): float = x
+    var b = B(cond: false, b0: 3)
+    doAssert ?.idf(b.b1) == 0.0
+    b = B(cond: true, b1: 2.5)
+    doAssert ?.idf(b.b1) == 2.5
+
 main()
 static: main()
+mainOptions()
