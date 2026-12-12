@@ -212,7 +212,7 @@ proc readMayAlias(n: PNode; t: PType; freshLocals = false): bool =
   ## #26904): `x.f` for a local `x` reads the stack slot of `x`, which is not
   ## part of any object behind a pointer, whatever the type of `x.f` is.
   ## A call is a new value; what a callee reads on its own (globals, closures)
-  ## is not covered here, see `constrObservesDest` in `ccgexprs`.
+  ## is not covered here.
   if n == nil or n.isCompileTimeOnlyNode: return false
   case n.kind
   of nkDotExpr, nkCheckedFieldExpr, nkObjUpConv, nkObjDownConv, nkBracketExpr,
