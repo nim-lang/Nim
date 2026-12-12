@@ -76,10 +76,12 @@ type
     lastLineInfo*: TLineInfo  # to avoid generating excessive 'nimln' statements
     currLineInfo*: TLineInfo  # AST codegen will make this superfluous
     nestedTryStmts*: seq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
-                              label: Natural]]
+                              label: Natural, savedExc: string]]
                               # in how many nested try statements we are
                               # (the vars must be volatile then)
                               # `inExcept` is true when we are in the except part of a try block.
+                              # `savedExc` names the local that holds the exception that was
+                              # current when a try with except branches was entered.
                               # `hasExcept` is true if the try statement has except branches; a
                               # try without them cannot handle a raise from within its body, so
                               # it is transparent to `raise` -- this holds for the `try/finally`

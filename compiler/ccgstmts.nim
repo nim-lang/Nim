@@ -245,7 +245,7 @@ proc blockLeaveActions(p: BProc, howManyTrys, howManyExcepts: int, isReturnStmt 
   # Deals with issues faced when jumping out of try/except/finally stmts.
 
   var stack = newSeq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
-                           label: Natural]](0)
+                           label: Natural, savedExc: string]](0)
 
   inc p.withinBlockLeaveActions
   for i in 1..howManyTrys:
@@ -271,10 +271,26 @@ proc blockLeaveActions(p: BProc, howManyTrys, howManyExcepts: int, isReturnStmt 
   for i in countdown(howManyTrys-1, 0):
     p.nestedTryStmts.add(stack[i])
 
-  # Pop exceptions that was handled by the
-  # except-blocks we are in
+  # Leave the except-blocks we are in: the exception that was current when
+  # the outermost of their try statements was entered becomes current again.
+  # An entry without a saved exception (a quirky try of the system module) is
+  # popped as before.
   if noSafePoints notin p.flags and not (isReturnStmt and isClosureIterator(p.prc.typ)):
-    for i in countdown(howManyExcepts-1, 0):
+    var restore = ""
+    var pops = 0
+    var left = 0
+    for i in countdown(p.nestedTryStmts.high, 0):
+      if left == howManyExcepts: break
+      if p.nestedTryStmts[i].inExcept:
+        inc left
+        if p.nestedTryStmts[i].savedExc.len > 0:
+          restore = p.nestedTryStmts[i].savedExc
+          pops = 0
+        else:
+          inc pops
+    if restore.len > 0:
+      p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimRestoreCurrentException"), restore)
+    for i in 0..<pops:
       p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "popCurrentException"))
 
 proc genGotoState(p: BProc, n: PNode) =
@@ -901,9 +917,7 @@ proc genRaiseStmt(p: BProc, t: PNode) =
     discard getTypeDesc(p.module, t.firstSon.typ)
     var typ = skipTypes(t.firstSon.typ, abstractPtrs)
     case p.config.exc
-    of excCpp:
-      blockLeaveActions(p, howManyTrys = 0, howManyExcepts = p.inExceptBlockLen)
-    of excGoto:
+    of excCpp, excGoto:
       blockLeaveActions(p, howManyTrys = 0,
         howManyExcepts = (if leavesExceptBlock(p): 1 else: 0))
     else:
@@ -1207,6 +1221,23 @@ proc borrowCurrentException(p: BProc): Snippet =
   discard getTypeDesc(p.module, prc.typ.returnType.elementType)
   result = cCall(cgsymValue(p.module, "nimBorrowCurrentException"))
 
+proc saveCurrentException(p: BProc): string =
+  ## Emits the save of the exception that is current when a try statement with
+  ## except branches is entered; leaving one of its except branches by any way
+  ## that is not an exception restores it (`nimRestoreCurrentException`).
+  result = getTempName(p.module)
+  p.s(cpsLocals).addVar(name = result, typ = ptrType(cgsymValue(p.module, "Exception")))
+  p.s(cpsStmts).addAssignment(result, borrowCurrentException(p))
+
+proc restoreCurrentException(p: BProc) =
+  ## The end of an except branch. A try without a saved exception (quirky
+  ## exceptions, where a raise does not leave the branch) pops as before.
+  let saved = p.nestedTryStmts[^1].savedExc
+  if saved.len > 0:
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimRestoreCurrentException"), saved)
+  else:
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "popCurrentException"))
+
 proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   #[ code to generate:
 
@@ -1244,7 +1275,8 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   lineCg(p, cpsLocals, "std::exception_ptr T$1_;$n", [etmp])
 
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, false, hasExceptBranches(t), 0.Natural))
+  let savedExc = if hasExceptBranches(t): saveCurrentException(p) else: ""
+  p.nestedTryStmts.add((fin, false, hasExceptBranches(t), 0.Natural, savedExc))
 
   if fin != nil:
     # C++ does not let sibling catch clauses catch each other's throws, so an
@@ -1293,7 +1325,7 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
       # we handled the error:
       linefmt(p, cpsStmts, "T$1_ = nullptr;$n", [etmp])
       expr(p, exceptBranch.firstSon, d)
-      linefmt(p, cpsStmts, "#popCurrentException();$n", [])
+      restoreCurrentException(p)
       endBlockWith(p):
         if hasIf:
           finishBranch(p.s(cpsStmts), ifStmt)
@@ -1335,7 +1367,7 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
         # we handled the error:
         linefmt(p, cpsStmts, "T$1_ = nullptr;$n", [etmp])
         expr(p, exceptBranch.lastSon, d)
-        linefmt(p, cpsStmts, "#popCurrentException();$n", [])
+        restoreCurrentException(p)
         endBlockWith(p):
           finishBranch(p.s(cpsStmts), ifStmt)
     inc(i)
@@ -1452,7 +1484,8 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
   let lab = p.labels
   let hasExcept = t.secondSon.kind == nkExceptBranch
   if hasExcept: inc p.withinTryWithExcept
-  p.nestedTryStmts.add((fin, false, hasExcept, Natural lab))
+  let savedExc = if hasExcept: saveCurrentException(p) else: ""
+  p.nestedTryStmts.add((fin, false, hasExcept, Natural lab, savedExc))
 
   p.flags.incl nimErrorFlagAccessed
 
@@ -1536,7 +1569,7 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
       p.s(cpsStmts).addAssignment(cDeref("nimErr_"), NimFalse)
       expr(p, exceptBranch.lastSon, d)
 
-    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "popCurrentException"))
+    restoreCurrentException(p)
     p.s(cpsStmts).addLabel("LA" & $nextExcept & "_")
     endBlockWith(p):
       if isScope:
@@ -1621,6 +1654,9 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
   else:
     p.flags.incl noSafePoints
   genLineDir(p, t)
+  # quirky exceptions do not unwind: a raise in an except branch keeps running
+  # in it, so restoring at its end would drop the new exception; they pop
+  let savedExc = if hasExceptBranches(t) and not quirkyExceptions: saveCurrentException(p) else: ""
   var safePoint: Rope = ""
   var nonQuirkyIf = default(IfBuilder)
   if not quirkyExceptions:
@@ -1662,7 +1698,7 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
     initElifBranch(p.s(cpsStmts), nonQuirkyIf, removeSinglePar(
       cOp(Equal, dotField(safePoint, "status"), cIntValue(0))))
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, quirkyExceptions, hasExceptBranches(t), 0.Natural))
+  p.nestedTryStmts.add((fin, quirkyExceptions, hasExceptBranches(t), 0.Natural, savedExc))
   genTryBody(p, t, d)
   var quirkyIf = default(IfBuilder)
   var quirkyScope = default(ScopeBuilder)
@@ -1702,7 +1738,7 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
       if not quirkyExceptions:
         p.s(cpsStmts).addFieldAssignment(safePoint, "status", cIntValue(0))
       expr(p, exceptBranch.firstSon, d)
-      p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "popCurrentException"))
+      restoreCurrentException(p)
       endBlockWith(p):
         if exceptIfInited:
           finishBranch(p.s(cpsStmts), exceptIf)
@@ -1743,7 +1779,7 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
       if not quirkyExceptions:
         p.s(cpsStmts).addFieldAssignment(safePoint, "status", cIntValue(0))
       expr(p, exceptBranch.lastSon, d)
-      p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "popCurrentException"))
+      restoreCurrentException(p)
       endBlockWith(p):
         finishBranch(p.s(cpsStmts), exceptIf)
     inc(i)

@@ -19,11 +19,14 @@ proc nimFrame(s: PFrame) {.compilerRtl, inl, exportc: "nimFrame".} = discard
 proc popFrame {.compilerRtl, inl.} = discard
 
 proc setFrame(s: PFrame) {.compilerRtl, inl.} = discard
+proc getFrame(): PFrame {.compilerRtl, inl.} = nil
 when not gotoBasedExceptions:
   proc pushSafePoint(s: PSafePoint) {.compilerRtl, inl.} = discard
   proc popSafePoint {.compilerRtl, inl.} = discard
 proc pushCurrentException(e: ref Exception) {.compilerRtl, inl.} = discard
 proc popCurrentException {.compilerRtl, inl.} = discard
+proc nimBorrowCurrentException(): ref Exception {.compilerRtl, inl, nodestroy.} = nil
+proc nimRestoreCurrentException(prev: ref Exception) {.compilerRtl, inl.} = discard
 proc closureIterSetExc(e: ref Exception) {.compilerRtl, inl.} = discard
 
 # some platforms have native support for stack traces:

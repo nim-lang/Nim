@@ -150,14 +150,42 @@ when not gotoBasedExceptions:
   proc popSafePoint {.compilerRtl, inl.} =
     excHandler = excHandler.prev
 
+proc unlinkCurrentException(e: ref Exception) {.noinline.} =
+  # An exception raised again while it is on the chain moves to the top;
+  # linking it above the current one where it is would make the chain a cycle.
+  var it {.cursor.} = currException
+  while it != nil:
+    if it.up == e:
+      it.up = e.up
+      break
+    it = it.up
+
 proc pushCurrentException(e: sink(ref Exception)) {.compilerRtl, inl.} =
-  e.up = currException
-  currException = e
+  if e != currException:
+    if currException != nil: unlinkCurrentException(e)
+    e.up = currException
+    currException = e
   #showErrorMessage2 "A"
 
 proc popCurrentException {.compilerRtl, inl.} =
   currException = currException.up
   #showErrorMessage2 "B"
+
+proc nimRestoreCurrentException(prev: ref Exception) {.compilerRtl.} =
+  ## Leaves an except branch by any way that is not an exception: the current
+  ## exception becomes `prev`, the one that was current when the try statement
+  ## was entered. Exceptions that escaped nested except branches in between are
+  ## still on the chain above `prev` and are dropped with it. `prev` is only
+  ## compared, never dereferenced, until it is found on the chain; if the chain
+  ## no longer holds it (`setCurrentException` was called), the handled
+  ## exception is popped as before. The chain has no cycle (`pushCurrentException`).
+  var it {.cursor.} = currException
+  while it != nil and it != prev:
+    it = it.up
+  if it == prev:
+    currException = prev
+  elif currException != nil:
+    currException = currException.up
 
 proc closureIterSetExc(e: ref Exception) {.compilerRtl, inl.} =
   currException = e
