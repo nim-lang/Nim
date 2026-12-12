@@ -1146,8 +1146,8 @@ proc compareTypes*(x, y: PType,
 
 proc inheritanceDiff*(a, b: PType): int =
   # | returns: 0 iff `a` == `b`
-  # | returns: -x iff `a` is the x'th direct superclass of `b`
-  # | returns: +x iff `a` is the x'th direct subclass of `b`
+  # | returns: -x iff `a` is the x'th direct subclass of `b`
+  # | returns: +x iff `a` is the x'th direct superclass of `b`
   # | returns: `maxint` iff `a` and `b` are not compatible at all
   if a == b or a.kind == tyError or b.kind == tyError: return 0
   assert a.kind in {tyObject} + skipPtrs
