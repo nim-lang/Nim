@@ -203,6 +203,10 @@ parameter and result types, not just their source-level shape. Use
 - `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
   past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
   `IndexDefect`.
+- The checks of preconditions on the caller's arguments in `std/times` (the `DateTime`
+  getters and the calendar helpers that take a day, month and year), `std/xmltree` (the node kind of
+  `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
+  `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
 
 ## Language changes
 
