@@ -3704,9 +3704,23 @@ proc expr(p: BProc, n: PNode, d: var TLoc) =
       putIntoDest(p, d, n, cIntValue(sym.position))
     of skVar, skForVar, skResult, skLet:
       if {sfGlobal, sfThread} * sym.flags != {}:
+        if sym.kind in {skVar, skLet} and sfCompileTime notin sym.flags and
+            sfImportc notin sym.flags and
+            sameOwners(sym.owner, p.module.module) and
+            sym.id notin p.module.declaredThings:
+          # The module may not have reached the declaration yet. If it never
+          # does, because the declaration was only type checked, as in
+          # 'sizeof((let k = 1; k))' (#19287), 'finalCodegenActions' defines it.
+          p.module.undeclaredGlobals.add n
         genVarPrototype(p.module, n)
         if sfCompileTime in sym.flags:
           genSingleVar(p, sym, n, astdef(sym))
+      elif sym.kind in {skVar, skLet} and
+          (sym.loc.snippet == "" or sym.loc.t == nil):
+        # The declaration was only type checked and never generated, for
+        # example 'let k = 1' in 'sizeof((let k = 1; k))' (#19287).
+        # Declare it here with the default value; the initializer is not run.
+        genSingleVar(p, sym, n, newNodeI(nkEmpty, n.info))
 
       if sym.loc.snippet == "" or sym.loc.t == nil:
         #echo "FAILED FOR PRCO ", p.prc.name.s

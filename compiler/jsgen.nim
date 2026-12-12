@@ -96,6 +96,7 @@ type
     typeInfoGenerated: IntSet
     unique: int    # for temp identifier generation
     inSystem: bool
+    undeclaredGlobals: seq[PSym] # module level names used before a declaration
 
   PProc = ref TProc
   TProc = object
@@ -1680,6 +1681,17 @@ proc genSym(p: PProc, n: PNode, r: var TCompRes) =
   var s = n.sym
   case s.kind
   of skVar, skLet, skParam, skTemp, skResult, skForVar:
+    if s.loc.snippet == "" and s.kind in {skVar, skLet} and
+        sfCompileTime notin s.flags and sfImportc notin s.flags:
+      # The declaration was only type checked and never generated, for
+      # example 'let k = 1' in 'sizeof((let k = 1; k))' (#19287).
+      # Declare it with the default value; the initializer is not run.
+      if sfGlobal in s.flags:
+        # 'wholeCode' declares it if the module never does
+        discard mangleName(p.module, s)
+        p.g.undeclaredGlobals.add s
+      else:
+        genVarInit(p, s, newNodeI(nkEmpty, n.info))
     if s.loc.snippet == "":
       internalError(p.config, n.info, "symbol has no generated name: " & s.name.s)
     if sfCompileTime in s.flags:
@@ -2215,6 +2227,7 @@ proc genVarStmt(p: PProc, n: PNode) =
           if lfNoDecl notin v.loc.flags and sfImportc notin v.flags:
             genLineDir(p, a)
             if sfCompileTime notin v.flags:
+              p.g.generatedSyms.incl v.id
               genVarInit(p, v, a[2])
             else:
               # lazy emit, done when it's actually used.
@@ -3318,6 +3331,14 @@ proc wholeCode(graph: ModuleGraph; m: BModule): Rope =
     if not globals.generatedSyms.containsOrIncl(prc.id):
       var p = newInitProc(globals, m)
       attachProc(p, prc)
+
+  # Names that were only declared in a checked operand, like
+  # 'sizeof((let k = 1; k))' (#19287), get their default value before the code.
+  for s in globals.undeclaredGlobals:
+    if not globals.generatedSyms.containsOrIncl(s.id):
+      var p = newInitProc(globals, m)
+      genVarInit(p, s, newNodeI(nkEmpty, s.info))
+      globals.constants.add(p.body)
 
   result = globals.typeInfo & globals.constants & globals.code
 

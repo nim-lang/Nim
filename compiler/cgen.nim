@@ -3532,6 +3532,14 @@ proc finalCodegenActions*(graph: ModuleGraph; m: BModule; n: PNode) =
     m.initProc.options = initProcOptions(m)
     genProcBody(m.initProc, n)
 
+  # A global that is still not declared now had no declaration in the module's
+  # code, only in a checked operand like 'sizeof((let k = 1; k))' (#19287).
+  # Define it with the default value of its type; the initializer is not run.
+  for g in m.undeclaredGlobals:
+    if g.sym.id notin m.declaredThings:
+      genSingleVar(m.initProc, g.sym, g, newNodeI(nkEmpty, g.info))
+  m.undeclaredGlobals.setLen 0
+
   if graph.icModuleDtors.len > 0 and sfMainModule in m.module.flags and
       {optGenStaticLib, optGenDynLib, optNoMain} * m.config.globalOptions == {}:
     # Per-module backend: the other modules' top-level global destructors were

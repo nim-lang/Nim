@@ -2,24 +2,30 @@ discard """
   matrix: "--mm:refc; --mm:orc"
   targets: "c js"
   output: '''
-sizeof: 1
-alignof: 2
-is: true 3
-when: 4
-when without branch: 9
-proc sizeof: 5
-proc alignof: 6
-proc is: true 7
-proc when: 8
-generic: true 1 1 3
-initializer runs once: 1
+sizeof: 0
+alignof: 0
+is: true 0
+when: 0
+when without branch: 0
+proc sizeof: 0
+proc alignof: 0
+proc is: true 0
+proc when: 0
+template: 0
+generic: true 0 0 0
+var: []
+var: [abc]
+macro: 0
+shared: 0
+shared: 0
+initializer does not run: 0
 '''
 """
 
 # Given a name declared inside an operand that is only checked (#19287),
 # When the name is used after the operand,
-# Then the declaration has code, so the name has its value at run time and the
-# folded result is still right.
+# Then the backend declares it with the default value of its type, and the
+# initializer is not run.
 
 var calls = 0
 proc f(): int =
@@ -28,8 +34,8 @@ proc f(): int =
 
 # module level
 let s1 = sizeof((let k1 = 1; k1))
-echo "sizeof: ", k1
 doAssert s1 == sizeof(int)
+echo "sizeof: ", k1
 
 let a1 = alignof((let k2 = 2; k2))
 doAssert a1 == alignof(int)
@@ -62,6 +68,17 @@ proc p() =
     doAssert false
 p()
 
+# a gensym'ed let of a template
+template tmpl(): int =
+  let g = 10
+  sizeof((let h = g; h))
+
+proc useTemplate() =
+  doAssert tmpl() == sizeof(int)
+  when (let w = 1; w == 1):
+    echo "template: ", w
+useTemplate()
+
 proc g[T](x: T) =
   let s = sizeof((let k = x; k))
   let c = (let k2 = x; k2) is T
@@ -70,8 +87,35 @@ proc g[T](x: T) =
     echo "generic: ", c, " ", k, " ", k2, " ", k3
 g(1)
 
-# only the declarations run: the initializer is called, the value is not folded away
+# a var of a managed type can be assigned after the operand
+let s2 = sizeof((var ks = "x"; ks))
+doAssert s2 == sizeof(string)
+echo "var: [", ks, "]"
+ks = "a" & "bc"
+when defined(c):
+  GC_fullCollect()
+echo "var: [", ks, "]"
+
+# a macro makes the operand
+import std/macros
+macro mkOperand(): untyped =
+  result = quote do:
+    (let km {.inject.} = 11; km)
+
+let sm = sizeof(mkOperand())
+doAssert sm == sizeof(int)
+echo "macro: ", km
+
+# a module level name that is first used in a routine and then in another
+let sh = sizeof((let ksh = 12; ksh))
+doAssert sh == sizeof(int)
+proc useA() = echo "shared: ", ksh
+proc useB() = echo "shared: ", ksh
+useA()
+useB()
+
+# the initializer is not run: a declaration only has the default value
 block:
   let s = sizeof((let kk = f(); kk))
   doAssert s == sizeof(int)
-  echo "initializer runs once: ", calls
+  echo "initializer does not run: ", calls

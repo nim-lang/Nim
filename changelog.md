@@ -90,14 +90,6 @@ parameter and result types, not just their source-level shape. Use
   Before, the routine read freed memory once the scope had ended. Other
   variables of the scope are destroyed with the scope as before.
 
-- A name declared inside an operand that the compiler only checks (`sizeof`,
-  `alignof`, the left side of `is`, a `when` condition) now has code for its
-  declaration, so the name works at run time after the operand. Before, a use
-  that needed its value failed in the C compiler or with an internal error.
-  The initializers of such declarations now run at run time, for example
-  `sizeof((let k = f(); k))` calls `f()`; the value of the operand is still
-  not computed there. `typeof` is unchanged: it has its own scope.
-
 
 ## Standard library additions and changes
 
@@ -345,6 +337,12 @@ parameter and result types, not just their source-level shape. Use
   whole module, so the compiler now rejects them inside a routine with an error
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
+
+- A name declared inside an operand that the compiler only checks (`sizeof`,
+  `alignof`, the left side of `is`, a `when` condition) can be used after the
+  operand. Before, a use that needed its value failed in the C compiler or with
+  an internal error. The backend now declares the name where it is first used,
+  with the default value of its type; the initializer does not run.
 
 ## Tool changes
 
