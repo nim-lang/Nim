@@ -239,7 +239,7 @@ proc newFinallyPathAccess(ctx: var Ctx, level: int, info: TLineInfo): PNode =
   elif ctx.finallyPathLen.intVal < minPathLen:
     ctx.finallyPathLen.intVal = minPathLen
 
-  result = newTreeIT(nkBracketExpr, info, ctx.g.getSysType(info, tyInt),
+  result = newTreeIT(nkBracketExpr, info, ctx.g.getSysType(info, tyInt16),
                    ctx.newEnvVarAccess(ctx.finallyPathSym),
                    ctx.g.newIntLit(ctx.fn.info, level))
 
@@ -472,6 +472,10 @@ proc newNotCall(g: ModuleGraph; e: PNode): PNode =
 proc boolLit(g: ModuleGraph; info: TLineInfo; value: bool): PNode =
   result = newIntLit(g, info, ord value)
   result.typ = getSysType(g, info, tyBool)
+
+proc labelLit(g: ModuleGraph; info: TLineInfo; value: int16): PNode =
+  result = newIntLit(g, info, value)
+  result.typ = getSysType(g, info, tyInt16)
 
 proc captureVar(c: var Ctx, s: PSym) =
   if c.varStates.getOrDefault(s.itemId) != localRequiresLifting:
@@ -884,7 +888,7 @@ proc newEndFinallyNode(ctx: var Ctx, info: TLineInfo): PNode =
                           info, ctx.g.getSysType(info, tyBool),
                           newSymNode(ctx.g.getSysMagic(info, "==", mEqI), info),
                           ctx.newFinallyPathAccess(ctx.curFinallyLevel, info),
-                          ctx.g.newIntLit(info, 0))
+                          ctx.g.labelLit(info, 0))
 
   let excNilCmp = newTreeIT(nkCall,
                       info, ctx.g.getSysType(info, tyBool),
@@ -982,7 +986,7 @@ proc transformReturnStmt(ctx: var Ctx, n: PNode): PNode =
 
   if finallyChain.len > 0:
     # Add proc exit state
-    finallyChain.add(ctx.g.newIntLit(n.info, 0))
+    finallyChain.add(ctx.g.labelLit(n.info, 0))
 
     if n[0].kind != nkEmpty:
       let asgnTmpResult = newNodeI(nkAsgn, n.info)
@@ -1293,7 +1297,7 @@ proc wrapIntoTryExcept(ctx: var Ctx, n: PNode): PNode {.inline.} =
   let getCurExc = ctx.g.callCodegenProc("getCurrentException")
   let exceptBody = newTreeI(nkStmtList, info,
                             ctx.newStateAssgn(
-                              newTreeIT(nkBracketExpr, info, ctx.g.getSysType(info, tyInt),
+                              newTreeIT(nkBracketExpr, info, ctx.g.getSysType(info, tyInt16),
                                         ctx.createExceptionTable(),
                                         ctx.newStateAccess())),
                             newTreeI(nkFastAsgn, info, ctx.newCurExcAccess(), getCurExc))
@@ -1622,7 +1626,7 @@ proc transformClosureIterator*(g: ModuleGraph; idgen: IdGenerator; fn: PSym, n: 
 
   discard ctx.newState(n, false, nil)
 
-  let gotoOut = newTree(nkGotoState, g.newIntLit(n.info, -1))
+  let gotoOut = newTree(nkGotoState, ctx.g.labelLit(n.info, -1))
 
   var ns = false
   n = ctx.lowerStmtListExprs(n, ns)
