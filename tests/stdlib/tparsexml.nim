@@ -77,3 +77,106 @@ block: # bug #26681; overlong numeric character references must not overflow
   doAssert charData("<a>&#xD800;</a>") == repl
   doAssert charData("<a>&#1114111;</a>") == "\u{10FFFF}"
   doAssert charData("<a>&#x41;&#66;</a>") == "AB"
+
+proc collectEvents(input: string,
+                   options: set[XmlParseOption] = {}): seq[string] =
+  var x: XmlParser
+  x.open(newStringStream(input), "test", options)
+  while true:
+    x.next()
+    case x.kind
+    of xmlEof: break
+    of xmlCharData, xmlWhitespace, xmlComment, xmlCData, xmlSpecial:
+      result.add $x.kind & ":" & x.charData
+    of xmlElementStart, xmlElementEnd, xmlElementOpen:
+      result.add $x.kind & ":" & x.elementName
+    of xmlAttribute:
+      result.add "attribute:" & x.attrKey & "=" & x.attrValue
+    of xmlEntity:
+      result.add "entity:" & x.entityName
+    of xmlPI:
+      result.add "pi:" & x.piName & "|" & x.piRest
+    of xmlElementClose:
+      result.add "close"
+    of xmlError:
+      discard x.errorMsg()
+      result.add "error"
+  x.close()
+
+block: # closing a parser closes its input stream
+  let input = newStringStream("<a/>")
+  var x: XmlParser
+  x.open(input, "test")
+  x.close()
+  doAssert input.data.len == 0
+
+block: # comments, CDATA, and whitespace preserve their text
+  doAssert collectEvents("<![CDATA[a]]><!--b-->", {reportComments}) ==
+    @["xmlCData:a", "xmlComment:b"]
+
+block: # character references and named entities produce their values
+  doAssert collectEvents("&#xAF;&#65;&#1114111;&#xDFFF;") ==
+    @["xmlCharData:¯", "xmlCharData:A", "xmlCharData:\u{10FFFF}",
+      "xmlCharData:�"]
+  doAssert collectEvents("&lt;&gt;&amp;&apos;&quot;;x") ==
+    @["xmlCharData:<", "xmlCharData:>", "xmlCharData:&", "xmlCharData:'",
+      "xmlCharData:\"", "xmlCharData:;x"]
+  doAssert collectEvents("&missing;") == @["entity:missing"]
+
+block: # processing instructions expose their target and remaining text
+  doAssert collectEvents("<a x=\"1\"/><?p q?>") ==
+    @["xmlElementOpen:a", "attribute:x=1", "close", "xmlElementEnd:a",
+      "pi:p| q"]
+
+block: # malformed markup reports an error event
+  for input in ["<![CDATA[x", "<?a ?", "<?1?>x", "&;", "&", "<!--x", "<"]:
+    doAssert "error" in collectEvents(input, {reportComments}), input
+
+block: # markup text preserves delimiter characters and line endings
+  let cases = [
+    ("<![CDATA[a]-/\nb\rc]]>", @["xmlCData:a]-/\nb\nc"]),
+    ("<![CDATA[a]x>b]]>", @["xmlCData:a]x>b"]),
+    ("<!--a]-/\nb\rc-->", @["xmlComment:a]-/\nb\nc"]),
+    ("<!--a-x>b-->", @["xmlComment:a-x>b"]),
+    ("<?p a]-/\nb\rc?>", @["pi:p| a]-/\nb\nc"]),
+    ("<?a a\rb?>", @["pi:a| a\nb"]),
+    ("\r", @["xmlWhitespace:\n"]),
+    ("<!--a-->tail", @["xmlComment:a", "xmlCharData:tail"])]
+  for (input, expected) in cases:
+    let events = collectEvents(input, {reportComments, reportWhitespace})
+    doAssert events == expected, $events
+
+block: # numeric character references accept hexadecimal case and valid limits
+  doAssert collectEvents("&#xaF;&#xAf;&#xE000;&#x10FFFF;") ==
+    @["xmlCharData:¯", "xmlCharData:¯", "xmlCharData:\u{E000}",
+      "xmlCharData:\u{10FFFF}"]
+  doAssert collectEvents("&#x110000;") == @["xmlCharData:�"]
+  doAssert collectEvents("&#x10FFFF0;&#11141110;") ==
+    @["xmlCharData:�", "xmlCharData:�"]
+
+block: # named entities end at their name and unknown prefixes remain entities
+  let cases = [
+    ("&lt;!", @["xmlCharData:<", "xmlCharData:!"]),
+    ("&gt;x", @["xmlCharData:>", "xmlCharData:x"]),
+    ("&amp;x", @["xmlCharData:&", "xmlCharData:x"]),
+    ("&apos;x", @["xmlCharData:'", "xmlCharData:x"]),
+    ("&quot;x", @["xmlCharData:\"", "xmlCharData:x"]),
+    ("&lt;;x&gt;;x&amp;;x&apos;;x&quot;;x",
+      @["xmlCharData:<", "xmlCharData:;x", "xmlCharData:>",
+        "xmlCharData:;x", "xmlCharData:&", "xmlCharData:;x",
+        "xmlCharData:'", "xmlCharData:;x", "xmlCharData:\"",
+        "xmlCharData:;x"]),
+    ("&bmp; &axp; &xpos; &axos; &apxs; &xuot; &qxot; &quxt;",
+      @["entity:bmp", "xmlWhitespace: ", "entity:axp", "xmlWhitespace: ",
+        "entity:xpos", "xmlWhitespace: ", "entity:axos", "xmlWhitespace: ",
+        "entity:apxs", "xmlWhitespace: ", "entity:xuot", "xmlWhitespace: ",
+        "entity:qxot", "xmlWhitespace: ", "entity:quxt"]),
+    ("&gx; &ax; &amx; &ampx; &apx; &apox; &qx; &qux; &quox; &quotx;",
+      @["entity:gx", "xmlWhitespace: ", "entity:ax", "xmlWhitespace: ",
+        "entity:amx", "xmlWhitespace: ", "entity:ampx", "xmlWhitespace: ",
+        "entity:apx", "xmlWhitespace: ", "entity:apox", "xmlWhitespace: ",
+        "entity:qx", "xmlWhitespace: ", "entity:qux", "xmlWhitespace: ",
+        "entity:quox", "xmlWhitespace: ", "entity:quotx"])]
+  for (input, expected) in cases:
+    let events = collectEvents(input, {reportWhitespace})
+    doAssert events == expected, $events
