@@ -129,8 +129,10 @@ block: # processing instructions expose their target and remaining text
       "pi:p| q"]
 
 block: # malformed markup reports an error event
-  for input in ["<![CDATA[x", "<?a ?", "<?1?>x", "&;", "&", "<!--x", "<"]:
+  for input in ["<![CDATA[x", "<?a ?", "<?1?>x", "&;", "&", "<!--x", "<", "<a", "</",
+      "<a b=\"c\"", "<a x", "<a x=\"", "<!", "<a x=1>"]:
     doAssert "error" in collectEvents(input, {reportComments}), input
+  doAssert "error" in collectEvents("<a x=>", {allowUnquotedAttribs})
 
 block: # markup text preserves delimiter characters and line endings
   let cases = [
@@ -145,6 +147,11 @@ block: # markup text preserves delimiter characters and line endings
   for (input, expected) in cases:
     let events = collectEvents(input, {reportComments, reportWhitespace})
     doAssert events == expected, $events
+  doAssert collectEvents("<!Aa\rb>z") == @[
+    "xmlSpecial:Aa\nb", "xmlCharData:z"]
+  doAssert collectEvents("<!Aa\nb>z") == @[
+    "xmlSpecial:Aa\nb", "xmlCharData:z"]
+  doAssert collectEvents("x\ry") == @["xmlCharData:x\ny"]
 
 block: # numeric character references accept hexadecimal case and valid limits
   doAssert collectEvents("&#xaF;&#xAf;&#xE000;&#x10FFFF;") ==
@@ -180,3 +187,84 @@ block: # named entities end at their name and unknown prefixes remain entities
   for (input, expected) in cases:
     let events = collectEvents(input, {reportWhitespace})
     doAssert events == expected, $events
+
+block: # character data continues across entity references and retains delimiters
+  doAssert collectEvents("&amp; ") == @[
+    "xmlCharData:&", "xmlWhitespace: "]
+  doAssert collectEvents("a/b") == @["xmlCharData:a/b"]
+  doAssert collectEvents("<a>&amp; </a>") == @[
+    "xmlElementStart:a", "xmlCharData:&", "xmlWhitespace: ",
+    "xmlElementEnd:a"]
+
+block: # tags preserve names and empty elements produce matching end events
+  let cases = [
+    ("<Root><Child></Child></Root>", @[
+      "xmlElementStart:Root", "xmlElementStart:Child", "xmlElementEnd:Child",
+      "xmlElementEnd:Root"]),
+    ("<br/>", @["xmlElementStart:br", "xmlElementEnd:br"])]
+  for (input, expected) in cases:
+    doAssert collectEvents(input) == expected
+
+block: # attributes preserve names and values across supported quoting styles
+  let cases = [
+    ("""<a first='one' second="two"/>""", @[
+      "xmlElementOpen:a", "attribute:first=one", "attribute:second=two",
+      "close", "xmlElementEnd:a"]),
+    ("<a x=one y=two />", @["xmlElementOpen:a", "attribute:x=one",
+      "attribute:y=two", "close", "xmlElementEnd:a"]),
+    ("<a value=\"a &lt;b\" spaced=\"a\nb\r\nc\rd\te\" />", @[
+      "xmlElementOpen:a", "attribute:value=a <b",
+      "attribute:spaced=a b c d e", "close", "xmlElementEnd:a"])]
+  for (input, expected) in cases:
+    let options = if input.contains("x=one"): {allowUnquotedAttribs} else: {}
+    doAssert collectEvents(input, options) == expected, $collectEvents(input, options)
+
+block: # attribute options allow empty and unquoted HTML attributes
+  var x: XmlParser
+  x.open(newStringStream("<a disabled x=ok />"), "test",
+    {allowEmptyAttribs, allowUnquotedAttribs})
+  var events: seq[string]
+  while true:
+    x.next()
+    case x.kind
+    of xmlAttribute: events.add x.attrKey & "=" & x.attrValue
+    of xmlEof: break
+    else: discard
+  x.close()
+  doAssert events == @["disabled=", "x=ok"], $events
+  doAssert collectEvents("<a x=/ />", {allowUnquotedAttribs}) == @[
+    "xmlElementOpen:a", "attribute:x=/", "close", "xmlElementEnd:a"]
+  doAssert collectEvents("<a x>", {allowEmptyAttribs}) == @[
+    "xmlElementOpen:a", "attribute:x=", "close"],
+    $collectEvents("<a x>", {allowEmptyAttribs})
+
+block: # whitespace options distinguish markup spacing from character data
+  doAssert collectEvents("<a>text \n more</a>") == @[
+    "xmlElementStart:a", "xmlCharData:text \n more",
+    "xmlElementEnd:a"]
+  doAssert collectEvents("  <a/>  ", {reportWhitespace}) == @[
+    "xmlWhitespace:  ", "xmlElementStart:a", "xmlElementEnd:a",
+    "xmlWhitespace:  "]
+
+block: # XML declaration is skipped and special declarations retain their text
+  doAssert collectEvents("<?xml version='1.0'?><a/>") == @[
+    "xmlElementStart:a", "xmlElementEnd:a"]
+  doAssert collectEvents("<!DOCTYPE root [<!ELEMENT root (#PCDATA)>]>") == @[
+    "xmlSpecial:DOCTYPE root [<!ELEMENT root (#PCDATA)>]"]
+  doAssert collectEvents("<!XCDATA[x]>y") == @[
+    "xmlSpecial:XCDATA[x]", "xmlCharData:y"]
+
+block: # raw parser accessors identify the current event data
+  var x: XmlParser
+  x.open(newStringStream("<a key='value'>text</a>"), "test")
+  while true:
+    x.next()
+    case x.kind
+    of xmlAttribute:
+      doAssert x.rawData == "key"
+      doAssert x.rawData2 == "value"
+    of xmlEof:
+      break
+    else:
+      discard
+  x.close()
