@@ -90,6 +90,13 @@ parameter and result types, not just their source-level shape. Use
   Before, the routine read freed memory once the scope had ended. Other
   variables of the scope are destroyed with the scope as before.
 
+- A `--cc:` switch given on the command line is now visible while the
+  `nim.cfg`/`config.nims` configuration files are evaluated: a config file's
+  `cc` setting no longer clobbers it first, so `@if clang:`/`@if gcc:` blocks
+  and NimScript's `defined(clang)`/`defined(gcc)` see the compiler chosen on
+  the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
+  during config-file evaluation even when `--cc:` was passed (bug #26943).
+
 
 ## Standard library additions and changes
 
