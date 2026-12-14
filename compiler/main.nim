@@ -31,6 +31,7 @@ import ../dist/checksums/src/checksums/sha1
 import pipelines
 import icprof
 from icconfig import produceIcConfig, ensureIcConfig
+from ic/sharedcounters import releaseSharedCounters
 
 when not defined(nimKochBootstrap):
   import nifbackend
@@ -163,7 +164,16 @@ proc commandCompileToC(graph: ModuleGraph) =
   # optHotCodeReloading is mostly broken in general
   # optUseNimcache requires changes to how command lines are hashed to avoid rebuild detection errors
   # optGenStaticLib isn't supported by the JSON build script machinery
-  if {optSpawnCodegen, optCompileOnly, optHotCodeReloading, optUseNimcache, optGenStaticLib} * conf.globalOptions == {optSpawnCodegen}:
+  # a project read from stdin has been read already; the subprocess would find
+  # stdin empty
+  # The child replays the parent's command line, so it must not decide its
+  # role from the user's options (which may well clear `optCompileOnly`,
+  # bug #26921): the role is fixed by `--codegenChild` instead.
+  if conf.isCodegenChild:
+    # the parent runs the C compiler and linker from the JSON build instructions
+    conf.globalOptions.incl optCompileOnly
+  elif {optSpawnCodegen, optCompileOnly, optHotCodeReloading, optUseNimcache, optGenStaticLib} * conf.globalOptions == {optSpawnCodegen} and
+      not conf.projectIsStdin:
     extccomp.spawnCodegenSubprocess(conf)
     return # Subprocess handled everything; skip in-process compilation
 
@@ -459,6 +469,7 @@ proc mainCommand*(graph: ModuleGraph) =
     else:
       rawMessage(conf, errGenerated, "nim track not available in bootstrap build")
   of cmdM:
+    quietForIcProgress(conf)
     # cmdM uses NIF files, not ROD files
     graph.config.symbolFiles = disabledSf
     setUseIc(true)
@@ -469,7 +480,9 @@ proc mainCommand*(graph: ModuleGraph) =
     # `tStage` for a `nim m` process, so `Process - Stage` is its real startup
     # (exec, runtime init, config replay) rather than its whole runtime.
     timed tStage: commandCheck(graph)
+    releaseSharedCounters()
   of cmdNifC:
+    quietForIcProgress(conf)
     setUseIc(true)
     excl conf.features, Feature.vtables
     # Generate C code from NIF files

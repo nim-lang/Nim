@@ -23,6 +23,9 @@ from lib/stdtest/specialpaths import splitTestFile
 from std/private/gitutils import diffStrings
 
 import ../dist/checksums/src/checksums/md5
+import std/tempfiles
+when not defined(windows):
+  from std/posix import Pid, SIGKILL, kill
 
 proc trimUnitSep(x: var string) =
   let L = x.len
@@ -162,6 +165,54 @@ proc execCmdEx2(command: string, args: openArray[string]; workingDir: string = "
       if result.exitCode != -1: break
   close(p)
 
+proc killProcessTree(pid: int) =
+  ## Kills `pid` and all its descendants (a shell, `nimble`, `nim`, the test
+  ## executable, ...). The descendants are listed before anything is killed,
+  ## because killing a parent first would reparent them out of reach.
+  when defined(windows):
+    let (outp, code) = execCmdEx("taskkill /F /T /PID " & $pid)
+    if code != 0:
+      stderr.writeLine "testament: taskkill failed (" & $code & "): " & outp
+  else:
+    var pids = @[pid]
+    var i = 0
+    while i < pids.len:
+      let (outp, code) = execCmdEx("pgrep -P " & $pids[i])
+      if code notin {0, 1}: # 1 means "no child"
+        stderr.writeLine "testament: pgrep failed (" & $code & "): " & outp
+      for line in outp.splitLines:
+        if line.strip.len > 0:
+          pids.add parseInt(line.strip)
+      inc i
+    for p in pids:
+      discard kill(Pid(p), SIGKILL)
+
+proc execCmdExTimeout(command: string, workingDir: string, timeout: float): tuple[
+                      output: string, exitCode: int, timedOut: bool] =
+  ## Like `execCmdEx`, but kills the command and all its descendants after
+  ## `timeout` seconds. The output is collected in a file, so that the child
+  ## never blocks on a full pipe while we wait for it.
+  let (tmp, tmpPath) = createTempFile("testament_", ".log")
+  tmp.close()
+  defer: removeFile(tmpPath)
+  result = ("", -1, false)
+  let deadline = epochTime() + timeout
+  var p = startProcess("(" & command & ") > " & quoteShell(tmpPath) & " 2>&1",
+                       workingDir = workingDir,
+                       options = {poUsePath, poEvalCommand})
+  close inputStream(p) # EOF on stdin instead of blocking forever
+  while true:
+    result.exitCode = peekExitCode(p)
+    if result.exitCode != -1: break
+    if epochTime() >= deadline:
+      result.timedOut = true
+      killProcessTree(processID(p))
+      result.exitCode = waitForExit(p)
+      break
+    sleep(50)
+  close(p)
+  result.output = readFile(tmpPath)
+
 proc nimcacheDir(filename, options: string, target: TTarget,
                  extraOptions = ""): string =
   ## Give each test a private nimcache dir so they don't clobber each other's.
@@ -266,11 +317,9 @@ proc icWarmupCache(cmdTemplate, filename, options: string, target: TTarget,
 
 proc prefillIcCache(warmup, nimcache: string) =
   ## Seed a test's empty cache from the shared warm one. Only the artifacts that
-  ## do NOT depend on which program is being built are copied: the frontend NIFs
-  ## and cookies, plus the per-module `lower`/`cg` outputs. The `.c`/`.o` are
-  ## deliberately left out — the merge decision (who owns each emit-everywhere
-  ## definition) is whole-program, so those get re-rendered for every program
-  ## anyway and copying them is pure I/O.
+  ## do NOT depend on which program is being built are copied: shared parsed
+  ## files, imported-module semantics and their shared CacheCounter allocations.
+  ## Main-role semantics and all backend outputs belong to the warmup program.
   ##
   ## Mtimes are preserved, and that is load-bearing: nifmake decides staleness by
   ## output-mtime > input-mtime, so stamping every prefilled file with "now"
@@ -279,18 +328,22 @@ proc prefillIcCache(warmup, nimcache: string) =
   if warmup.len == 0 or not dirExists(warmup): return
   if dirExists(nimcache): return          # the test already has its own cache
   const wanted = [".p.nif", ".p.deps.nif", ".deps.nif", ".s.bif", ".iface.bif",
-                  ".impl.bif", ".edges.bif", ".s.deps.bif", ".t.bif",
-                  ".c.nif", ".cpp.nif"]
+                  ".impl.bif", ".edges.bif", ".s.deps.bif"]
   try:
     createDir(nimcache)
-    for path in walkFiles(warmup / "*"):
+    for path in walkDirRec(warmup):
       let name = path.extractFilename
+      let relative = path.relativePath(warmup)
       var take = name == "ic.version" or name == "ic_build_args.txt"
-      if not take:
+      let shared = relative.startsWith("parsed" & DirSep) or
+        (relative.startsWith("configs" & DirSep) and path.parentDir.extractFilename == "sem")
+      if shared:
+        if name == "ic.counters": take = true
         for ext in wanted:
           if name.endsWith(ext): take = true; break
       if not take: continue
-      let dst = nimcache / name
+      let dst = nimcache / relative
+      createDir(dst.parentDir)
       copyFile(path, dst)
       try: setLastModificationTime(dst, getLastModificationTime(path))
       except OSError, IOError: discard

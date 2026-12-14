@@ -38,7 +38,7 @@ import compiler / [options, commands, modules,
   passes, passaux, msgs, pipelines,
   sigmatch, ast,
   idents, modulegraphs, prefixmatches, lineinfos, cmdlinehelper,
-  pathutils, condsyms, syntaxes, suggestsymdb]
+  pathutils, condsyms, syntaxes, suggestsymdb, lexer]
 
 when defined(nimPreviewSlimSystem):
   import std/typedthreads
@@ -75,6 +75,8 @@ Options:
     --info:capabilities     return the capabilities supported by nimsuggest
   --refresh               perform automatic refreshes to keep the analysis precise
   --maxresults:N          limit the number of suggestions to N
+  --maxMemory:N           quit when resident memory exceeds N megabytes (0 = no cap);
+                          the default is 4000
   --tester                implies --stdin and outputs a line
                           '""" & DummyEof & """' for the tester
   --find                  attempts to find the project file of the current project
@@ -104,6 +106,11 @@ var
   gLogging = defined(logging)
   gRefresh: bool
   gAutoBind = false
+  gMaxMemoryKb = # resident memory cap, --maxMemory:N (MB)
+    when sizeof(int) == 8: # 64 bit CPU
+      4000 * 1024
+    else: # 32 bit CPU
+      2000 * 1024
 
   requests: Channel[string]
   results: Channel[Suggest]
@@ -127,16 +134,22 @@ proc myLog(s: string) =
 
 const
   seps = {':', ';', ' ', '\t'}
-  Help = "usage: sug|con|def|use|dus|chk|mod|highlight|outline|known|project file.nim[;dirtyfile.nim]:line:col\n" &
+  Help = "usage: sug|con|def|use|dus|chk|mod|highlight|outline|outline2|known|project file.nim[;dirtyfile.nim]:line:col\n" &
          "type 'quit' to quit\n" &
          "type 'debug' to toggle debug mode on/off\n" &
          "type 'terse' to toggle terse mode on/off"
   #List of currently supported capabilities. So lang servers/ides can iterate over and check for what's enabled
-  Capabilities = [
-    "con", #current NimSuggest supports the `con` commmand
-    "exceptionInlayHints",
-    "unknownFile", #current NimSuggest can handle unknown files
-  ]
+  Capabilities =
+    @[
+      "con", #current NimSuggest supports the `con` commmand
+      "exceptionInlayHints",
+      "unknownFile", #current NimSuggest can handle unknown files
+      "outline2",
+    ] &
+    # the memory cap is only enforced where the resident size is readable
+    # (Linux /proc, macOS libproc, Windows working set)
+    (when defined(linux) or defined(macosx) or defined(windows):
+      @["maxMemory"] else: @[])
 
 proc parseQuoted(cmd: string; outp: var string; start: int): int =
   var i = start
@@ -559,6 +572,11 @@ proc execCmd(cmd: string; graph: ModuleGraph; cachedMsgs: CachedMsgs) =
       conf.ideCmd = ideInlayHints
     else:
       err()
+  of "outline2":
+    if conf.suggestVersion >= 3:
+      conf.ideCmd = ideOutline2
+    else:
+      err()
   else: err()
   var dirtyfile = ""
   var orig = ""
@@ -614,7 +632,11 @@ proc mainThread(graph: ModuleGraph) =
   var idle = 0
   var cachedMsgs: CachedMsgs = @[]
   while true:
-    let (hasData, req) = requests.tryRecv()
+    let (hasData, req) =
+      if conf.suggestVersion >= 3:
+        (true, requests.recv())
+      else:
+        requests.tryRecv()
     if hasData:
       conf.writelnHook = wrHook
       conf.suggestionResultHook = sugResultHook
@@ -663,6 +685,10 @@ proc mainCommand(graph: ModuleGraph) =
       let suggest = Suggest(section: ideChk, filePath: toFullPath(conf, info),
         line: toLinenumber(info), column: toColumn(info), doc: msg, forth: $sev)
       graph.suggestErrors.mgetOrPut(info.fileIndex, @[]).add suggest
+
+  # Started before the initial compilation so that a runaway compilation
+  # is also capped:
+  hookMemMonitor(gMaxMemoryKb)
 
   # compile the project before showing any input so that we already
   # can answer questions right away:
@@ -756,6 +782,8 @@ proc processCmdLine*(pass: TCmdLinePass, cmd: string; conf: ConfigRef) =
           gRefresh = true
       of "maxresults":
         conf.suggestMaxResults = parseInt(p.val)
+      of "maxmemory":
+        gMaxMemoryKb = parseInt(p.val) * 1024
       of "find":
         findProject = true
       of "clientprocessid":
@@ -798,8 +826,10 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
   var graph = newModuleGraph(cache, conf)
   if self.loadConfigsAndProcessCmdLine(cache, conf, graph):
 
+    # not for a NimScript project, as `nim check foo.nims` doesn't: its system module,
+    # compiled for the VM, breaks with ORC's defines (nimSeqsV2)
     if conf.selectedGC == gcUnselected and
-          conf.backend != backendJs:
+          conf.backend != backendJs and optWasNimscript notin conf.globalOptions:
       initOrcDefines(conf)
     mainCommand(graph)
 
@@ -913,6 +943,85 @@ proc findSymDataInRange(graph: ModuleGraph, file: AbsoluteFile; startLine, start
     startPos = newLineInfo(fileIdx, startLine, startCol)
     endPos = newLineInfo(fileIdx, endLine, endCol)
   result = findSymDataInRange(graph, startPos, endPos, isGenericInstance)
+
+proc symbolEqual(left, right: PSym): bool
+
+proc findSymDataAll(graph: ModuleGraph, trackPos: TLineInfo): seq[SymInfoPair] =
+  ## The symbol `findSymData` picks at `trackPos`, followed by every *other*
+  ## routine overload of the same name recorded at that exact position: a call
+  ## inside a generic body is resolved once per instantiation and different
+  ## instantiations may pick different overloads, each of which is a correct
+  ## definition. Anything else keeps the single-result behaviour.
+  result = @[]
+  let primary = graph.findSymData(trackPos)
+  if primary.isNil: return
+  result.add primary[]
+  if primary.sym.kind notin routineKinds: return
+  let db = graph.fileSymbols(trackPos.fileIndex)
+  for i in db.lineInfo.low..db.lineInfo.high:
+    let s = db.getSymInfoPair(i)
+    if s.sym.kind in routineKinds and not s.isGenericInstance and
+        s.info.exactEquals(primary.info) and s.sym.name.id == primary.sym.name.id and
+        not result.anyIt(it.sym.symbolEqual(s.sym)):
+      result.add s
+
+proc identInRoutineBody(n: PNode, trackPos: TLineInfo, inRoutine = false): bool =
+  ## Is there an identifier at `trackPos` inside the body of a routine
+  ## (parsed tree)? Only routine bodies can be generic (explicitly or via
+  ## typeclass params), and only those are skipped by the regular analysis.
+  if n.isNil: return false
+  case n.kind
+  of nkIdent:
+    inRoutine and isTracked(n.info, trackPos, n.ident.s.len)
+  of routineDefs:
+    n.info.line <= trackPos.line and trackPos.line <= n.endInfo.line and
+      identInRoutineBody(n[bodyPos], trackPos, inRoutine = true)
+  else:
+    for i in 0 ..< safeLen(n):
+      if identInRoutineBody(n[i], trackPos, inRoutine): return true
+    false
+
+proc findSymDataWithFallback(graph: ModuleGraph, fileIndex, moduleToCompile: FileIndex,
+                             line, col: int): seq[SymInfoPair] =
+  ## Cheap first: the symbol database of the regular compilation, which covers
+  ## everything the project instantiates. Inside a generic body that the
+  ## project never instantiates it records nothing (the pre-pass leaves calls
+  ## as symbol choices), so fall back to the speculative check in
+  ## `semIdeForTemplateOrGeneric`: re-sem the module with the cursor in
+  ## `trackPos`. It resolves what the parameter constraints allow and stays
+  ## silent otherwise, so it cannot produce a wrong answer, only none.
+  let conf = graph.config
+  let trackPos = newLineInfo(fileIndex, line, col)
+  result = graph.findSymDataAll(trackPos)
+  if result.len > 0 or graph.getModule(moduleToCompile) == nil or
+      not identInRoutineBody(parseFile(fileIndex, graph.cache, conf), trackPos):
+    return
+  myLog fmt "Symbol lookup at {conf $ trackPos} failed; recompiling with the cursor tracked"
+  # The recompile drops symbol databases (`markDirty` on this file, and on the
+  # direct importers via the dirty-module path) that only the dependents could
+  # regenerate, and records the speculative check's errors as diagnostics.
+  # Snapshot both and put them back, keeping only the results at the cursor.
+  let savedSymbols = graph.suggestSymbols
+  let savedErrors = graph.suggestErrors
+  # With `trackPos` set, `suggestSym` would also run the v2 machinery for the
+  # current `ideCmd` and emit results straight from the compilation; compile
+  # like the initial pass does.
+  let savedIdeCmd = conf.ideCmd
+  conf.ideCmd = ideNone
+  conf.m.trackPos = trackPos
+  conf.m.trackPosAttached = false
+  try:
+    graph.markDirty moduleToCompile
+    graph.recompilePartially(moduleToCompile)
+    result = graph.findSymDataAll(trackPos)
+  finally:
+    conf.ideCmd = savedIdeCmd
+    conf.m.trackPos = default(TLineInfo)
+    graph.suggestErrors = savedErrors
+    graph.suggestSymbols = savedSymbols
+  for s in result:
+    graph.suggestSymbols.add(s, optIdeExceptionInlayHints in conf.globalOptions)
+  myLog fmt "Speculative recompile found {result.len} symbol(s)"
 
 proc markDirtyIfNeeded(graph: ModuleGraph, file: string, originalFileIdx: FileIndex) =
   let sha = $sha1.secureHashFile(file)
@@ -1084,6 +1193,83 @@ proc calculateExpandRange(n: PNode, info: TLineInfo): TLineInfo =
         return result
     result = unknownLineInfo
 
+proc outline2Kind(n: PNode): TSymKind =
+  case n.kind
+  of nkProcDef: skProc
+  of nkFuncDef: skFunc
+  of nkMethodDef: skMethod
+  of nkIteratorDef: skIterator
+  of nkConverterDef: skConverter
+  of nkTemplateDef: skTemplate
+  of nkMacroDef: skMacro
+  of nkTypeDef: skType
+  of nkConstDef: skConst
+  else: skUnknown
+
+proc outline2NameNode(n: PNode): PNode =
+  case n.kind
+  of nkPostfix: outline2NameNode(n[1])
+  of nkPragmaExpr: outline2NameNode(n[0])
+  of nkIdent, nkSym, nkAccQuoted: n
+  else: nil
+
+proc outline2Name(n: PNode): string =
+  case n.kind
+  of nkIdent: n.ident.s
+  of nkSym: n.sym.name.s
+  of nkAccQuoted:
+    var name = ""
+    for x in n:
+      if x.kind in nkLiterals - nkFloatLiterals: name.add x.renderTree
+      else: name.add outline2Name(x)
+    name
+  else: ""
+
+proc outline2Result(graph: ModuleGraph; kind: TSymKind; nameNode: PNode;
+                    endInfo: TLineInfo; module: string; owners: seq[string]) =
+  let name = graph.cache.getIdent(outline2Name(nameNode))
+  if name.s.len == 0: return
+  let info = nameNode.info
+  var suggest = Suggest(section: ideOutline, symkind: byte kind, quality: 100,
+    name: addr name.s, filePath: toFullPath(graph.config, info),
+    line: toLinenumber(info), column: toColumn(info), tokenLen: name.s.len,
+    version: graph.config.suggestVersion, endLine: endInfo.line, endCol: endInfo.col)
+  if optIdeTerse notin graph.config.globalOptions:
+    case owners.len
+    of 0: suggest.qualifiedPath = @[module]
+    of 1: suggest.qualifiedPath = @[module, owners[0]]
+    else: suggest.qualifiedPath = owners[^2 .. ^1]
+    if name.s[0] in OpChars + {'[', '{', '('} or name.id in ord(wAddr)..ord(wYield):
+      suggest.qualifiedPath.add('`' & name.s & '`')
+    else:
+      suggest.qualifiedPath.add(name.s)
+  suggestResult(graph.config, suggest)
+
+proc outline2(graph: ModuleGraph; n: PNode; module: string; owners: var seq[string];
+              inRoutine: bool) =
+  case n.kind
+  of nkFormalParams:
+    discard
+  of routineDefs, nkTypeDef, nkConstDef:
+    let kind = outline2Kind(n)
+    let nameNode = outline2NameNode(n[0])
+    if nameNode != nil and (not inRoutine or
+        kind in {skProc, skMethod, skIterator, skTemplate, skType}):
+      graph.outline2Result(kind, nameNode, n.endInfo, module, owners)
+    owners.add(if nameNode != nil: outline2Name(nameNode) else: "")
+    for child in n:
+      graph.outline2(child, module, owners, inRoutine or n.kind in routineDefs)
+    owners.setLen(owners.len - 1)
+  of nkEnumTy:
+    for i in 1 ..< n.len:
+      let field = if n[i].kind == nkEnumFieldDef: n[i][0] else: n[i]
+      let nameNode = outline2NameNode(field)
+      if nameNode != nil:
+        graph.outline2Result(skEnumField, nameNode, nameNode.endInfo, module, owners)
+  else:
+    for child in n:
+      graph.outline2(child, module, owners, inRoutine or n.kind in {nkLambda, nkDo})
+
 proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, line, col: int; tag: string,
     graph: ModuleGraph) =
   let conf = graph.config
@@ -1106,6 +1292,7 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
   # cursor get re-checked. The query position stays in the include file.
   var moduleToCompile: FileIndex = default(FileIndex)
   var isIncludeQuery = false
+  var dataComplete = false
 
   if not (cmd in {ideRecompile, ideGlobalSymbols}):
     fileIndex = fileInfoIdx(conf, file)
@@ -1114,6 +1301,7 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
     if conf.ideImportsFromNif and graph.needsIncludeScan(fileIndex):
       discard graph.registerIncluderFromNif(fileIndex)
     isIncludeQuery = graph.inclToMod.hasKey(fileIndex)
+    dataComplete = graph.suggestDataComplete(fileIndex)
     moduleToCompile = if isIncludeQuery: graph.parentModule(fileIndex) else: fileIndex
     msgs.setDirtyFile(
       conf,
@@ -1134,7 +1322,7 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
 
   # these commands require partially compiled project
   elif cmd in {ideSug, ideCon, ideOutline, ideHighlight, ideDef, ideChkFile, ideType, ideDeclaration, ideExpand} and
-       (graph.needsCompilation(fileIndex) or cmd in {ideSug, ideCon} or isIncludeQuery):
+       (cmd in {ideSug, ideCon} or isIncludeQuery or not dataComplete or graph.needsCompilation(fileIndex)):
     # for ideSug use v2 implementation
     if cmd in {ideSug, ideCon}:
       conf.m.trackPos = newLineInfo(fileIndex, line, col)
@@ -1144,19 +1332,20 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
       # An include file's includer must be (re)compiled from source so the
       # include body is re-sem'd; force it dirty since the include file itself
       # is not a module the dirty machinery tracks.
-      if isIncludeQuery:
+      if isIncludeQuery or (not dataComplete and not graph.needsCompilation(fileIndex)):
         graph.markDirty moduleToCompile
         graph.markClientsDirty moduleToCompile
       graph.recompilePartially(moduleToCompile)
 
   case cmd
   of ideDef:
-    let s = graph.findSymData(file, line, col)
-    if not s.isNil:
+    # Several results are possible and correct: see `findSymDataAll`.
+    for s in graph.findSymDataWithFallback(fileIndex, moduleToCompile, line, col):
       graph.suggestResult(s.sym, s.sym.info)
   of ideType:
-    let s = graph.findSymData(file, line, col)
-    if not s.isNil and s.sym.typ != nil:
+    let symbols = graph.findSymDataWithFallback(fileIndex, moduleToCompile, line, col)
+    if symbols.len > 0 and symbols[0].sym.typ != nil:
+      let s = symbols[0]
       let typeSym = s.sym.typ.sym
       if typeSym != nil:
         graph.suggestResult(typeSym, typeSym.info, ideType)
@@ -1165,11 +1354,11 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
         if genericType != nil:
           graph.suggestResult(genericType, genericType.info, ideType)
   of ideUse, ideDus:
-    let symbol = graph.findSymData(file, line, col)
-    if not symbol.isNil:
+    let symbols = graph.findSymDataWithFallback(fileIndex, moduleToCompile, line, col)
+    if symbols.len > 0:
       var res: seq[SymInfoPair] = @[]
       for s in graph.suggestSymbolsIter:
-        if s.sym.symbolEqual(symbol.sym):
+        if symbols.anyIt(s.sym.symbolEqual(it.sym)):
           res.add(s)
       for s in res.deduplicateSymInfoPair():
         graph.suggestResult(s.sym, s.info)
@@ -1202,6 +1391,11 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
   of ideOutline:
     let n = parseFile(fileIndex, graph.cache, graph.config)
     graph.iterateOutlineNodes(n, graph.fileSymbols(fileIndex).deduplicateSymInfoPair(false))
+  of ideOutline2:
+    let n = parseFile(fileIndex, graph.cache, graph.config)
+    if n != nil:
+      var owners: seq[string] = @[]
+      graph.outline2(n, splitFile(toFullPath(conf, moduleToCompile)).name, owners, false)
   of ideChk:
     myLog fmt "Reporting errors for {graph.suggestErrors.len} file(s)"
     for sug in graph.suggestErrorsIter:
@@ -1248,8 +1442,7 @@ proc executeNoHooksV3(cmd: IdeCmd, file: AbsoluteFile, dirtyfile: AbsoluteFile, 
         graph.suggestResult(s.sym, s.info)
 
   of ideDeclaration:
-    let s = graph.findSymData(file, line, col)
-    if not s.isNil:
+    for s in graph.findSymDataWithFallback(fileIndex, moduleToCompile, line, col):
       # find first mention of the symbol in the file containing the definition.
       # It is either the definition or the declaration.
       var first: SymInfoPair = default(SymInfoPair)

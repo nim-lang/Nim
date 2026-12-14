@@ -75,13 +75,17 @@ type
     flags*: set[TCProcFlag]
     lastLineInfo*: TLineInfo  # to avoid generating excessive 'nimln' statements
     currLineInfo*: TLineInfo  # AST codegen will make this superfluous
-    nestedTryStmts*: seq[tuple[fin: PNode, inExcept: bool, isHidden: bool, label: Natural]]
+    nestedTryStmts*: seq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
+                              label: Natural]]
                               # in how many nested try statements we are
                               # (the vars must be volatile then)
                               # `inExcept` is true when we are in the except part of a try block.
-                              # `isHidden` is true for compiler-injected `nkHiddenTryStmt` wrappers
-                              # (e.g. ARC's destructor try/finally around `except T as e:` bodies);
-                              # finallyActions walks past such wrappers to reach the user's try.
+                              # `hasExcept` is true if the try statement has except branches; a
+                              # try without them cannot handle a raise from within its body, so
+                              # it is transparent to `raise` -- this holds for the `try/finally`
+                              # the user wrote and for the ones injected for destructor calls
+                              # alike, which is why no codegen logic here distinguishes
+                              # `nkHiddenTryStmt` from `nkTryStmt`.
     finallySafePoints*: seq[Rope]  # For correctly cleaning up exceptions when
                                    # using return in finally statements
     labels*: Natural          # for generating unique labels in the C proc
@@ -99,6 +103,10 @@ type
                               # (yes, C++ is weird like that)
     withinTryWithExcept*: int # required for goto based exception handling
     withinBlockLeaveActions*: int # complex to explain
+    strSyncs*: seq[Rope]      # `--strings:sso`: strings passed as `var openArray`
+                              # to the call being generated; see `flushStrSyncs`
+    hcrGuardedBody*: PNode    # the body of a 'try' that wraps a module's
+                              # statements; each gets its own HCR init guard
     sigConflicts*: CountTable[string]
     inUncheckedAssignSection*: int
 
@@ -119,6 +127,7 @@ type
 
   BModuleList* = ref object of RootObj
     mainModProcs*, mainModInit*, otherModsInit*, mainDatInit*: Builder
+    dynLibExternalNames*: Table[ItemId, Rope] # import names shared across C modules
     icExtensionLoaders*: array['0'..'9', seq[string]]
     mapping*: Rope             # the generated mapping file (if requested)
     mods*: seq[BModule]     # list of all compiled modules
@@ -149,6 +158,13 @@ type
       ## decide where a demanded definition goes — see the comment there. Empty
       ## outside that stage, which is why every other backend keeps the ordinary
       ## whole-program routing.
+    icTargets*: Table[int, string]
+      ## Under `--icBackendStage:cg`: module position -> the `target(...)`
+      ## option list derived from that module's `{.localPassC: "-m...".}`. A
+      ## definition owned by such a module but emitted into another TU (a
+      ## generic instance, or an emit-everywhere copy) is compiled under these
+      ## options via a pragma — see `cgen.icTargetPush`. Filled lazily, per
+      ## owner module, from its replay actions.
 
   TCGen = object of PPassContext # represents a C source file
     s*: TCFileSections        # sections of the C file
@@ -158,6 +174,7 @@ type
     cfilename*: AbsoluteFile  # filename of the module (including path,
                               # without extension)
     tmpBase*: Rope            # base for temp identifier generation
+    dynLibHandles*: seq[tuple[lib: PLib, name: Rope]]
     typeCache*: TypeCache     # cache the generated types
     typeABICache*: HashSet[SigHash] # cache for ABI checks; reusing typeCache
                               # would be ideal but for some reason enums
@@ -205,6 +222,18 @@ type
                               # recorded in the cnif artifact so a later run
                               # can reuse the TU and re-demand definitions
                               # that cached TUs still reference
+    icCgsymRoots*: seq[string] # per-module backend: the routines `cgsym`
+                              # demanded by NAME. Their C text names them
+                              # verbatim, out of reach of the cnif marks, so
+                              # they become liveness roots of the module.
+    icProcUses*: seq[string]  # the same for the proc being generated:
+                              # invisible uses of its definition
+    icProcDepth*: int         # nesting of procs (and RTTI inits) being built
+    rttiInitDepth*: int       # nesting of V1 RTTI init procs being built
+    rttiInitCalls*: Builder   # their DatInit calls, flushed by the outermost
+    hasTopLevelEmit*: bool    # a top-level `{.emit.}` wrote user C text into
+                              # a file section: `emit` must not split the
+                              # module, its text may define anything
     g*: BModuleList
 
 template config*(m: BModule): ConfigRef = m.g.config

@@ -9,7 +9,7 @@
 
 import
   std/[strutils, os, tables, terminal, macros, times],
-  std/private/miscdollars,
+  std/private/[miscdollars, digitsutils],
   options, lineinfos, pathutils
 
 import ropes except `%`
@@ -115,14 +115,14 @@ proc fileInfoIdx*(conf: ConfigRef; filename: AbsoluteFile; isKnownFile: var bool
     isKnownFile = false
     result = conf.m.fileInfos.len.FileIndex
     conf.m.fileInfos.add(newFileInfo(canon, if pseudoPath: RelativeFile filename
-                                            else: relativeTo(canon, conf.projectPath)))
+                                            else: conf.relativeTo(canon, conf.projectPath)))
     conf.m.filenameToIndexTbl[canon2] = result
 
 proc fileInfoIdx*(conf: ConfigRef; filename: AbsoluteFile): FileIndex =
   var dummy: bool = false
   result = fileInfoIdx(conf, filename, dummy)
 
-proc expandOrPseudo(filename: string): AbsoluteFile =
+proc expandOrPseudo(conf: ConfigRef; filename: string): AbsoluteFile =
   # `expandFilename` raises OSError when the path does not exist on disk. That is
   # fine for a real source path, but a macro can legitimately set a node's
   # line-info file to a name that has no file behind it — e.g. the `???` sentinel
@@ -131,16 +131,16 @@ proc expandOrPseudo(filename: string): AbsoluteFile =
   # register it as a pseudo-path (like `command line`/`stdin`) instead of crashing
   # the whole `nim m` child with an unhandled OSError.
   try:
-    result = AbsoluteFile expandFilename(filename)
+    result = canonicalizePath(conf, AbsoluteFile filename)
   except OSError:
     result = AbsoluteFile filename
 
 proc fileInfoIdx*(conf: ConfigRef; filename: RelativeFile; isKnownFile: var bool): FileIndex =
-  fileInfoIdx(conf, expandOrPseudo(filename.string), isKnownFile)
+  fileInfoIdx(conf, expandOrPseudo(conf, filename.string), isKnownFile)
 
 proc fileInfoIdx*(conf: ConfigRef; filename: RelativeFile): FileIndex =
   var dummy: bool = false
-  fileInfoIdx(conf, expandOrPseudo(filename.string), dummy)
+  fileInfoIdx(conf, expandOrPseudo(conf, filename.string), dummy)
 
 proc registerNifSuffix*(conf: ConfigRef; suffix: string; isKnownFile: var bool): FileIndex =
   result = conf.m.filenameToIndexTbl.getOrDefault(suffix, InvalidFileIdx)
@@ -317,13 +317,29 @@ proc toLinenumber*(info: TLineInfo): int {.inline.} =
 proc toColumn*(info: TLineInfo): int {.inline.} =
   result = info.col
 
-proc toFileLineCol(info: InstantiationInfo): string {.inline.} =
+proc toMsgLocationImpl(result: var string; file: string; line: int; col: int; format: MsgFormat) =
+  ## renders a location prefix, mirroring lib/std/private/miscdollars.toLocation
+  case format
+  of mfmStd:
+    result.toLocation(file, line, col)
+  of mfmGcc:
+    result.add file
+    if line > 0:
+      result.add ':'
+      result.addInt line
+      if col > 0:
+        result.add ':'
+        result.addInt col
+    result.add ':'
+
+proc toFileLineCol(info: InstantiationInfo, format: MsgFormat): string {.inline.} =
   result = ""
-  result.toLocation(info.filename, info.line, info.column + ColOffset)
+  result.toMsgLocationImpl(info.filename, info.line, info.column + ColOffset, format)
 
 proc toFileLineCol*(conf: ConfigRef; info: TLineInfo): string {.inline.} =
   result = ""
-  result.toLocation(toMsgFilename(conf, info), info.line.int, info.col.int + ColOffset)
+  result.toMsgLocationImpl(toMsgFilename(conf, info), info.line.int, info.col.int + ColOffset,
+                           conf.msgFormat)
 
 proc `$`*(conf: ConfigRef; info: TLineInfo): string = toFileLineCol(conf, info)
 
@@ -610,7 +626,7 @@ proc liMessage*(conf: ConfigRef; info: TLineInfo, msg: TMsgKind, arg: string,
                          resetStyle, conf.getSurroundingSrc(info), conf.unitSep)
         if hintMsgOrigin in conf.mainPackageNotes:
           # xxx needs a bit of refactoring to honor `conf.filenameOption`
-          styledMsgWriteln(styleBright, toFileLineCol(info2), resetStyle,
+          styledMsgWriteln(styleBright, toFileLineCol(info2, conf.msgFormat), resetStyle,
             " compiler msg initiated here", KindColor,
             KindFormat % $hintMsgOrigin,
             resetStyle, conf.unitSep)
@@ -672,7 +688,7 @@ template internalAssert*(conf: ConfigRef, e: bool) =
   # xxx merge with `globalAssert`
   if not e:
     const info2 = instLoc()
-    let arg = info2.toFileLineCol
+    let arg = info2.toFileLineCol(conf.msgFormat)
     internalErrorImpl(conf, unknownLineInfo, arg, info2)
 
 template lintReport*(conf: ConfigRef; info: TLineInfo, beau, got: string, extraMsg = "") =

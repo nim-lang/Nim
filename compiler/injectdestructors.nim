@@ -19,11 +19,14 @@ import
   lineinfos, parampatterns, sighashes, liftdestructors, optimizer,
   varpartitions, aliasanalysis, dfa, wordrecg
 
+from aliases import isInertValue, isPartOf, TAnalysisResult
+
 import std/[strtabs, tables, strutils, intsets]
 
 when defined(nimPreviewSlimSystem):
   import std/assertions
 
+from vmlayout import hasPayloads
 from trees import exprStructuralEquivalent, getRoot, isCursor, whichPragma, getPotentialWrites
 
 type
@@ -39,6 +42,7 @@ type
     otherUsage: TLineInfo
     inUncheckedAssignSection: int
     inEnsureMove: int
+    prevStmt: PNode # the statement before the one `p` processes next, if any
 
   Scope = object # we do scope-based memory management.
     # a scope is comparable to an nkStmtListExpr like
@@ -50,11 +54,26 @@ type
     body: PNode
     needsTry: bool
     parent: ptr Scope
+    namedByRoutines: IntSet # globals that a routine declared in `body` names
+    namedByRoutinesDone: bool
 
   ProcessMode = enum
     normal
     consumed
     sinkArg
+
+  ConstrFieldKind = enum
+    notField
+    valueField
+    refField
+
+  ConstrField = object
+    ## Whether the processed value is a field of an object constructor.
+    ## A constructor field takes over a `=dup` call directly, a `ref`
+    ## constructor field also a moved location: the temporaries would be
+    ## full sized copies on the stack (bug #26867).
+    kind: ConstrFieldKind
+    after: ptr seq[PNode] # refField: `wasMoved` calls that follow the constructor
 
 const toDebug {.strdefine.} = ""
 when toDebug.len > 0:
@@ -66,11 +85,19 @@ template dbg(body) =
       body
 
 proc hasDestructor(c: Con; t: PType): bool {.inline.} =
-  result = ast.hasDestructor(t)
+  # A cached sink wrapper can predate its element's lifted operations. The
+  # parameter still owns the element even if the wrapper's derived flags lag.
+  let typ = t.skipTypes({tySink})
+  result = ast.hasDestructor(typ)
+  if not result and c.graph.vmInjecting and
+      optSeqDestructors notin c.graph.config.globalOptions:
+    # the VM manages strings and seqs like --mm:orc does, also for --mm:refc
+    # where they have no hooks:
+    result = hasPayloads(t)
   when toDebug.len > 0:
     # for more effective debugging
     if not result and c.graph.config.selectedGC in {gcArc, gcOrc, gcYrc, gcAtomicArc}:
-      assert(not containsGarbageCollectedRef(t))
+      assert(not containsGarbageCollectedRef(typ))
 
 proc getTemp(c: var Con; s: var Scope; typ: PType; info: TLineInfo; needsInit: bool): PNode =
   let sym = newSym(skTemp, getIdent(c.graph.cache, ":tmpD"), c.idgen, c.owner, info)
@@ -83,7 +110,8 @@ proc getTemp(c: var Con; s: var Scope; typ: PType; info: TLineInfo; needsInit: b
 proc nestedScope(parent: var Scope; body: PNode): Scope =
   Scope(vars: @[], locals: @[], wasMoved: @[], final: @[], body: body, needsTry: false, parent: addr(parent))
 
-proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false): PNode
+proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
+       inConstr = ConstrField()): PNode
 
 type
   MoveOrCopyFlag = enum
@@ -225,14 +253,42 @@ proc genOp(c: var Con; op: PSym; dest: PNode): PNode =
     addrExp.add(dest)
   result = newTree(nkCall, newSymNode(op), addrExp)
 
-proc genOp(c: var Con; t: PType; kind: TTypeAttachedOp; dest, ri: PNode): PNode =
-  var op = getAttachedOp(c.graph, t, kind)
-  if op == nil or op.ast.isGenericRoutine:
+proc vmManagesItself(c: Con; op: PSym; t: PType): bool {.inline.} =
+  ## --mm:refc lifts hooks without memory management for types without user
+  ## defined hooks; the VM manages their strings, seqs and NimNodes itself:
+  c.graph.vmInjecting and op != nil and sfGeneratedOp in op.flags and
+    optSeqDestructors notin c.graph.config.globalOptions and
+    tfHasAsgn notin t.flags
+
+proc findOp(c: Con; t: PType; kind: TTypeAttachedOp): PSym =
+  result = getAttachedOp(c.graph, t, kind)
+  if result == nil or result.ast.isGenericRoutine:
     # give up and find the canonical type instead:
     let h = sighashes.hashType(t, c.graph.config, {CoType, CoConsiderOwned, CoDistinct})
     let canon = c.graph.canonTypes.getOrDefault(h)
     if canon != nil:
-      op = getAttachedOp(c.graph, canon, kind)
+      result = getAttachedOp(c.graph, canon, kind)
+
+proc genOp(c: var Con; t: PType; kind: TTypeAttachedOp; dest, ri: PNode): PNode =
+  var op = findOp(c, t, kind)
+  if vmManagesItself(c, op, t):
+    op = nil
+  if (op == nil or op.ast.isGenericRoutine) and c.graph.vmInjecting:
+    # The VM does not lift hooks: that could conflict with hooks that are
+    # declared later. It implements these magics with value semantics instead:
+    const fallbacks: array[TTypeAttachedOp, (TMagic, string)] = [
+      attachedWasMoved: (mWasMoved, "=wasMoved"),
+      attachedDestructor: (mDestroy, "=destroy"),
+      attachedAsgn: (mAsgn, "=copy"),
+      attachedDup: (mDup, "=dup"),
+      attachedSink: (mAsgn, "=sink"),
+      attachedTrace: (mTrace, "=trace"),
+      attachedDeepCopy: (mAsgn, "=deepcopy")]
+    let (m, name) = fallbacks[kind]
+    var addrExp = newNodeIT(nkHiddenAddr, dest.info, makePtrType(c, dest.typ))
+    addrExp.add(dest)
+    return newTree(nkCall, newSymNode(createMagic(c.graph, c.idgen, name, m)),
+                   if kind == attachedDup: dest else: addrExp)
   if op == nil or op.ast.isGenericRoutine:
     # IC: injectDestructorCalls is demand-driven and runs HERE (cg), not in the
     # `lower` stage, so a structural, env-agnostic op the lower stage never had
@@ -269,10 +325,12 @@ proc genDestroy(c: var Con; dest: PNode): PNode =
 
 proc canBeMoved(c: Con; t: PType): bool {.inline.} =
   let t = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  # `findOp` also consults the canonical type: an instance like `Box[seq[int]]`
+  # created by a generic instantiation may not carry the hooks itself (#26821).
   if optOwnedRefs in c.graph.config.globalOptions:
-    result = t.kind != tyRef and getAttachedOp(c.graph, t, attachedSink) != nil
+    result = t.kind != tyRef and findOp(c, t, attachedSink) != nil
   else:
-    result = getAttachedOp(c.graph, t, attachedSink) != nil
+    result = findOp(c, t, attachedSink) != nil
 
 proc isNoInit(dest: PNode): bool {.inline.} =
   result = dest.kind == nkSym and sfNoInit in dest.sym.flags
@@ -287,15 +345,89 @@ proc deepAliases(dest, ri: PNode): bool =
   else:
     return aliases(dest, ri) != no
 
+proc readRoot(n: PNode): PNode =
+  ## The symbol that `n` reads if `n` is a plain read that cannot raise:
+  ## fields and constant array indexes of a symbol, or of what a `var`
+  ## parameter points to. nil otherwise.
+  case n.kind
+  of nkSym:
+    result = n
+  of nkHiddenDeref:
+    # only for a `var` parameter the type of the location is the type of the
+    # parameter; a `ref` or `ptr` parameter points to a location elsewhere
+    if n[0].kind == nkSym and n[0].sym.kind == skParam and
+        n[0].sym.typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
+      result = n[0]
+    else:
+      result = nil
+  of nkDotExpr:
+    result = readRoot(n[0])
+  of nkBracketExpr:
+    let k = n[0].typ.skipTypes(abstractInst).kind
+    if k == tyTuple or (k == tyArray and n[1].kind in nkLiterals):
+      result = readRoot(n[0])
+    else:
+      result = nil
+  of nkHiddenStdConv, nkHiddenSubConv:
+    result = readRoot(n[1])
+  else:
+    result = nil
+
+proc readableAfterDestroy(c: Con; dest, value: PNode): bool =
+  ## Whether `value` can still be evaluated after `=destroy(dest)`, in the
+  ## constructor of `dest = T(f: value)`: it is a plain read without hooks
+  ## of a local or a parameter. A local lives on the stack, `=destroy(dest)`
+  ## cannot free it. A parameter cannot point into memory that `dest` owns:
+  ## a call like `g(d.s[0], d)` violates the aliasing rules (which Nimony
+  ## enforces). The in place construction reads it before it writes `dest`
+  ## if they overlap (bug #26867).
+  if value.typ == nil or hasDestructor(c, value.typ): return false
+  let root = readRoot(value)
+  if root == nil or {sfGlobal, sfThread} * root.sym.flags != {}: return false
+  case root.sym.kind
+  of skVar, skLet, skTemp, skParam:
+    result = root.sym.owner == c.owner
+  else:
+    result = false
+
 proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFlag] = {}): PNode =
   if (c.inLoopCond == 0 and (isFullyUnpackedTuple(dest) or IsDecl in flags or
       (isAnalysableFieldAccess(dest, c.owner) and isFirstWrite(dest, c)))) or
-      isNoInit(dest) or IsReturn in flags:
+      isNoInit(dest):
     # optimize sink call into a bitwise memcopy
     result = newTree(nkFastAsgn, dest, ri)
   else:
     let t = dest.typ.skipTypes({tyGenericInst, tyAlias, tySink})
-    if getAttachedOp(c.graph, t, attachedSink) != nil:
+    # like `genOp`, fall back to the canonical type: a structurally equal
+    # duplicate of `t` may not have its own hooks (bug #26680). Without the
+    # `=sink` the fallback below destroys `dest` before `ri` is evaluated.
+    let op = findOp(c, t, attachedSink)
+    if op != nil and sfOverridden notin op.flags and ri.kind == nkObjConstr and
+        t.kind == tyObject and sameType(t, ri.typ.skipTypes({tyGenericInst, tyAlias, tySink})):
+      # `=sink(dest, T(f: v))` would construct the (potentially huge) object
+      # in a temporary first (bug #26417). Instead evaluate the field values
+      # into temporaries, then `=destroy(dest)` and construct in place. All
+      # reads of `dest` and all exceptions happen before the destruction.
+      result = newNodeI(nkStmtList, dest.info)
+      var constr = copyNode(ri)
+      constr.add ri[0]
+      for i in 1..<ri.len:
+        let it = ri[i]
+        # an inert value like `default(T)` is constructed in place: a
+        # temporary for a huge field overflows the stack (bug #26707)
+        if it.kind == nkExprColonExpr and not isInertValue(it[1]) and
+            not readableAfterDestroy(c, dest, it[1]):
+          let tmp = c.getTemp(s, it[1].typ, it[1].info, needsInit = false)
+          result.add newTree(nkFastAsgn, tmp, it[1])
+          let field = shallowCopy(it)
+          for j in 0..<it.len: field[j] = it[j]
+          field[1] = tmp
+          constr.add field
+        else:
+          constr.add it
+      result.add c.genDestroy(dest)
+      result.add newTree(nkFastAsgn, dest, constr)
+    elif op != nil:
       result = c.genOp(t, attachedSink, dest, ri)
       result.add ri
     else:
@@ -437,14 +569,24 @@ proc stabilizeBracketIndex(n: PNode; c: var Con; body: var PNode): PNode =
   result.add n[0]
   result.add tempAsNode
 
-proc destructiveMoveVar(n: PNode; c: var Con; s: var Scope): PNode =
-  # generate: (let tmp = v; reset(v); tmp)
+proc destructiveMoveVar(n: PNode; c: var Con; s: var Scope; inConstr = ConstrField()): PNode =
+  ## `(let tmp = v; wasMoved(v); tmp)`. A field of a `ref` constructor reads
+  ## `v` directly instead, its `wasMoved(v)` follows the constructor. Later
+  ## field values do not read `v` as this was its last read.
   if (not hasDestructor(c, n.typ)) and c.inEnsureMove == 0:
     assert n.kind != nkSym or not hasDestructor(c, n.sym.typ) or
           (n.typ.kind == tyPtr and n.sym.typ.kind == tyRef)
       # bug #23505; transformed by `transf`: addr (deref ref) -> ptr
       # we know it's really a pointer; so here we assign it directly
     result = copyTree(n)
+  elif inConstr.kind == refField and not (n.kind == nkBracketExpr and not isAtom(n[1])):
+    result = n
+    let nn = skipConv(n)
+    var after = newNodeI(nkStmtList, n.info)
+    if hasDestructor(c, n.typ):
+      c.genMarkCyclic(after, nn)
+    after.add c.genWasMoved(nn)
+    for it in after: inConstr.after[].add it
   else:
     result = newNodeIT(nkStmtListExpr, n.info, n.typ)
 
@@ -476,7 +618,8 @@ proc isCapturedVar(n: PNode): bool =
   if root != nil: result = root.name.s[0] == ':'
   else: result = false
 
-proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
+proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = ConstrField()): PNode =
+  ## `(tmp = =dup(n); tmp)`, or just `=dup(n)` for a constructor field.
   let nTyp = n.typ.skipTypes(tyUserTypeClasses)
   if not hasDestructorOrAsgn(c, nTyp):
     # Non-managed (plain-old-data) type: no ownership transfer is needed.
@@ -487,10 +630,12 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
       localError(c.graph.config, n.info, "cannot create an implicit openArray copy to be passed to a sink parameter")
     return p(n, c, s, normal)
   result = newNodeIT(nkStmtListExpr, n.info, n.typ)
-  let tmp = c.getTemp(s, nTyp, n.info, needsInit = false)
   let typ = nTyp.skipTypes({tyGenericInst, tyAlias, tySink})
   let op = getAttachedOp(c.graph, typ, attachedDup)
-  if op != nil and tfHasOwned notin typ.flags:
+  let useDup = op != nil and tfHasOwned notin typ.flags and not vmManagesItself(c, op, typ)
+  let tmp = if useDup and inConstr.kind != notField: nil
+            else: c.getTemp(s, nTyp, n.info, needsInit = false)
+  if useDup:
     if sfError in op.flags:
       c.checkForErrorPragma(nTyp, n, "=dup")
     else:
@@ -504,17 +649,17 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
           newSymNode(op),
           src)
     c.finishCopy(newCall, n, {}, isFromSink = true)
-    result.add newTreeI(nkFastAsgn,
-        src.info, tmp,
-        newCall
-    )
+    if tmp == nil:
+      result = newCall
+    else:
+      result.add newTreeI(nkFastAsgn, src.info, tmp, newCall)
   else:
     result.add c.genWasMoved(tmp)
     var m = c.genCopy(tmp, n, {})
     m.add p(n, c, s, normal)
     c.finishCopy(m, n, {}, isFromSink = true)
     result.add m
-  if isLValue(n) and not isCapturedVar(n) and nTyp.skipTypes(abstractInst).kind != tyRef and c.inSpawn == 0:
+  if hint and isLValue(n) and not isCapturedVar(n) and nTyp.skipTypes(abstractInst).kind != tyRef and c.inSpawn == 0:
     message(c.graph.config, n.info, hintPerformance,
       ("passing '$1' to a sink parameter introduces an implicit copy; " &
       "if possible, rearrange your program's control flow to prevent it") % $n)
@@ -523,7 +668,7 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope): PNode =
       ("cannot move '$1', passing '$1' to a sink parameter introduces an implicit copy") % $n)
   # Since we know somebody will take over the produced copy, there is
   # no need to destroy it.
-  result.add tmp
+  if tmp != nil: result.add tmp
 
 proc isDangerousSeq(t: PType): bool {.inline.} =
   let t = t.skipTypes(abstractInst)
@@ -591,16 +736,72 @@ proc cycleCheck(n: PNode; c: var Con) =
       message(c.graph.config, n.info, warnCycleCreated, msg)
       break
 
+proc isReloadableGlobalWithInit(c: Con; s: Scope; it: PNode): bool =
+  ## With hot code reloading: a module level global with a destructor that
+  ## is declared with its initial value.
+  result = c.graph.config.hcrOn and s.parent == nil and
+    it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
+    it[2].kind != nkEmpty and
+    {sfGlobal, sfThread, sfCursor, sfCompileTime, sfPure} * it[0].sym.flags == {sfGlobal} and
+    hasDestructor(c, it[0].typ)
+
+proc collectNamedByRoutines(n: PNode; inRoutine: bool; found: var IntSet) =
+  ## Adds the globals that a routine (a closure included) declared within `n`
+  ## names. Only the routines declared there are entered, not the ones they
+  ## call: a routine that names a variable of the scope is declared in it.
+  case n.kind
+  of nkSym:
+    let sym = n.sym
+    if inRoutine and sfGlobal in sym.flags:
+      found.incl sym.id
+    elif sym.kind in routineKinds and sym.ast != nil and
+        sym.ast.kind in {nkLambda, nkDo} and sym.ast.len > bodyPos and
+        not found.containsOrIncl(sym.id):
+      # a lambda has been replaced by its symbol by now
+      collectNamedByRoutines(sym.ast[bodyPos], true, found)
+  of routineDefs, nkLambda, nkDo:
+    collectNamedByRoutines(n[bodyPos], true, found)
+  of nkCharLit..nkNilLit, nkEmpty:
+    discard
+  else:
+    for it in n:
+      collectNamedByRoutines(it, inRoutine, found)
+
+proc outlivesScope(v: PSym; s: var Scope): bool =
+  ## A module level variable declared in a nested scope is a global: a routine
+  ## naming it reads that one location, there is no closure environment to
+  ## keep it alive (see `liftLambdasForTopLevel`). Such a variable lives as
+  ## long as the program, unlike a local of the scope.
+  # a `{.global.}` of a routine is initialized once and `pVarTopLevel` already
+  # registers it for destruction at the end of the program
+  result = sfGlobal in v.flags and {sfThread, sfCursor, sfPure} * v.flags == {} and
+    s.parent != nil
+  if result:
+    if not s.namedByRoutinesDone:
+      # one walk of the scope for all of its variables
+      collectNamedByRoutines(s.body, false, s.namedByRoutines)
+      s.namedByRoutinesDone = true
+    result = v.id in s.namedByRoutines
+
 proc pVarTopLevel(v: PNode; c: var Con; s: var Scope; res: PNode) =
-  # move the variable declaration to the top of the frame:
-  s.vars.add v.sym
+  let outlives = outlivesScope(v.sym, s) and not isFullyUnpackedTuple(v)
+  if outlives and c.inLoop > 0:
+    # every round of the loop declares the one location again and the backend
+    # resets it there, so the previous value is destroyed first:
+    res.add c.genDestroy(v)
+    res.add newTree(nkVarSection, newTree(nkIdentDefs, v, newNodeI(nkEmpty, v.info),
+                                          newNodeI(nkEmpty, v.info)))
+  else:
+    # move the variable declaration to the top of the frame:
+    s.vars.add v.sym
   if isFullyUnpackedTuple(v):
     if c.inLoop > 0:
       # unpacked tuple needs reset at every loop iteration
       res.add newTree(nkFastAsgn, v, genDefaultCall(v.typ, c, v.info))
   elif sfThread notin v.sym.flags and sfCursor notin v.sym.flags:
     # do not destroy thread vars for now at all for consistency.
-    if {sfGlobal, sfPure} <= v.sym.flags or sfGlobal in v.sym.flags and s.parent == nil:
+    if {sfGlobal, sfPure} <= v.sym.flags or sfGlobal in v.sym.flags and s.parent == nil or
+        outlives:
       c.graph.globalDestructors.add c.genDestroy(v)
     else:
       s.final.add c.genDestroy(v)
@@ -618,7 +819,12 @@ proc processScope(c: var Con; s: var Scope; ret: PNode): PNode =
     for m in s.wasMoved: finSection.add m
     for i in countdown(s.final.high, 0): finSection.add s.final[i]
     if s.needsTry:
-      result.add newTryFinally(ret, finSection)
+      let tryFinally = newTryFinally(ret, finSection)
+      if c.graph.config.hcrOn and s.parent == nil and c.owner.kind == skModule:
+        # the statements of a module are judged one by one for whether a
+        # reload runs them; as one 'try' they would all be skipped.
+        tryFinally.flags.incl nfExecuteOnReload
+      result.add tryFinally
     else:
       result.add ret
       result.add finSection
@@ -663,6 +869,44 @@ template processScopeExpr(c: var Con; s: var Scope; ret: PNode, processCall: unt
 
   result
 
+proc isFreshAlloc(n: PNode): bool =
+  ## `n` evaluates to a pointer to a new heap block: a `ref` constructor or
+  ## `new(T)`.
+  case n.kind
+  of nkObjConstr:
+    result = n.typ != nil and n.typ.skipTypes(abstractInst).kind == tyRef
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = isFreshAlloc(n[1])
+  of nkCallKinds:
+    result = false
+    if n.len <= 2 and n[0].kind == nkSym and n.typ != nil and
+        n.typ.skipTypes(abstractInst).kind == tyRef:
+      var fn = n[0].sym
+      if fn.instantiatedFrom != nil: fn = fn.instantiatedFrom
+      result = fn.name.s == "new" and fn.owner != nil and
+        fn.owner.kind == skModule and sfSystemModule in fn.owner.flags
+  else:
+    result = false
+
+proc mentions(n: PNode; s: PSym): bool =
+  if n.kind == nkSym: return n.sym == s
+  for i in 0..<n.safeLen:
+    if mentions(n[i], s): return true
+  result = false
+
+proc markFreshDeref(prev, asgn: PNode) =
+  ## `var x = construct(); x[] = y`: only the local `x` points to the object
+  ## and `y` does not mention `x`, so `y` can neither alias nor read `x[]`.
+  if prev.kind notin {nkVarSection, nkLetSection} or prev.len == 0: return
+  let it = prev[^1]
+  let le = asgn[0]
+  if it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
+      le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
+      le[0].sym == it[0].sym and
+      {sfGlobal, sfThread} * it[0].sym.flags == {} and
+      isFreshAlloc(it[2]) and not mentions(asgn[1], it[0].sym):
+    le.flags.incl nfFreshDeref
+
 template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
                            tmpFlags = {sfSingleUsedTemp}) =
   template maybeVoid(child, s): untyped =
@@ -675,7 +919,9 @@ template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
     if n.len == 0: return n
     result = copyNode(n)
     for i in 0..<n.len-1:
+      if i > 0: c.prevStmt = n[i-1]
       result.add p(n[i], c, s, normal)
+    if n.len > 1 and isEmptyType(n[^1].typ): c.prevStmt = n[^2]
     result.add maybeVoid(n[^1], s)
 
   of nkCaseStmt:
@@ -792,6 +1038,22 @@ template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
     # control-flow node's expression type would make code generators allocate
     # a second, unused destination for it.
     result.typ = nil
+    if result.kind == nkIfExpr:
+      # The branches now assign to the destination directly, so the node no
+      # longer produces a value: keep the kind/typ invariant that an nkIfExpr
+      # always has a type (bug #26218)
+      result.transitionSonsKind(nkIfStmt)
+
+proc ownedToUnowned(c: Con; arg: PNode; formal: PType): PNode =
+  ## `--experimental:ownedRefs`: an `owned` argument passed to an unowned
+  ## sink parameter is converted, so that if a copy is required it is a
+  ## counted copy of the unowned reference rather than a copy of the owner.
+  result = arg
+  if optOwnedRefs notin c.graph.config.globalOptions and arg.typ != nil and
+      arg.typ.skipTypes(abstractInst-{tyOwned}).kind == tyOwned:
+    let f = formal.skipTypes({tyGenericInst, tyAlias, tySink})
+    if f.kind != tyOwned:
+      result = newTreeIT(nkHiddenSubConv, arg.info, f, newNodeI(nkEmpty, arg.info), arg)
 
 proc pRaiseStmt(n: PNode, c: var Con; s: var Scope): PNode =
   if optOwnedRefs in c.graph.config.globalOptions and n[0].kind != nkEmpty:
@@ -834,6 +1096,37 @@ const
   exprBranchKinds = {nkStmtListExpr, nkBlockExpr, nkIfExpr, nkCaseStmt,
                      nkTryStmt, nkPragmaBlock}
 
+proc readsSym(n: PNode; s: PSym): bool =
+  ## Whether `n` might read `s`.
+  case n.kind
+  of nkSym: result = n.sym == s
+  of nkNone..pred(nkSym), succ(nkSym)..nkNilLit, nkTypeOfExpr: result = false
+  of nkAsgn, nkFastAsgn, nkSinkAsgn:
+    if n[0].kind == nkSym and n[0].sym == s:
+      # `s = x` replaces `s` as a whole, it does not read it. Typical case:
+      # `return result = x` in a branch (bugs #26821, #26836).
+      result = readsSym(n[1], s)
+    else:
+      result = readsSym(n[0], s) or readsSym(n[1], s)
+  else:
+    result = false
+    for child in n:
+      if readsSym(child, s): return true
+
+proc aliasesTarget(dest, ri: PNode): bool =
+  ## Whether ``ri`` might read the location ``dest``. If so, the assignment
+  ## ``dest = ri`` must not be distributed into the branches of ``ri``.
+  var root = dest
+  while true:
+    case root.kind
+    of nkDotExpr, nkBracketExpr, nkCheckedFieldExpr, nkHiddenDeref, nkDerefExpr,
+       nkHiddenAddr, nkObjUpConv, nkObjDownConv:
+      root = root[0]
+    of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+      root = root[1]
+    else: break
+  result = root.kind != nkSym or readsSym(ri, root.sym)
+
 proc distributeAsgn(asgnKind: TNodeKind; dest, ri: PNode; c: var Con; s: var Scope): PNode =
   ## Distributes an assignment ``dest = ri`` into the leaf expressions of
   ## ``ri`` when ``ri`` is an expression-based control flow construct. This
@@ -847,8 +1140,65 @@ proc distributeAsgn(asgnKind: TNodeKind; dest, ri: PNode; c: var Con; s: var Sco
   else:
     result = newTree(asgnKind, dest, p(ri, c, s, consumed))
 
-proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false): PNode =
-  if n.kind in {nkStmtList, nkStmtListExpr, nkBlockStmt, nkBlockExpr, nkIfStmt,
+proc checkOwnedClosure(c: var Con; n: PNode): bool =
+  ## `--experimental:ownedRefs`: an `owned` closure promises that its
+  ## environment cannot be part of a cycle, which `canFormAcycle` relies on.
+  ## Now that lambda lifting has run, the environment type is known.
+  ## Returns true if `n` is such a conversion, which is a no-op at runtime.
+  result = false
+  if optOwnedRefs in c.graph.config.globalOptions or n.typ == nil or
+      n.typ.skipTypes({tyGenericInst, tyAlias, tySink}).kind != tyOwned:
+    return
+  var x = n[1]
+  while x.kind in {nkHiddenStdConv, nkHiddenSubConv, nkConv} and x.len == 2: x = x[1]
+  if x.kind != nkClosure: return
+  result = true
+  if x[1].kind == nkNilLit or x[1].typ == nil: return
+  let envT = x[1].typ.skipTypes(abstractInst+{tyOwned})
+  if envT.kind != tyRef or not canFormAcycle(c.graph, envT.elementType, envCheck = true): return
+  var culprit = ""
+  let obj = envT.elementType.skipTypes(abstractInst)
+  if obj.n != nil:
+    for f in obj.n:
+      if f.kind == nkSym and sfCursor notin f.sym.flags:
+        let ft = f.sym.typ.skipTypes(abstractInst)
+        if (ft.kind == tyRef and canFormAcycle(c.graph, ft.elementType)) or
+            (ft.kind == tyProc and ft.callConv == ccClosure):
+          culprit = f.sym.name.s
+          break
+  localError(c.graph.config, n.info, "cannot produce an 'owned' closure: its environment " &
+    "can be part of a cycle" &
+    (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
+
+proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
+       inConstr = ConstrField()): PNode =
+  # only a statement directly in a statement list has a previous statement:
+  let prevStmt = c.prevStmt
+  c.prevStmt = nil
+  if n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv} and n.len == 2 and
+      checkOwnedClosure(c, n):
+    return p(n[1], c, s, mode, tmpFlags, inReturn, inConstr)
+  if n.kind in {nkBlockExpr, nkIfExpr, nkCaseStmt, nkTryStmt} and not isEmptyType(n.typ):
+    # Like Nimony's xelim: a single destination for the whole construct that
+    # every branch assigns to directly. A temporary per branch would be copied
+    # into the construct's own destination afterwards (bug #26491).
+    result = newNodeIT(nkStmtListExpr, n.info, n.typ)
+    let tmp = c.getTemp(s, n.typ, n.info, needsInit = true)
+    tmp.sym.flags = tmpFlags
+    if hasDestructor(c, n.typ) and n.typ.kind notin {tyOpenArray, tyVarargs}:
+      # bug #23247 we don't own the data, so it's harmful to destroy it
+      s.final.add c.genDestroy(tmp)
+      result.add moveOrCopy(tmp, n, c, s, {IsDecl})
+    else:
+      # every branch assigns to it or leaves the construct and there is no
+      # destructor to run on it. With refc a type can have GC'ed memory
+      # without having a destructor; a callee resets such a result before it
+      # writes to it, so the temporary must not be garbage (bug #26566):
+      if not containsManagedMemory(n.typ):
+        tmp.sym.incl sfNoInit
+      result.add distributeAsgn(nkFastAsgn, tmp, n, c, s)
+    result.add p(tmp, c, s, mode)
+  elif n.kind in {nkStmtList, nkStmtListExpr, nkBlockStmt, nkIfStmt,
                 nkIfExpr, nkCaseStmt, nkWhen, nkWhileStmt, nkParForStmt, nkTryStmt, nkPragmaBlock}:
     template process(child, s): untyped = p(child, c, s, mode)
     handleNestedTempl(n, process, tmpFlags = tmpFlags)
@@ -857,7 +1207,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       # const sequences are not mutable and so we need to pass a copy to the
       # sink parameter (bug #11524). Note that the string implementation is
       # different and can deal with 'const string sunk into var'.
-      result = passCopyToSink(n, c, s)
+      result = passCopyToSink(n, c, s, inConstr = inConstr)
     elif n.kind in {nkBracket, nkObjConstr, nkTupleConstr, nkClosure, nkNilLit} +
          nkCallKinds + nkLiterals:
       result = p(n, c, s, consumed)
@@ -865,7 +1215,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         isLastRead(n, c, s) and not (n.kind == nkSym and isCursor(n)):
       # Sinked params can be consumed only once. We need to reset the memory
       # to disable the destructor which we have not elided
-      result = destructiveMoveVar(n, c, s)
+      result = destructiveMoveVar(n, c, s, inConstr)
     elif n.kind in {nkHiddenSubConv, nkHiddenStdConv, nkConv}:
       result = copyTree(n)
       if n.typ.skipTypes(abstractInst-{tyOwned}).kind != tyOwned and
@@ -888,7 +1238,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       result = p(n, c, s, normal)
     else:
       # copy objects that are not temporary but passed to a 'sink' parameter
-      result = passCopyToSink(n, c, s)
+      result = passCopyToSink(n, c, s, inConstr = inConstr)
   else:
     case n.kind
     of nkBracket, nkTupleConstr, nkClosure, nkCurly:
@@ -923,6 +1273,10 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               else: sinkArg
 
       result = copyTree(n)
+      var afterConstr: seq[PNode] = @[]
+      let constrField =
+        if isRefConstr and mode != normal: ConstrField(kind: refField, after: addr afterConstr)
+        else: ConstrField(kind: valueField)
       for i in 1..<n.len:
         if n[i].kind == nkExprColonExpr:
           let field = lookupFieldAgain(t, n[i][0].sym)
@@ -930,9 +1284,20 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
             # don't sink fields with openarray types
             result[i][1] = p(n[i][1], c, s, normal)
           else:
-            result[i][1] = p(n[i][1], c, s, m)
+            result[i][1] = p(n[i][1], c, s, m, inConstr = constrField)
         else:
           result[i] = p(n[i], c, s, m)
+      if afterConstr.len > 0:
+        # `(let r = (ref T)(f: x); wasMoved(x); r)`: only a pointer is
+        # copied, not the moved value (bug #26867)
+        let constr = result
+        result = newNodeIT(nkStmtListExpr, n.info, n.typ)
+        let r = newSym(skLet, getIdent(c.graph.cache, "constrTmp"), c.idgen, c.owner, n.info)
+        r.typ = n.typ
+        result.add newTree(nkLetSection,
+          newTree(nkIdentDefs, newSymNode(r), newNodeI(nkEmpty, n.info), constr))
+        for it in afterConstr: result.add it
+        result.add newSymNode(r)
       if mode == normal and (isRefConstr or hasCustomDestructor(c, t)):
         result = ensureDestruction(result, n, c, s)
     of nkCallKinds:
@@ -959,11 +1324,15 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         result[1] = p(n[1], c, s, sinkArg)
         dec c.inEnsureMove
       else:
+        # dynamic bindSym: (ident, rule, ..., info node, callback index);
+        # the info node is the call's AST, not code (see `transf`):
+        let args = if n[0].kind == nkSym and n[0].sym.magic == mNBindSym and n.len > 2: n.len-2
+                   else: n.len
         for i in 1..<n.len:
-          if i < L and isCompileTimeOnly(parameters[i]):
+          if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
           elif i < L and (isSinkTypeForParam(parameters[i]) or inSpawn > 0):
-            result[i] = p(n[i], c, s, sinkArg)
+            result[i] = p(ownedToUnowned(c, n[i], parameters[i]), c, s, sinkArg)
           else:
             result[i] = p(n[i], c, s, normal)
 
@@ -1005,6 +1374,21 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
             if it[i].kind == nkSym: s.locals.add it[i].sym
           let x = lowerTupleUnpacking(c.graph, it, c.idgen, c.owner)
           result.add p(x, c, s, consumed)
+        elif isReloadableGlobalWithInit(c, s, it):
+          # keep 'var x = y' one statement: the code generator runs the
+          # initializer of such a section only when a reload introduced 'x',
+          # and a separate 'x op y' would be top level code, which a reload
+          # does not run.
+          let v = it[0]
+          s.locals.add v.sym
+          c.graph.globalDestructors.add c.genDestroy(v)
+          let section = copyNode(n)
+          let itCopy = copyNode(it)
+          itCopy.add v
+          itCopy.add it[1]
+          itCopy.add p(ri, c, s, sinkArg)
+          section.add itCopy
+          result.add section
         elif it.kind == nkIdentDefs and hasDestructor(c, skipPragmaExpr(it[0]).typ):
           for j in 0..<it.len-2:
             let v = skipPragmaExpr(it[j])
@@ -1024,9 +1408,24 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
                 result.add value
             elif ri.kind == nkEmpty and c.inLoop > 0:
               let skipInit = v.kind == nkDotExpr and # Closure var
-                             sfNoInit in v[1].sym.flags
+                             sfNoInit in v[1].sym.flags or
+                             # `{.global.}` in a proc: initialized only once
+                             v.kind == nkSym and {sfPure, sfGlobal} <= v.sym.flags
               if not skipInit:
                 result.add moveOrCopy(v, genDefaultCall(v.typ, c, v.info), c, s, if v.kind == nkSym: {IsDecl} else: {})
+        elif it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
+            sfGlobal notin it[0].sym.flags and ri.kind in exprBranchKinds and
+            not isEmptyType(ri.typ):
+          # 'var x = if cond: a else: b': the branches produce the value in 'x'
+          # directly. Note: 'x' cannot become '.noinit' here as with IC
+          # its symbol can be sealed.
+          let v = it[0]
+          let section = copyNode(n)
+          section.add newTree(nkIdentDefs, v, it[1], newNodeI(nkEmpty, it.info))
+          result.add section
+          # not 'nkFastAsgn': with refc that is a shallow seq/string copy
+          # and 'x' would alias the branch's location (bug #26512):
+          result.add distributeAsgn(nkAsgn, v, ri, c, s)
         else: # keep the var but transform 'ri':
           var v = copyNode(n)
           var itCopy = copyNode(it)
@@ -1040,6 +1439,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
           v.add itCopy
           result.add v
     of nkAsgn, nkFastAsgn, nkSinkAsgn:
+      if prevStmt != nil: markFreshDeref(prevStmt, n)
       if hasDestructor(c, n[0].typ) and n[1].kind notin {nkProcDef, nkDo, nkLambda}:
         if n[0].kind in {nkDotExpr, nkCheckedFieldExpr}:
           cycleCheck(n, c)
@@ -1047,10 +1447,18 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         var flags = if n.kind == nkSinkAsgn: {IsExplicitSink} else: {}
         if inReturn:
           flags.incl(IsReturn)
-        result = moveOrCopy(p(n[0], c, s, mode), n[1], c, s, flags)
+        if n[1].kind in exprBranchKinds and aliasesTarget(n[0], n[1]):
+          # the branches cannot write to the target directly as they read it:
+          let tmp = c.getTemp(s, n[1].typ, n.info, needsInit = true)
+          tmp.sym.flags = {sfSingleUsedTemp}
+          s.final.add c.genDestroy(tmp)
+          result = newTree(nkStmtList, moveOrCopy(tmp, n[1], c, s, {IsDecl}),
+                           moveOrCopy(p(n[0], c, s, mode), tmp, c, s, flags))
+        else:
+          result = moveOrCopy(p(n[0], c, s, mode), n[1], c, s, flags)
       elif isDiscriminantField(n[0]):
         result = c.genDiscriminantAsgn(s, n)
-      elif n[1].kind in exprBranchKinds:
+      elif n[1].kind in exprBranchKinds and not aliasesTarget(n[0], n[1]):
         # Distribute the assignment into each branch to avoid
         # creating pointless temporaries for expression-based control flow.
         let dest = p(n[0], c, s, mode)
@@ -1148,10 +1556,19 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         result[i] = n[i]
     of nkGotoState, nkState, nkAsmStmt:
       result = n
+    of nkClosedSymChoice, nkOpenSymChoice, nkOpenSym:
+      # only in code that runs in the VM: `bindSym` arguments
+      result = n
     of nkReplayAction:
       # A `.rod`/NIF replay record. It only ever appears in a NIF-loaded
       # module's TOP-LEVEL statements (the loader prepends the `(replay ...)`
       # entries there); cgen discards it, so pass it through untouched.
+      result = n
+    of nkYieldStmt:
+      # `tryConstExpr` can hand an iterator's expression containing a
+      # `yield` to the VM; leave it to vmgen to reject it (recoverably).
+      if not c.graph.vmInjecting:
+        internalError(c.graph.config, n.info, "cannot inject destructors to node kind: " & $n.kind)
       result = n
     else:
       result = nil
@@ -1209,6 +1626,59 @@ proc ownsData(c: var Con; s: var Scope; orig: PNode; flags: set[MoveOrCopyFlag])
   else:
     result = nil
 
+proc isMovableLocation(n: PNode; owner: PSym; viaRef: var bool): bool =
+  ## `n` is a field path into a local, or into the object that a local,
+  ## non-cursor `ref` points to. Destroying another location cannot free it.
+  ## That is not true for other derefs: in `head = move(head.next[])` the
+  ## destination owns the source.
+  case n.kind
+  of nkSym:
+    let s = n.sym
+    result = s.owner == owner and {sfGlobal, sfThread, sfCursor} * s.flags == {} and
+      (s.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(s))
+  of nkDotExpr, nkCheckedFieldExpr:
+    result = isMovableLocation(n[0], owner, viaRef)
+  of nkDerefExpr, nkHiddenDeref:
+    viaRef = true
+    result = n[0].kind == nkSym and n[0].typ.skipTypes(abstractInst).kind == tyRef and
+      isMovableLocation(n[0], owner, viaRef)
+  else:
+    result = false
+
+proc isPlainPath(n: PNode): bool =
+  var n = n
+  while n.kind in {nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref}: n = n[0]
+  result = n.kind == nkSym
+
+proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrCopyFlag]): PNode =
+  ## `dest = move(src)` as `=sink(dest, src); wasMoved(src)`. The default
+  ## lowering moves `src` into a temporary first, a stack copy of the whole
+  ## value. Returns nil when the rewrite is not known to be safe.
+  var viaRef = false
+  if not isMovableLocation(src, c.owner, viaRef) or not canBeMoved(c, dest.typ) or
+      aliases(dest, src) != no or aliases(src, dest) != no:
+    return nil
+  result = newTree(nkStmtList, c.genSink(s, dest, src, flags), c.genWasMoved(src))
+  if viaRef:
+    # `dest` can be `src` itself, as in `x[] = move(y[])` with `x == y`
+    if not isPlainPath(dest): return nil
+    let ptrT = makePtrType(c, src.typ)
+    let boolT = getSysType(c.graph, dest.info, tyBool)
+    let same = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(getSysMagic(c.graph, dest.info, "==", mEqRef)),
+      newTreeIT(nkAddr, dest.info, ptrT, dest), newTreeIT(nkAddr, src.info, ptrT, src))
+    let notSame = newTreeIT(nkCall, dest.info, boolT,
+      newSymNode(createMagic(c.graph, c.idgen, "not", mNot)), same)
+    result = newTree(nkIfStmt, newTree(nkElifBranch, notSame, result))
+
+proc isOwningRefVar(n: PNode): bool =
+  ## `n` is a variable that holds a counted reference of its own: the object
+  ## it points to stays alive while the destination is destroyed (bug #26850).
+  ## A parameter or a cursor borrows it, as does any other path.
+  result = n.kind == nkSym and n.typ.skipTypes(abstractInst).kind == tyRef and
+    sfCursor notin n.sym.flags and
+    (n.sym.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(n.sym))
+
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopyFlag] = {}): PNode =
   var ri = ri
   var isEnsureMove = 0
@@ -1233,6 +1703,11 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
     let ri2 = if ri.kind == nkWhen: ri[1][0] else: ri
     case ri2.kind
     of nkCallKinds:
+      if ri2.len == 2 and ri2[0].kind == nkSym and ri2[0].sym.magic == mMove and
+          IsDecl notin flags and isEnsureMove == 0:
+        let src = if ri2[1].kind in {nkHiddenAddr, nkAddr}: ri2[1][0] else: ri2[1]
+        result = genMoveOutOf(c, s, dest, src, flags)
+        if result != nil: return
       result = c.genSink(s, dest, p(ri, c, s, consumed), flags)
     of nkBracketExpr:
       if isFullyUnpackedTuple(ri[0]):
@@ -1304,6 +1779,13 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
         # Rule 3: `=sink`(x, z); wasMoved(z)
         let snk = c.genSink(s, dest, ri, flags)
         result = newTree(nkStmtList, snk, c.genWasMoved(ri))
+      elif ri2.kind == nkDerefExpr and IsDecl notin flags and c.inEnsureMove == 0 and isEnsureMove == 0 and
+          not isOwningRefVar(ri2[0]):
+        # `x = x.next[]`: the source can be kept alive only by `dest`, so
+        # `=copy(dest, src)` could free it while it copies it field by
+        # field. Copy into a temporary first: `=sink(dest, =dup(src))`
+        # (bug #26773).
+        result = c.genSink(s, dest, passCopyToSink(ri, c, s, hint = false), flags)
       else:
         inc c.inEnsureMove, isEnsureMove
         result = c.genCopy(dest, ri, flags)
@@ -1394,7 +1876,10 @@ proc injectDestructorCalls*(g: ModuleGraph; idgen: IdGenerator; owner: PSym; n: 
     return n
   var c = Con(owner: owner, graph: g, idgen: idgen, body: n, otherUsage: unknownLineInfo)
 
-  if optCursorInference in g.config.options:
+  if optCursorInference in g.config.options and
+      not (g.vmInjecting and optSeqDestructors notin g.config.globalOptions):
+    # (the VM manages strings, seqs and NimNodes itself without the hooks
+    # that cursor inference relies on, see `hasDestructor`)
     computeCursors(owner, n, g)
 
   var scope = Scope(body: n)

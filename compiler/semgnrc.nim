@@ -88,6 +88,14 @@ proc semGenericStmtSymbol(c: PContext, n: PNode, s: PSym,
     result = n
   of skProc, skFunc, skMethod, skIterator, skConverter, skModule, skEnumField:
     maybeDotChoice(c, n, s, fromDotExpr)
+    when defined(nimsuggest):
+      # The pre-pass cannot pick between overloads; that only happens per
+      # instantiation. When the cursor is on such a choice, record every
+      # member so idetools can offer them all as possible definitions.
+      if result.kind in nkSymChoices and result.len > 1 and c.config.ideActive and
+          isTracked(n.info, c.config.m.trackPos, s.name.s.len):
+        for child in result:
+          suggestSym(c.graph, n.info, child.sym, c.graph.usageSym, isDecl = false)
   of skTemplate, skMacro:
     # alias syntax, see semSym for skTemplate, skMacro
     if sfNoalias notin s.flags and not fromDotExpr:
@@ -252,6 +260,20 @@ proc fuzzyLookup(c: PContext, n: PNode, flags: TSemGenericFlags,
         let syms = semGenericStmtSymbol(c, n, s, ctx, flags,
           isAmbiguous = ambig, fromDotExpr = true)
         result = newDot(result, syms)
+    elif n.kind == nkSym:
+      # already bound, for example by `quote`, the symbols need not be in scope:
+      isMacro = n.sym.kind in {skTemplate, skMacro}
+    elif n.kind in nkSymChoices:
+      for x in n:
+        if x.sym.kind in {skTemplate, skMacro}:
+          isMacro = true
+          break
+    else:
+      # a routine declared in the generic body itself is not known yet, it
+      # can be a template:
+      var amb = false
+      let s = searchInScopes(c, ident, amb)
+      isMacro = s != nil and s.kind == skUnknown
 
 proc addTempDecl(c: PContext; n: PNode; kind: TSymKind) =
   let s = newSymS(skUnknown, getIdentNode(c, n), c)
@@ -270,6 +292,25 @@ proc addTempDeclToIdents(c: PContext; n: PNode; kind: TSymKind; inCall: bool) =
   else:
     for s in n:
       addTempDeclToIdents(c, s, kind, inCall)
+
+proc declareSumTypeBranches(c: PContext; n: PNode) =
+  ## Like the fields of an enum, the branch names of a sum type are known
+  ## in the scope of the type section.
+  case n.kind
+  of nkObjectTy:
+    if n.len == 3: declareSumTypeBranches(c, n[2])
+  of nkRefTy, nkPtrTy:
+    if n.len == 1: declareSumTypeBranches(c, n[0])
+  of nkRecList:
+    for it in n: declareSumTypeBranches(c, it)
+  of nkRecCase:
+    if n.len > 0 and n[0].kind == nkIdentDefs and n[0].len > 0 and n[0][0].kind == nkEmpty:
+      for i in 1..<n.len:
+        if n[i].kind == nkOfBranch:
+          for j in 0..<n[i].len-1:
+            if n[i][j].kind in {nkIdent, nkAccQuoted}:
+              addDecl(c, newSymS(skUnknown, getIdentNode(c, n[i][j]), c))
+  else: discard
 
 proc semGenericStmt(c: PContext, n: PNode,
                     flags: TSemGenericFlags, ctx: var GenericCtx): PNode =
@@ -356,12 +397,21 @@ proc semGenericStmt(c: PContext, n: PNode,
         # we need to put the ``c`` in ``t(c)`` in a mixin context to prevent
         # the famous "undeclared identifier: it" bug:
         mixinContext = true
-      of skUnknown, skParam:
+      of skUnknown:
+        # Leave it as an identifier. It is declared in the generic body itself
+        # and can be a template, so its arguments are in a mixin context:
+        mixinContext = true
+      of skParam:
         # Leave it as an identifier.
         discard
       of skProc, skFunc, skMethod, skIterator, skConverter, skModule:
         result[0] = sc
         first = 1
+        when defined(nimsuggest):
+          if sc.kind in nkSymChoices and sc.len > 1 and c.config.ideActive and
+              isTracked(fn.info, c.config.m.trackPos, s.name.s.len):
+            for child in sc:
+              suggestSym(c.graph, fn.info, child.sym, c.graph.usageSym, isDecl = false)
         # We're not interested in the example code during this pass so let's
         # skip it
         if s.magic == mRunnableExamples:
@@ -451,13 +501,30 @@ proc semGenericStmt(c: PContext, n: PNode,
       var a = n[i]
       checkMinSonsLen(a, 1, c.config)
       for j in 0..<a.len-1:
-        a[j] = semGenericStmt(c, a[j], flags+{withinMixin}, ctx)
-        addTempDeclToIdents(c, a[j], skVar, false)
+        if a.kind == nkOfBranch and isSumTypePattern(c, a[j]):
+          # `Branch(x, y)`: `x` and `y` are bindings, not uses
+          a[j][0] = semGenericStmt(c, a[j][0], flags+{withinMixin}, ctx)
+          for k in 1..<a[j].len:
+            if a[j][k].kind in {nkIdent, nkAccQuoted}:
+              addTempDecl(c, a[j][k], skTemplate)
+        else:
+          a[j] = semGenericStmt(c, a[j], flags+{withinMixin}, ctx)
+          addTempDeclToIdents(c, a[j], skVar, false)
 
       a[^1] = semGenericStmtScope(c, a[^1], flags, ctx)
     closeScope(c)
   of nkForStmt, nkParForStmt:
     openScope(c)
+    if n[^2].kind in {nkIdent, nkAccQuoted, nkSym, nkBracket, nkCurly, nkPar,
+        nkTupleConstr} + nkLiterals and n.len in {3, 4} and
+        n.kind == nkForStmt:
+      # not an iterator call: make the implicit `items`/`pairs` call explicit
+      # so that it binds the overloads visible here, like `[]` above (#25685):
+      let call = newNodeI(nkCall, n[^2].info)
+      call.add newIdentNode(getIdent(c.cache,
+        if n.len == 3: "items" else: "pairs"), n[^2].info)
+      call.add n[^2]
+      n[^2] = call
     n[^2] = semGenericStmt(c, n[^2], flags, ctx)
     for i in 0..<n.len - 2:
       if (n[i].kind == nkVarTuple):
@@ -532,6 +599,7 @@ proc semGenericStmt(c: PContext, n: PNode,
       if a.kind == nkCommentStmt: continue
       if (a.kind != nkTypeDef): illFormedAst(a, c.config)
       checkSonsLen(a, 3, c.config)
+      declareSumTypeBranches(c, a[2])
       if a[1].kind != nkEmpty:
         openScope(c)
         a[1] = semGenericStmt(c, a[1], flags, ctx)
@@ -586,11 +654,22 @@ proc semGenericStmt(c: PContext, n: PNode,
         illFormedAst(a, c.config)
   of nkRecCase:
     checkSonsLen(n[0], 3, c.config)
-    n[0][^2] = semGenericStmt(c, n[0][^2], flags+{withinTypeDesc}, ctx)
-    n[0][^1] = semGenericStmt(c, n[0][^1], flags, ctx)
-    addTempDecl(c, getIdentNode(c, n[0][0]), skField)
+    let isSumType = n[0][0].kind == nkEmpty
+    if not isSumType:
+      n[0][^2] = semGenericStmt(c, n[0][^2], flags+{withinTypeDesc}, ctx)
+      n[0][^1] = semGenericStmt(c, n[0][^1], flags, ctx)
+      addTempDecl(c, getIdentNode(c, n[0][0]), skField)
     for i in 1..<n.len:
-      n[i] = semGenericStmt(c, n[i], flags, ctx)
+      let b = n[i]
+      if b.kind notin {nkOfBranch, nkElse}: illFormedAst(b, c.config)
+      if not isSumType:
+        # the branch names of a sum type are declared by the type
+        for j in 0..<b.len-1:
+          b[j] = semGenericStmt(c, b[j], flags, ctx)
+      # the fields, possibly a single `nkIdentDefs`:
+      let fields = if b[^1].kind == nkRecList: b[^1] else: newTree(nkRecList, b[^1])
+      discard semGenericStmt(c, fields, flags, ctx)
+      if b[^1].kind != nkRecList: b[^1] = fields[0]
   of nkFormalParams:
     checkMinSonsLen(n, 1, c.config)
     for i in 1..<n.len:

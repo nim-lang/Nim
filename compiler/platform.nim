@@ -14,7 +14,7 @@
 # Feel free to test for your excentric platform!
 
 import
-  std/strutils
+  std/[envvars, strutils]
 
 when defined(nimPreviewSlimSystem):
   import std/assertions
@@ -27,7 +27,7 @@ type
     osIrix, osNetbsd, osFreebsd, osOpenbsd, osDragonfly, osCrossos, osAix, osPalmos, osQnx,
     osAmiga, osAtari, osNetware, osMacos, osMacosx, osIos, osHaiku, osAndroid, osVxWorks
     osGenode, osJS, osNimVM, osStandalone, osNintendoSwitch, osFreeRTOS, osZephyr,
-    osNuttX, osAny
+    osNuttX, osAny, osIllumos
 
 type
   TInfoOSProp* = enum
@@ -202,6 +202,10 @@ const
       objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
       scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
       props: {}),
+     (name: "illumos", parDir: "..", dllFrmt: "lib$1.so", altDirSep: "/",
+      objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
+      scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
+      props: {ospNeedsPIC, ospPosix}),
      ]
 
 type
@@ -295,6 +299,9 @@ proc listCPUnames*(): seq[string] =
     result.add CPU[i].name
 
 proc setTargetFromSystem*(t: var Target) =
-  t.hostOS = nameToOS(system.hostOS)
+  # Nim's compile-time hostOS reports Linux on Android. Detect the Android
+  # runtime before choosing the compiler's default target, so `android` is set
+  # while the Linux compatibility alias remains available.
+  t.hostOS = if getEnv("ANDROID_ROOT").len > 0: osAndroid else: nameToOS(system.hostOS)
   t.hostCPU = nameToCPU(system.hostCPU)
   t.setTarget(t.hostOS, t.hostCPU)

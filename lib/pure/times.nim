@@ -1960,10 +1960,10 @@ proc parsePattern(input: string, pattern: FormatPattern, i: var int,
     result = parsed.hour in HourRange
   of m:
     parsed.minute = takeInt(1..2)
-    result = parsed.hour in MinuteRange
+    result = parsed.minute in MinuteRange
   of mm:
     parsed.minute = takeInt(2..2)
-    result = parsed.hour in MinuteRange
+    result = parsed.minute in MinuteRange
   of M:
     let month = takeInt(1..2)
     result = month in 1..12
@@ -1990,8 +1990,10 @@ proc parsePattern(input: string, pattern: FormatPattern, i: var int,
         break
   of s:
     parsed.second = takeInt(1..2)
+    result = parsed.second in SecondRange
   of ss:
     parsed.second = takeInt(2..2)
+    result = parsed.second in SecondRange
   of fff, ffffff, fffffffff:
     let len = ($pattern).len
     let v = takeInt(len..len)
@@ -2454,8 +2456,13 @@ proc between*(startDt, endDt: DateTime): TimeInterval =
   ## `TimeInterval`. The following guarantees about the result is given:
   ##
   ## - All fields will have the same sign.
-  ## - If `startDt.timezone == endDt.timezone`, it is guaranteed that
-  ##   `startDt + between(startDt, endDt) == endDt`.
+  ## - If `startDt.timezone == endDt.timezone` and `startDt <= endDt`, it is
+  ##   guaranteed that `startDt + between(startDt, endDt) == endDt`.
+  ## - `between(startDt, endDt) == -between(endDt, startDt)`. When
+  ##   `startDt > endDt`, the difference is counted from the earlier `endDt`,
+  ##   so `startDt + between(startDt, endDt)` can differ from `endDt`
+  ##   (for example `between(2016-03-01, 2015-03-25)` is
+  ##   `-11 months and -5 days`, and 2016-03-01 plus that is 2015-03-27).
   ## - If `startDt.timezone != endDt.timezone`, then the result will be
   ##   equivalent to `between(startDt.utc, endDt.utc)`.
   runnableExamples:

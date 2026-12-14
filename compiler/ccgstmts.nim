@@ -24,7 +24,6 @@ proc registerTraverseProc(p: BProc, v: PSym) =
     traverseProc = genTraverseProcForGlobal(p.module, v, v.info)
 
   if traverseProc.len != 0 and not p.hcrOn:
-    p.module.preInitProc.procSec(cpsInit).add("\n\t")
     let fnName = cgsymValue(p.module,
       if sfThread in v.flags: "nimRegisterThreadLocalMarker"
       else: "nimRegisterGlobalMarker")
@@ -48,6 +47,19 @@ proc isAssignedImmediately(conf: ConfigRef; n: PNode): bool {.inline.} =
     result = false
   else:
     result = true
+
+proc initializedByCallee(p: BProc; v: PSym; n: PNode): bool =
+  # 'var v = f()' becomes 'f(addr v)' and 'f' initializes 'v' itself. But
+  # keep 'v' valid on its own if it is observable after 'f' raised, 'f' might
+  # not have touched it yet.
+  result = n.kind in nkCallKinds and n.firstSon.typ != nil and
+    n.firstSon.typ.skipTypes(abstractInst).kind == tyProc and
+    isInvalidReturnType(p.config, n.firstSon.typ, true) and
+    sfUsedInFinallyOrExcept notin v.flags and
+    calleeInitsResult(p, n, v.typ)
+
+proc hasExceptBranches(t: PNode): bool =
+  result = t.len > 1 and t.secondSon.kind == nkExceptBranch
 
 proc inExceptBlockLen(p: BProc): int =
   result = 0
@@ -168,6 +180,7 @@ proc genVarTuple(p: BProc, n: PNode) =
           getModuleDllPath(p.module, n.firstSon.sym),
           '"' & curr.loc.snippet & '"',
           cSizeof(rc),
+          makeCString($hashTypeLayout(curr.loc.t, p.config)),
           curr.tp,
           cCast(ptrType(CPointer), cAddr(curr.loc.snippet))))
 
@@ -231,7 +244,8 @@ proc blockLeaveActions(p: BProc, howManyTrys, howManyExcepts: int, isReturnStmt 
   # Called by return and break stmts.
   # Deals with issues faced when jumping out of try/except/finally stmts.
 
-  var stack = newSeq[tuple[fin: PNode, inExcept: bool, isHidden: bool, label: Natural]](0)
+  var stack = newSeq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
+                           label: Natural]](0)
 
   inc p.withinBlockLeaveActions
   for i in 1..howManyTrys:
@@ -427,7 +441,7 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
       localVarDecl(p.s(cpsStmts), p, vn, initializer, initializerKind)
       return
     assignLocalVar(p, vn)
-    initLocalVar(p, v, imm)
+    initLocalVar(p, v, imm or initializedByCallee(p, v, value))
 
   let traverseProc = CNil
   # If the var is in a block (control flow like if/while or a block) in global scope just
@@ -438,10 +452,11 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
     # put it in the locals section - mainly because of loops which
     # use the var in a call to resetLoc() in the statements section
     let rv = rdLoc(v.loc)
-    p.s(cpsLocals).addCallStmt("hcrRegisterGlobal",
+    targetProc.s(cpsLocals).addCallStmt("hcrRegisterGlobal",
       getModuleDllPath(p.module, v),
       '"' & v.loc.snippet & '"',
       cSizeof(rv),
+      makeCString($hashTypeLayout(v.loc.t, p.config)),
       traverseProc,
       cCast(ptrType(CPointer), cAddr(v.loc.snippet)))
     # nothing special left to do later on - let's avoid closing and reopening blocks
@@ -453,11 +468,12 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
   var hcrInit = default(IfBuilder)
   if forHcr:
     startBlockWith(targetProc):
-      hcrInit = initIfStmt(p.s(cpsStmts))
-      initElifBranch(p.s(cpsStmts), hcrInit, cCall("hcrRegisterGlobal",
+      hcrInit = initIfStmt(targetProc.s(cpsStmts))
+      initElifBranch(targetProc.s(cpsStmts), hcrInit, cCall("hcrRegisterGlobal",
         getModuleDllPath(p.module, v),
         '"' & v.loc.snippet & '"',
         cSizeof(rdLoc(v.loc)),
+        makeCString($hashTypeLayout(v.loc.t, p.config)),
         traverseProc,
         cCast(ptrType(CPointer), cAddr(v.loc.snippet))))
   if value.kind != nkEmpty and valueAsRope.len == 0:
@@ -467,8 +483,8 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
       loadInto(targetProc, vn, value, v.locImpl)
   if forHcr:
     endBlockWith(targetProc):
-      finishBranch(p.s(cpsStmts), hcrInit)
-      finishIfStmt(p.s(cpsStmts), hcrInit)
+      finishBranch(targetProc.s(cpsStmts), hcrInit)
+      finishIfStmt(targetProc.s(cpsStmts), hcrInit)
 
 proc genSingleVar(p: BProc, a: PNode) =
   let v = a.firstSon.sym
@@ -488,7 +504,13 @@ proc genClosureVar(p: BProc, a: PNode) =
   if immediateAsgn:
     loadInto(p, a.firstSon, son(a, 2), v)
   elif sfNoInit notin a.firstSon.secondSon.sym.flags:
-    constructLoc(p, v)
+    if optSeqDestructors notin p.config.globalOptions and
+        v.t.skipTypes(abstractInst).kind notin {tyVar, tyLent}:
+      # refc: the env field can still hold the refs of a previous loop
+      # iteration, it is not a fresh location (#26706)
+      resetLoc(p, v)
+    else:
+      constructLoc(p, v)
 
 proc genVarStmt(p: BProc, n: PNode) =
   for it in sons(n):
@@ -823,31 +845,40 @@ proc raiseExit(p: BProc) =
       else:
         p.s(cpsStmts).addGoto("LA" & $p.nestedTryStmts[^1].label & "_")
 
+proc innermostHandlingTry(p: BProc): int =
+  ## Index of the innermost try statement a `raise` at this point has to deal
+  ## with: the first one that either catches the exception (we are in the body
+  ## of a try that has except branches) or that we are leaving the `except`
+  ## branch of. A try statement without except branches cannot handle a raise,
+  ## so it is transparent here -- that covers the `try: ... finally: ...` the
+  ## user wrote as well as the ones injected for destructor calls. Returns -1
+  ## if the raise escapes the current proc. (#25037)
+  result = -1
+  for i in countdown(p.nestedTryStmts.high, 0):
+    if p.nestedTryStmts[i].inExcept or p.nestedTryStmts[i].hasExcept:
+      return i
+
+proc leavesExceptBlock(p: BProc): bool =
+  ## Tells whether a `raise` at this point leaves an `except` block, so that
+  ## the currently handled exception has to be popped.
+  let i = innermostHandlingTry(p)
+  result = i >= 0 and p.nestedTryStmts[i].inExcept
+
 proc finallyActions(p: BProc) =
-  if p.config.exc == excCpp:
-    # Walk past compiler-injected `nkHiddenTryStmt` wrappers (e.g. ARC's
-    # destructor try/finally that wraps `except T as e:` bodies) to reach
-    # the user's actual try.  We must NOT walk past a real user try whose
-    # body we are currently in, because a raise from there will be caught
-    # by that try's own except branches rather than escaping outward.
-    #
-    # If after skipping wrappers the next entry is a user try in its
-    # except branch (inExcept=true), inline its finally body before the
-    # raise propagates — without this, the C++ sibling-catch rule would
-    # cause the user's catch(...)/finally pair to be bypassed and the
-    # finally would be silently dropped.
-    for i in countdown(p.nestedTryStmts.high, 0):
-      if p.nestedTryStmts[i].isHidden:
-        continue
-      if p.nestedTryStmts[i].inExcept:
-        let finallyBlock = p.nestedTryStmts[i].fin
-        if finallyBlock != nil:
-          genSimpleBlock(p, finallyBlock.firstSon)
-      return
-  elif p.config.exc != excGoto and p.nestedTryStmts.len > 0 and p.nestedTryStmts[^1].inExcept:
-    let finallyBlock = p.nestedTryStmts[^1].fin
-    if finallyBlock != nil:
-      genSimpleBlock(p, finallyBlock.firstSon)
+  # The setjmp based unwinding jumps straight to the enclosing safe point, so
+  # a finally that the raise escapes from would never run. Inline it here.
+  # `excGoto` runs it via its label chain and `excCpp` via the wrapper try
+  # `genTryCpp` emits, both in the right order relative to nested finallys.
+  if p.config.exc notin {excGoto, excCpp}:
+    let i = innermostHandlingTry(p)
+    if i >= 0 and p.nestedTryStmts[i].inExcept:
+      let finallyBlock = p.nestedTryStmts[i].fin
+      if finallyBlock != nil:
+        # detach the finally while we generate it, or a `raise` inside it
+        # would ask us to generate the very same block again (#26189):
+        p.nestedTryStmts[i].fin = nil
+        genSimpleBlock(p, finallyBlock.firstSon)
+        p.nestedTryStmts[i].fin = finallyBlock
 
 proc raiseInstr(p: BProc; result: var Builder) =
   if p.config.exc == excGoto:
@@ -874,7 +905,7 @@ proc genRaiseStmt(p: BProc, t: PNode) =
       blockLeaveActions(p, howManyTrys = 0, howManyExcepts = p.inExceptBlockLen)
     of excGoto:
       blockLeaveActions(p, howManyTrys = 0,
-        howManyExcepts = (if p.nestedTryStmts.len > 0 and p.nestedTryStmts[^1].inExcept: 1 else: 0))
+        howManyExcepts = (if leavesExceptBlock(p): 1 else: 0))
     else:
       discard
     genLineDir(p, t)
@@ -1147,12 +1178,34 @@ proc genRestoreFrameAfterException(p: BProc) =
   if optStackTrace in p.module.config.options:
     if hasCurFramePointer notin p.flags:
       p.flags.incl hasCurFramePointer
-      p.procSec(cpsLocals).add('\t')
       p.procSec(cpsLocals).addVar(kind = Local, name = "_nimCurFrame", typ = ptrType("TFrame"))
-      p.procSec(cpsInit).add('\t')
       p.procSec(cpsInit).addAssignmentWithValue("_nimCurFrame"):
         p.procSec(cpsInit).addCall(cgsymValue(p.module, "getFrame"))
     p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "setFrame"), "_nimCurFrame")
+
+proc addHcrInitGuards(p: BProc; n: PNode, inInitGuard: var bool, init: var IfBuilder)
+
+proc genTryBody(p: BProc; t: PNode; d: var TLoc) =
+  if p.hcrGuardedBody != nil and p.hcrGuardedBody == t.firstSon:
+    p.hcrGuardedBody = nil
+    var inInitGuard = false
+    var init = default(IfBuilder)
+    addHcrInitGuards(p, t.firstSon, inInitGuard, init)
+    if inInitGuard:
+      endBlockWith(p):
+        finishBranch(p.s(cpsStmts), init)
+        finishIfStmt(p.s(cpsStmts), init)
+  else:
+    expr(p, t.firstSon, d)
+
+proc borrowCurrentException(p: BProc): Snippet =
+  ## A call of `nimBorrowCurrentException` whose result the caller may
+  ## dereference. In a module of nimrtl the proc is exported rather than
+  ## inlined, so its prototype only declares `Exception` forward; the full
+  ## type is requested here.
+  let prc = magicsys.getCompilerProc(p.module.g.graph, "nimBorrowCurrentException")
+  discard getTypeDesc(p.module, prc.typ.returnType.elementType)
+  result = cCall(cgsymValue(p.module, "nimBorrowCurrentException"))
 
 proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   #[ code to generate:
@@ -1191,21 +1244,29 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   lineCg(p, cpsLocals, "std::exception_ptr T$1_;$n", [etmp])
 
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, false, t.kind == nkHiddenTryStmt, 0.Natural))
+  p.nestedTryStmts.add((fin, false, hasExceptBranches(t), 0.Natural))
+
+  if fin != nil:
+    # C++ does not let sibling catch clauses catch each other's throws, so an
+    # exception escaping a handler would bypass the `catch (...)` that feeds
+    # the finally below. Wrap the whole try/catch sequence in one more try to
+    # catch it -- including the case where it first travelled through a nested
+    # try's own finally, which must run before this one.
+    p.s(cpsStmts).addLineEndIndent("try {")
 
   if t.kind == nkHiddenTryStmt:
-    lineCg(p, cpsStmts, "try {$n", [])
-    expr(p, t.firstSon, d)
-    lineCg(p, cpsStmts, "}$n", [])
+    p.s(cpsStmts).addLineEndIndent("try {")
+    genTryBody(p, t, d)
+    p.s(cpsStmts).addLineEndDedent("}")
   else:
     startBlockWith(p):
-      p.s(cpsStmts).add("try {\n")
-    expr(p, t.firstSon, d)
+      p.s(cpsStmts).addLineEndIndent("try {")
+    genTryBody(p, t, d)
     endBlockWith(p):
-      p.s(cpsStmts).add("}\n")
+      p.s(cpsStmts).addLineEndDedent("}")
 
   # First pass: handle Nim based exceptions:
-  lineCg(p, cpsStmts, "catch (#Exception* T$1_) {$n", [etmp+1])
+  p.s(cpsStmts).addLineEndIndent(ropecg(p.module, "catch (#Exception* T$1_) {", [etmp+1]))
   genRestoreFrameAfterException(p)
   # an unhandled exception happened!
   lineCg(p, cpsStmts, "T$1_ = std::current_exception();$n", [etmp])
@@ -1254,10 +1315,10 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
           let memberName = if p.module.compileToCpp: "m_type" else: "Sup.m_type"
           if optTinyRtti in p.config.globalOptions:
             let checkFor = $getObjDepth(typeNode.typ)
-            appcg(p.module, orExpr, "#isObjDisplayCheck(#nimBorrowCurrentException()->$1, $2, $3)", [memberName, checkFor, $genDisplayElem(MD5Digest(hashType(typeNode.typ, p.config)))])
+            appcg(p.module, orExpr, "#isObjDisplayCheck($1->$2, $3, $4)", [borrowCurrentException(p), memberName, checkFor, $genDisplayElem(MD5Digest(hashType(typeNode.typ, p.config)))])
           else:
             let checkFor = genTypeInfoV1(p.module, typeNode.typ, typeNode.info)
-            appcg(p.module, orExpr, "#isObj(#nimBorrowCurrentException()->$1, $2)", [memberName, checkFor])
+            appcg(p.module, orExpr, "#isObj($1->$2, $3)", [borrowCurrentException(p), memberName, checkFor])
 
       if orExpr.len != 0:
         if not hasIf:
@@ -1283,7 +1344,7 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
       p.s(cpsStmts).add("throw;\n")
   if hasIf:
     finishIfStmt(p.s(cpsStmts), ifStmt)
-  linefmt(p, cpsStmts, "}$n", [])
+  p.s(cpsStmts).addLineEndDedent("}")
 
   # Second pass: handle C++ based exceptions:
   template genExceptBranchBody(body: PNode) {.dirty.} =
@@ -1303,10 +1364,10 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
       if it.len == 1:
         # general except section:
         startBlockWith(p):
-          p.s(cpsStmts).add("catch (...) {\n")
+          p.s(cpsStmts).addLineEndIndent("catch (...) {")
         genExceptBranchBody(it.firstSon)
         endBlockWith(p):
-          p.s(cpsStmts).add("}\n")
+          p.s(cpsStmts).addLineEndDedent("}")
         catchAllPresent = true
       else:
         for label in sonsButLast(it):
@@ -1319,28 +1380,35 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
               backendEnsureMutable exvar.sym
               fillLoc(exvar.sym.locImpl, locTemp, exvar, OnStack)
               startBlockWith(p):
-                lineCg(p, cpsStmts, "catch ($1& $2) {$n", [getTypeDesc(p.module, typeNode.typ), rdLoc(exvar.sym.loc)])
+                p.s(cpsStmts).addLineEndIndent(ropecg(p.module, "catch ($1& $2) {", [getTypeDesc(p.module, typeNode.typ), rdLoc(exvar.sym.loc)]))
               genExceptBranchBody(it.lastSon)  # exception handler body will duplicated for every type
               endBlockWith(p):
-                p.s(cpsStmts).add("}\n")
+                p.s(cpsStmts).addLineEndDedent("}")
           elif isImportedException(typeNode.typ, p.config):
             startBlockWith(p):
-              lineCg(p, cpsStmts, "catch ($1&) {$n", [getTypeDesc(p.module, label.typ)])
+              p.s(cpsStmts).addLineEndIndent(ropecg(p.module, "catch ($1&) {", [getTypeDesc(p.module, label.typ)]))
             genExceptBranchBody(it.lastSon)  # exception handler body will duplicated for every type
             endBlockWith(p):
-              p.s(cpsStmts).add("}\n")
+              p.s(cpsStmts).addLineEndDedent("}")
 
   excl p.flags, noSafePoints
   discard pop(p.nestedTryStmts)
   # general finally block:
-  if t.hasSons and t.lastSon.kind == nkFinally:
+  if fin != nil:
     if not catchAllPresent:
       startBlockWith(p):
-        p.s(cpsStmts).add("catch (...) {\n")
+        p.s(cpsStmts).addLineEndIndent("catch (...) {")
       genRestoreFrameAfterException(p)
       linefmt(p, cpsStmts, "T$1_ = std::current_exception();$n", [etmp])
       endBlockWith(p):
-        p.s(cpsStmts).add("}\n")
+        p.s(cpsStmts).addLineEndDedent("}")
+
+    # close the wrapper opened above:
+    p.s(cpsStmts).addDedent("}")
+    p.s(cpsStmts).addLineEndIndent(" catch (...) {")
+    genRestoreFrameAfterException(p)
+    linefmt(p, cpsStmts, "T$1_ = std::current_exception();$n", [etmp])
+    p.s(cpsStmts).addLineEndDedent("}")
 
     var scope: ScopeBuilder
     startSimpleBlock(p, scope)
@@ -1366,20 +1434,32 @@ proc bodyCanRaise(p: BProc; n: PNode): bool =
     for it in sons(n):
       if bodyCanRaise(p, it): return true
 
+proc hasExceptBranch(n: PNode): bool =
+  case n.kind
+  of nkExceptBranch:
+    result = true
+  of nkTypeSection, nkProcDef, nkConverterDef, nkMethodDef, nkIteratorDef,
+      nkMacroDef, nkTemplateDef, nkLambda, nkDo, nkFuncDef:
+    result = false
+  else:
+    result = false
+    for it in sons(n):
+      if hasExceptBranch(it): return true
+
 proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
   inc p.labels
   let lab = p.labels
   let hasExcept = t.secondSon.kind == nkExceptBranch
   if hasExcept: inc p.withinTryWithExcept
-  p.nestedTryStmts.add((fin, false, t.kind == nkHiddenTryStmt, Natural lab))
+  p.nestedTryStmts.add((fin, false, hasExcept, Natural lab))
 
   p.flags.incl nimErrorFlagAccessed
 
   if not isEmptyType(t.typ) and d.k == locNone:
     d = getTemp(p, t.typ)
 
-  expr(p, t.firstSon, d)
+  genTryBody(p, t, d)
 
   var ifStmt = default(IfBuilder)
   var scope = default(ScopeBuilder)
@@ -1427,7 +1507,7 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
       var orExpr: Snippet = ""
       for label in sonsButLast(exceptBranch):
         assert(label.kind == nkType)
-        var excVal = cCall(cgsymValue(p.module, "nimBorrowCurrentException"))
+        let excVal = borrowCurrentException(p)
         let member =
           if p.module.compileToCpp:
             derefField(excVal, "m_type")
@@ -1479,9 +1559,12 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
     let finallyBranch = son(t, i)
     var finallyScope: ScopeBuilder
     startSimpleBlock(p, finallyScope)
-    if not bodyCanRaise(p, finallyBranch.firstSon):
+    if not bodyCanRaise(p, finallyBranch.firstSon) and
+        not hasExceptBranch(finallyBranch.firstSon):
       # this is an important optimization; most destroy blocks are detected not to raise an
-      # exception and so we help the C optimizer by not mutating nimErr_ pointlessly:
+      # exception and so we help the C optimizer by not mutating nimErr_ pointlessly.
+      # An 'except' branch tests nimErr_ even when its 'try' body cannot raise, so it
+      # would catch the exception that passes through this 'finally':
       genStmts(p, finallyBranch.firstSon)
     else:
       # pretend we did handle the error for the safe execution of the 'finally' section:
@@ -1498,7 +1581,7 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
       p.s(cpsStmts).addAssignment(cDeref("nimErr_"), "oldNimErrFin" & $lab & "_")
     endSimpleBlock(p, finallyScope)
   raiseExit(p)
-  if hasExcept: inc p.withinTryWithExcept
+  if hasExcept: dec p.withinTryWithExcept
 
 proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
   # code to generate:
@@ -1538,7 +1621,6 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
   else:
     p.flags.incl noSafePoints
   genLineDir(p, t)
-  cgsym(p.module, "Exception")
   var safePoint: Rope = ""
   var nonQuirkyIf = default(IfBuilder)
   if not quirkyExceptions:
@@ -1580,8 +1662,8 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
     initElifBranch(p.s(cpsStmts), nonQuirkyIf, removeSinglePar(
       cOp(Equal, dotField(safePoint, "status"), cIntValue(0))))
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, quirkyExceptions, t.kind == nkHiddenTryStmt, 0.Natural))
-  expr(p, t.firstSon, d)
+  p.nestedTryStmts.add((fin, quirkyExceptions, hasExceptBranches(t), 0.Natural))
+  genTryBody(p, t, d)
   var quirkyIf = default(IfBuilder)
   var quirkyScope = default(ScopeBuilder)
   var isScope = false
@@ -1630,7 +1712,7 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
       var orExpr: Snippet = ""
       for label in sonsButLast(exceptBranch):
         assert(label.kind == nkType)
-        var excVal = cCall(cgsymValue(p.module, "nimBorrowCurrentException"))
+        let excVal = borrowCurrentException(p)
         let member =
           if p.module.compileToCpp:
             derefField(excVal, "m_type")
@@ -1719,6 +1801,10 @@ proc genAsmOrEmitStmt(p: BProc, t: PNode, isAsmStmt=false; result: var Rope) =
         res.add($rdLoc(a))
       elif sym.kind == skType:
         res.add($getTypeDesc(p.module, sym.typ))
+      elif sym.typ != nil and sym.typ.kind == tyStatic and sym.typ.n != nil:
+        # a `static` parameter does not exist at runtime, emit its value (#4165)
+        var a: TLoc = initLocExpr(p, sym.typ.n)
+        res.add($rdLoc(a))
       else:
         discard getTypeDesc(p.module, skipTypes(sym.typ, abstractPtrs))
         fillBackendName(p.module, sym)
@@ -1774,8 +1860,11 @@ proc genAsmStmt(p: BProc, t: PNode) =
   if p.prc == nil:
     # top level asm statement?
     p.module.s[cfsProcHeaders].add runtimeFormat(CC[p.config.cCompiler].asmStmtFrmt, [s])
+  elif hasGnuAsm in CC[p.config.cCompiler].props:
+    # `asm` inside a proc is meant to run where it stands; `volatile` keeps
+    # the C compiler from merging, hoisting or dropping it (bug #26649)
+    p.s(cpsStmts).add runtimeFormat("__asm__ __volatile__($1);$n", [s])
   else:
-    addIndent p, p.s(cpsStmts)
     p.s(cpsStmts).add runtimeFormat(CC[p.config.cCompiler].asmStmtFrmt, [s])
 
 proc determineSection(n: PNode): TCFileSection =
@@ -1792,6 +1881,7 @@ proc genEmit(p: BProc, t: PNode) =
   if p.prc == nil:
     # top level emit pragma?
     let section = determineSection(t.secondSon)
+    p.module.hasTopLevelEmit = true
     genCLineDir(p.module.s[section], t.info, p.config)
     p.module.s[section].add(s)
   else:
@@ -1813,7 +1903,10 @@ proc genDiscriminantCheck(p: BProc, a, tmp: TLoc, objtype: PType,
                           field: PSym) =
   var t = skipTypes(objtype, abstractVar)
   assert t.kind == tyObject
-  discard genTypeInfoV1(p.module, t, a.lode.info)
+  let ti = genTypeInfoV1(p.module, t, a.lode.info)
+  if p.config.cmd == cmdNifC:
+    # the discriminator table below is filled by the type info's init
+    p.s(cpsStmts).add(cnifUsesOf(ti))
   if not containsOrIncl(p.module.declaredThings, field.id):
     p.module.s[cfsVars].addDeclWithVisibility(Extern):
       discriminatorTableDecl(p.module, t, field, p.module.s[cfsVars])
@@ -1875,6 +1968,14 @@ proc genAsgn(p: BProc, e: PNode, fastAsgn: bool) =
 proc genStmts(p: BProc, t: PNode) =
   var a: TLoc = default(TLoc)
 
+  if t.kind == nkSym and t.sym.kind in routineKinds and
+      t.sym.skipGenericOwner.kind != skModule:
+    # IC serializes the definition of an inner routine as a bare `nkSym`
+    # statement. Like the `nkProcDef` case of `expr` (#411), do not generate it
+    # here: lambda lifting leaves an unused inner routine untransformed, so its
+    # body can still name locals that now live in a closure environment (#26742).
+    # A used inner routine is generated at its use site instead.
+    return
   let isPush = p.config.hasHint(hintExtendedContext)
   if isPush: pushInfoContext(p.config, t.info)
   expr(p, t, a)
