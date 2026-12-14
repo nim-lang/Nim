@@ -41,6 +41,12 @@ when defined(windows) and not weirdTarget:
   template getCommandLine*(): untyped = getCommandLineW()
 
 
+func closes(c: string; i: int): bool =
+  ## Whether the quote at `c[i]` has its closing quote later on.
+  var j = i + 1
+  while j < c.len and c[j] != c[i]: inc j
+  result = j < c.len
+
 proc parseCmdLine*(c: string): seq[string] {.
   noSideEffect, rtl, extern: "nos$1".} =
   ## Splits a `command line`:idx: into several components.
@@ -125,20 +131,18 @@ proc parseCmdLine*(c: string): seq[string] {.
           a.add(c[i])
           inc(i)
     else:
-      case c[i]
-      of '\'', '\"':
-        var delim = c[i]
-        inc(i) # skip ' or "
-        while i < c.len and c[i] != delim:
-          add a, c[i]
-          inc(i)
-        if i < c.len: inc(i)
-      else:
-        # Every other character, control characters included, belongs to
-        # the argument; stopping at them would not make progress.
-        while i < c.len and c[i] notin Delims:
-          add(a, c[i])
-          inc(i)
+      # Quoted and unquoted pieces next to each other form one word. Inside
+      # a word, a quote without a closing quote is an ordinary character.
+      let start = i
+      var delim = '\0'
+      while i < c.len and (delim != '\0' or c[i] notin Delims):
+        if delim != '\0':
+          if c[i] == delim: delim = '\0'
+          else: add a, c[i]
+        elif c[i] in {'\'', '\"'} and (i == start or closes(c, i)):
+          delim = c[i]
+        else: add a, c[i]
+        inc(i)
     add(result, move a)
 
 when defined(nimdoc):
