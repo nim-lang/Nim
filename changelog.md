@@ -90,6 +90,13 @@ parameter and result types, not just their source-level shape. Use
   Before, the routine read freed memory once the scope had ended. Other
   variables of the scope are destroyed with the scope as before.
 
+- On Linux 5.3 and later, `registerProcess` in `std/selectors` (and with it
+  `addProcess` in `std/asyncdispatch`) waits for the process with a pidfd
+  instead of a signalfd for `SIGCHLD`. It now reports a child that ended
+  before it was registered, which before was never reported, and a process
+  that is not a child. It raises `IOSelectorsException` for a pid that does
+  not exist, as on the BSDs and macOS. Older kernels use the signalfd as
+  before.
 - A `--cc:` switch given on the command line is now visible while the
   `nim.cfg`/`config.nims` configuration files are evaluated: a config file's
   `cc` setting no longer clobbers it first, so `@if clang:`/`@if gcc:` blocks
