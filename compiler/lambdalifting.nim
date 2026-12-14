@@ -961,8 +961,11 @@ proc liftIterToProc*(g: ModuleGraph; fn: PSym; body: PNode; ptrType: PType;
   fn.transitionRoutineSymKind(oldKind)
   fn.typ.callConv = oldCC
 
-proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode; tooEarly: var bool;
+proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode;
+                  tooEarly, lifted: var bool;
                   idgen: IdGenerator; flags: TransformFlags): PNode =
+  ## Sets `lifted` if there was something to lift. This can only be done once
+  ## per routine: it changes `body` and the inner routines for good.
   let isCompileTime = sfCompileTime in fn.flags or fn.kind == skMacro
 
   if body.kind == nkEmpty or (jsNoLambdaLifting in g.config.legacyFeatures and
@@ -982,6 +985,7 @@ proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode; tooEarly: var bool;
       addClosureParam(d, fn, body.info)
       d.somethingToDo = true
     if d.somethingToDo:
+      lifted = true
       var c = initLiftingPass(fn)
       result = liftCapturedVars(body, fn, d, c)
       # echo renderTree(result, {renderIds})
