@@ -1659,15 +1659,14 @@ proc writeNode(w: var Writer; dest: var IcBuilder; n: PNode; forAst = false) =
               writeNode(w, dest, ast[i], forAst)
         dec w.inProc
     of nkLambda, nkDo:
-      # Lambdas are expressions, always write full structure
+      # Lambdas are expressions, always write full structure.
+      # The `n` may be a copy with its own header, e.g. effect tracking
+      # (`sempass2.throws`) records a copy of the lambda whose `typ`
+      # is the raised/tag type; #26927.
       inc w.inProc
-      var ast = n
-      if n[namePos].kind == nkSym:
-        ast = n[namePos].sym.astImpl
-        if ast == nil: ast = n
-      w.withNode dest, ast:
-        for i in 0 ..< ast.len:
-          writeNode(w, dest, ast[i], forAst)
+      w.withNode dest, n:
+        for i in 0 ..< n.len:
+          writeNode(w, dest, n[i], forAst)
       dec w.inProc
     of nkImportStmt:
       if w.inProc > 0 or w.inReplayAction > 0:
@@ -3308,6 +3307,7 @@ proc loadSymFromCursor(c: var DecodeContext; s: PSym; n: var Cursor; thisModule:
                        localSyms: var Table[string, PSym]) =
   ## Loads a symbol definition. The cursor must be positioned AT the opening
   ## `(sd` TagLit; `into` consumes the whole sdef including its closing `)`.
+  s.infoImpl = c.infos.oldLineInfo(n.info, cursorPool(n))
   n.into:
     expect n, SymbolDef
     # ignore the symbol's name, we have already used it to create this PSym instance!
@@ -3448,7 +3448,6 @@ proc loadSym*(c: var DecodeContext; s: PSym) =
   extractLocalSymsFromTree(c, scanCursor, c.mods[symsModule].suffix, localSyms)
 
   # Now parse the symbol definition with all local symbols pre-registered
-  s.infoImpl = c.infos.oldLineInfo(n.info, cursorPool(n))
   # The `##` doc comment (if any) rides as a NIF comment on the sym def token;
   # capture it before advancing, then restore it onto the loaded AST so that
   # suggest's `extractDocComment` (findDocComment on `s.ast`) finds it.

@@ -483,7 +483,7 @@ proc getDaysInMonth*(month: Month, year: int): int =
 
 proc assertValidDate(monthday: MonthdayRange, month: Month, year: int)
     {.inline.} =
-  assert monthday <= getDaysInMonth(month, year),
+  doAssert monthday <= getDaysInMonth(month, year),
     $year & "-" & intToStr(ord(month), 2) & "-" & $monthday &
       " is not a valid date"
 
@@ -1054,7 +1054,7 @@ proc low*(typ: typedesc[Time]): Time =
 #
 
 template assertDateTimeInitialized(dt: DateTime) =
-  assert dt.monthdayZero != 0, "Uninitialized datetime"
+  doAssert dt.monthdayZero != 0, "Uninitialized datetime"
 
 proc nanosecond*(dt: DateTime): NanosecondRange {.inline.} =
   ## The number of nanoseconds after the second,
@@ -2456,8 +2456,13 @@ proc between*(startDt, endDt: DateTime): TimeInterval =
   ## `TimeInterval`. The following guarantees about the result is given:
   ##
   ## - All fields will have the same sign.
-  ## - If `startDt.timezone == endDt.timezone`, it is guaranteed that
-  ##   `startDt + between(startDt, endDt) == endDt`.
+  ## - If `startDt.timezone == endDt.timezone` and `startDt <= endDt`, it is
+  ##   guaranteed that `startDt + between(startDt, endDt) == endDt`.
+  ## - `between(startDt, endDt) == -between(endDt, startDt)`. When
+  ##   `startDt > endDt`, the difference is counted from the earlier `endDt`,
+  ##   so `startDt + between(startDt, endDt)` can differ from `endDt`
+  ##   (for example `between(2016-03-01, 2015-03-25)` is
+  ##   `-11 months and -5 days`, and 2016-03-01 plus that is 2015-03-27).
   ## - If `startDt.timezone != endDt.timezone`, then the result will be
   ##   equivalent to `between(startDt.utc, endDt.utc)`.
   runnableExamples:

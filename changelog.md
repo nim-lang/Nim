@@ -34,6 +34,10 @@ rounding guarantees (via the
 - With `-d:nimPreviewCheckedFlush`, the `flushFile` function in the `std/syncio`
   module raises an IO exception when the buffered data cannot be written.
 
+- On the JS backend, `json.parseJson` raises `JsonParsingError` for input that is
+  not JSON, as on the other backends. It used to let the `SyntaxError` of
+  `JSON.parse` escape, which `except JsSyntaxError` caught.
+
 - Unknown warnings and hints now gives warnings `warnUnknownNotes` instead of
 errors.
 
@@ -93,6 +97,13 @@ parameter and result types, not just their source-level shape. Use
   that is not a child. It raises `IOSelectorsException` for a pid that does
   not exist, as on the BSDs and macOS. Older kernels use the signalfd as
   before.
+- A `--cc:` switch given on the command line is now visible while the
+  `nim.cfg`/`config.nims` configuration files are evaluated: a config file's
+  `cc` setting no longer clobbers it first, so `@if clang:`/`@if gcc:` blocks
+  and NimScript's `defined(clang)`/`defined(gcc)` see the compiler chosen on
+  the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
+  during config-file evaluation even when `--cc:` was passed (bug #26943).
+
 
 ## Standard library additions and changes
 
@@ -203,6 +214,13 @@ parameter and result types, not just their source-level shape. Use
   (e.g. ``[^\n]``) raise `EInvalidPeg` instead of `IndexDefect`. An empty
   capture `{}` with no previous capture is now a no-op instead of
   underflowing the matcher's capture array.
+- `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
+  past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
+  `IndexDefect`.
+- The checks of preconditions on the caller's arguments in `std/times` (the `DateTime`
+  getters and the calendar helpers that take a day, month and year), `std/xmltree` (the node kind of
+  `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
+  `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
 
 ## Language changes
 
@@ -294,6 +312,9 @@ parameter and result types, not just their source-level shape. Use
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
   reload now stops the program with a message naming the global.
+
+- Hot code reloading does the same for a `{.threadvar.}` whose type changed:
+  the slot kept for a thread was read with the new layout.
 
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.

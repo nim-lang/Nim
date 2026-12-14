@@ -41,9 +41,8 @@ lresult = @[123]
 tmpTupleAsgn = ((let blitTmp = lresult; blitTmp), ";")
 lvalue = tmpTupleAsgn[0]
 lnext = tmpTupleAsgn[1]
-`=sink`(result.value, move lvalue)
+`=sink`(result.value, lvalue)
 `=destroy`(lnext)
-`=destroy_1`(lvalue)
 -- end of expandArc ------------------------
 --expandArc: tt
 

@@ -713,9 +713,11 @@ proc externalFileChanged(conf: ConfigRef; cfile: Cfile): bool =
   let currentHash = footprint(conf, cfile)
   var f: File = default(File)
   if open(f, hashFile.string, fmRead):
-    let oldHash = parseSecureHash(f.readLine())
+    # an interrupted build can leave the file empty or truncated (bug #23364):
+    # anything but the current hash just means "changed"
+    var oldHash = ""
+    result = not f.readLine(oldHash) or oldHash != $currentHash
     close(f)
-    result = oldHash != currentHash
   else:
     result = true
   if result:
@@ -1300,18 +1302,18 @@ proc runJsonBuildInstructions*(conf: ConfigRef; jsonFile: AbsoluteFile) =
     writeBuildState(conf, bcache)
 
 proc spawnCodegenSubprocess*(conf: ConfigRef) =
-  ## Spawns a separate nim process with --compileOnly to perform
+  ## Spawns a separate nim process with --codegenChild to perform
   ## Nim-to-C code generation, then runs the C compile/link steps from the
   ## generated JSON build instructions. This reclaims the Nim compiler's memory
   ## before proceeding with C compilation.
 
   # The subprocess args consist of the existing args and options up to the
-  # project file with `--compileOnly` injected first - anything after the project
+  # project file with `--codegenChild` injected first - anything after the project
   # file is meant for running the project (`-r`) so we should have exactly two
   # non-option arguments.
   # We also disable the conf hint since it would otherwise show twice as the
   # config files get parsed by both processes.
-  var subArgs = @["--compileOnly", "--hint[Conf]:off"]
+  var subArgs = @["--codegenChild", "--hint[Conf]:off"]
   var projectFileAdded = false
   var commandAdded = false
   for a in os.commandLineParams():

@@ -533,7 +533,10 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
       elif op.kind in {nkPar, nkTupleConstr} and targetType.kind == tyTuple:
         op = fitNode(c, targetType, op, result.info)
     of convNotNeedeed:
-      if efNoSem2Check notin flags:
+      # `opExpected != nil` means the operand is a sum type constructor that
+      # was resolved using the conversion's own target type, so the type
+      # equality was produced by the conversion and it is not pointless:
+      if efNoSem2Check notin flags and opExpected == nil:
         message(c.config, n.info, hintConvFromXtoItselfNotNeeded, result.typ.typeToString)
     of convNotLegal:
       result = fitNode(c, result.typ, result[1], result.info)
@@ -1067,6 +1070,10 @@ proc semStaticExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   if result.isNil:
     localError(c.config, n.info, errCannotInterpretNodeX % renderTree(n))
     result = c.graph.emptyNode
+  elif c.config.errorCounter != oldErrorCount:
+    # the evaluation failed (e.g. an unhandled exception inside `compiles`):
+    # the VM returns an untyped empty node then
+    result = errorNode(c, n)
   else:
     var producedClosure = false
     result = fixupTypeAfterEval(c, result, a, producedClosure)
@@ -2580,6 +2587,15 @@ proc semQuoteAst(c: PContext, n: PNode): PNode =
      newTreeI(nkCall, n.info, quotes))
   result = semExpandToAst(c, result)
 
+proc clearCompilesInstantiationCache(c: PContext) =
+  for instPair in c.generics.items:
+    let symInsts = addr c.graph.procInstCache[instPair.genericSym.itemId]
+    for i, symInst in symInsts[]:
+      if symInst == instPair.inst:
+        assert symInst.compilesId == c.compilesContextId
+        delete(symInsts[], i)
+        break
+
 proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   # watch out, hacks ahead:
   when defined(nimsuggest):
@@ -2601,6 +2617,7 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   openScope(c)
   let oldOwnerLen = c.graph.owners.len
   let oldGenerics = c.generics
+  #let oldCache = c.graph.procInstCache
   let oldErrorOutputs = c.config.m.errorOutputs
   if efExplain notin flags: c.config.m.errorOutputs = {}
   let oldContextLen = msgs.getInfoContextLen(c.config)
@@ -2620,8 +2637,10 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   except ERecoverableError:
     result = nil
   # undo symbol table changes (as far as it's possible):
+  clearCompilesInstantiationCache(c)
   c.compilesContextId = oldCompilesId
   c.generics = oldGenerics
+  #c.graph.procInstCache = oldCache
   c.inGenericContext = oldInGenericContext
   c.inUnrolledContext = oldInUnrolledContext
   c.inGenericInst = oldInGenericInst
@@ -2690,6 +2709,7 @@ proc semSizeof(c: PContext, n: PNode): PNode =
     #restoreOldStyleType(n[1])
   n.typ = getSysType(c.graph, n.info, tyInt)
   result = foldSizeOf(c.config, n, n)
+  if result == n: checkSizeOfType(c, n)
 
 proc semMagic(c: PContext, n: PNode, s: PSym, flags: TExprFlags; expectedType: PType = nil): PNode =
   # this is a hotspot in the compiler!
@@ -2873,7 +2893,13 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
       checkSonsLen(it, 2, c.config)
       if whenNimvm:
         if semCheck:
+          # The nimvm branch only exists for VM compilation, its declarations
+          # must not be visible to code compiled for both targets. The else
+          # branch (if any) keeps sharing the enclosing scope like a regular
+          # `when` statement does.
+          openScope(c)
           it[1] = semNimvmBranch(c, it[1], flags)
+          closeScope(c)
           typ = commonType(c, typ, it[1].typ)
         result = n # when nimvm is not elimited until codegen
       elif c.inGenericContext > 0:
