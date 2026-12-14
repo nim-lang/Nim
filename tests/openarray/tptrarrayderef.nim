@@ -6,6 +6,8 @@ OK
 '''
 """
 
+import std/typetraits
+
 var
   arr = [1,2,3]
   arrp = addr(arr)
@@ -35,6 +37,21 @@ ra[0] = 11
 ra[1] = 12
 ra[2] = 13
 f(ra[], raa)
+
+block: # bug #26982
+  type Bloom = distinct array[256, byte]
+
+  proc observe(a: openArray[byte]) =
+    doAssert a.len == 256
+    for i in 0..<a.len:
+      doAssert a[i] == byte(i)
+
+  var b: Bloom
+  for i in 0..<256:
+    distinctBase(b)[i] = byte(i)
+
+  var p = addr b
+  observe(distinctBase(p[]))
 
 #bug #2240b
 proc fillBuffer(buf: var openArray[char]) =
