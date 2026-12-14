@@ -34,6 +34,10 @@ rounding guarantees (via the
 - With `-d:nimPreviewCheckedFlush`, the `flushFile` function in the `std/syncio`
   module raises an IO exception when the buffered data cannot be written.
 
+- On the JS backend, `json.parseJson` raises `JsonParsingError` for input that is
+  not JSON, as on the other backends. It used to let the `SyntaxError` of
+  `JSON.parse` escape, which `except JsSyntaxError` caught.
+
 - Unknown warnings and hints now gives warnings `warnUnknownNotes` instead of
 errors.
 
@@ -98,6 +102,19 @@ parameter and result types, not just their source-level shape. Use
   `proc p(x: var Parent)` called with `Parent(child)` could store a parent object
   into the variable of a `Child` and make later reads of its fields unsafe. Object
   (not reference) conversions are unchanged.
+- On Linux 5.3 and later, `registerProcess` in `std/selectors` (and with it
+  `addProcess` in `std/asyncdispatch`) waits for the process with a pidfd
+  instead of a signalfd for `SIGCHLD`. It now reports a child that ended
+  before it was registered, which before was never reported, and a process
+  that is not a child. It raises `IOSelectorsException` for a pid that does
+  not exist, as on the BSDs and macOS. Older kernels use the signalfd as
+  before.
+- A `--cc:` switch given on the command line is now visible while the
+  `nim.cfg`/`config.nims` configuration files are evaluated: a config file's
+  `cc` setting no longer clobbers it first, so `@if clang:`/`@if gcc:` blocks
+  and NimScript's `defined(clang)`/`defined(gcc)` see the compiler chosen on
+  the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
+  during config-file evaluation even when `--cc:` was passed (bug #26943).
 
 
 ## Standard library additions and changes
@@ -198,6 +215,9 @@ parameter and result types, not just their source-level shape. Use
 - `std/uri`: The `?` operator now appends query parameters to an existing query
   string instead of replacing it. Fixes [#19782](https://github.com/nim-lang/Nim/issues/19782).
 - `std/jsonutils`: `fromJson` now throws an exception when converting to `array`/`seq` if the JSON isn't an array instead of silently failing
+- `std/jsonutils`: `fromJson` for `HashSet`, `OrderedSet`, `Table` and `OrderedTable` now raises
+  `ValueError` (via `checkJson`) when the JSON has the wrong kind, instead of an `AssertionDefect`
+  (or, with `-d:danger`, silently accepting it). Fixes [#26958](https://github.com/nim-lang/Nim/issues/26958).
 - `std/strutils`: `rsplit` with a string separator that can overlap itself
   (e.g. `".."`, `"aa"`) no longer matches bytes already consumed by the
   separator to its right, so `"a...b".rsplit("..")` is `@["a.", "b"]` instead of
@@ -212,6 +232,10 @@ parameter and result types, not just their source-level shape. Use
 - `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
   past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
   `IndexDefect`.
+- The checks of preconditions on the caller's arguments in `std/times` (the `DateTime`
+  getters and the calendar helpers that take a day, month and year), `std/xmltree` (the node kind of
+  `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
+  `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
 
 ## Language changes
 
@@ -336,6 +360,11 @@ parameter and result types, not just their source-level shape. Use
   and the methods of another module, which made the program fail to link or
   to dispatch before; `std/logging` works with it now. A thread-local
   variable keeps its value, for each thread, when its module is reloaded.
+
+- A new warning, `UnreachableExcept`, reports an `except` branch for a type
+  whose base type an earlier branch of the same `try` already catches: such a
+  branch never runs. A subtype listed next to its base type in one branch
+  (`except ValueError, KeyError:`) is not reported, since the branch runs.
 
 - A new parser warning, `NotCmp`, reports `not` as the left operand of a
   comparison: `not a == b` is `(not a) == b`, which for an integer `a`

@@ -7,7 +7,8 @@ obj = (inner: (kind: Just, id: 7))
 2
 (a: "a", b: "b", c: "")
 caught
-(a: "a", b: "b", c: "")'''
+(a: "a", b: "b", c: "")
+a + b'''
 """
 
 # bug #6960
@@ -183,3 +184,47 @@ except:
 echo xgg
 # once NVRO is sorted out, xgg.c == "3"
 doAssert xgg.c == "", "this assert will fail"
+
+# bug #19833: with refc, the C generated for the nkExpression branch below
+# used an undeclared temporary, so the C compiler failed
+
+import std/strformat
+
+block:
+  type
+    NodeKind = enum
+      nkBinary,
+      nkVariable,
+      nkExpression
+    CompiledNode = ref CompileNodeObj
+    CompileNodeObj = object
+      case kind: NodeKind
+      of nkExpression:
+        node: CompiledNode
+      of nkBinary:
+        op: string
+        lhs: CompiledNode
+        rhs: CompiledNode
+      of nkVariable:
+        root: string
+        subscripts: seq[string]
+        lag: int
+
+  proc append(s: var string, s2: string): var string {.discardable.} =
+    s.add(s2)
+    return s
+
+  proc tmpl(s: var string, n: CompiledNode): var string {.discardable.} =
+    case n.kind
+    of nkBinary: s.tmpl(n.lhs).append(&" {n.op} ").tmpl(n.rhs)
+    of nkExpression: s.tmpl(n.node)
+    of nkVariable:
+      s.append(n.root)
+      if n.lag < 0: s.append(&"({$n.lag})")
+    return s
+
+  var n = CompiledNode(kind: nkBinary, op: "+",
+    lhs: CompiledNode(kind: nkVariable, root: "a"),
+    rhs: CompiledNode(kind: nkVariable, root: "b"))
+  var s: string
+  echo s.tmpl(n)

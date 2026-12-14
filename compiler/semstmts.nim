@@ -346,6 +346,8 @@ proc semIf(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil):
 
 proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   var check = initIntSet()
+  var caught: seq[PType] = @[] # the Nim exception types of the earlier except branches
+  var pending: seq[PType] = @[] # those of the branch being checked
   template semExceptBranchType(typeNode: PNode): bool =
     # returns true if exception type is imported type
     let typ = semTypeNode(c, typeNode, nil).toObject()
@@ -359,6 +361,15 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
     if containsOrIncl(check, typ.id):
       localError(c.config, typeNode.info, errExceptionAlreadyHandled)
+    elif not isImported and typ.kind == tyObject:
+      # a branch never runs for a subtype of a type an earlier branch catches (#26812)
+      for prev in caught:
+        if inheritanceDiff(typ, prev) < 0:
+          message(c.config, typeNode.info, warnUnreachableExcept,
+            "'" & typeToString(typ) & "' is a subtype of '" &
+            typeToString(prev) & "', which an earlier branch catches")
+          break
+      pending.add typ
     typeNode = newNodeIT(nkType, typeNode.info, typ)
     isImported
 
@@ -377,6 +388,8 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
   for i in 1..last:
     let a = n[i]
+    caught.add pending
+    pending.setLen(0)
     checkMinSonsLen(a, 1, c.config)
     openScope(c)
     if a.kind == nkExceptBranch:

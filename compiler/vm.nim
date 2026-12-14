@@ -532,7 +532,9 @@ proc setExceptionName(c: PCtx; e: Address) =
   if canWrite(c.mem, e +! off, 8):
     st[Address](e +! off, p)
 
-proc bailOut(c: PCtx; tos: PStackFrame) =
+template bailOut(c: PCtx; tos: PStackFrame) =
+  # leaves `rawExecute` (via `stackTrace`): the `finally` sections already ran
+  # while unwinding, running on would run them again (bug #26865)
   stackTrace(c, tos, c.exceptionInstr, "unhandled exception: " &
              currentExceptionMsg(c, c.currentExceptionA) &
              " [" & exceptionName(c, c.currentExceptionA) & "]")
@@ -1665,8 +1667,7 @@ proc rawExecute(c: PCtx, start: int, tos: PStackFrame): Address =
         if tos != frame:
           switchFrame(frame)
       of ExceptionGotoUnhandled:
-        # Nobody handled this exception, error out. (With `nim check`
-        # execution continues after the `raise`, like it always did.)
+        # Nobody handled this exception, error out.
         bailOut(c, tos)
     of opcTypeLit:
       setNode(ra, newNodeIT(nkType, c.debug[pc], getType(c.mem, instr.regBx - wordExcess)))
