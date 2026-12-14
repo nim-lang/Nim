@@ -324,10 +324,15 @@ proc testCompileOptionArg*(conf: ConfigRef; switch, arg: string, info: TLineInfo
     result = false
     invalidCmdLineOption(conf, passCmd1, switch, info)
 
-proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool =
+proc compileOptionValue*(conf: ConfigRef; switch: string; known: var bool): bool =
+  ## The value `compileOption(switch)` has in `conf`, without diagnostics.
+  ## `known` is false for a name that is not a boolean compile option. Also used
+  ## by the IC dependency scanner to evaluate `when compileOption(...)` guards.
+  known = true
   case switch.normalize
   of "debuginfo": result = contains(conf.globalOptions, optCDebug)
   of "compileonly", "c": result = contains(conf.globalOptions, optCompileOnly)
+  of "mergeableccode": result = contains(conf.globalOptions, optMergeableCcode)
   of "nolinking": result = contains(conf.globalOptions, optNoLinking)
   of "nomain": result = contains(conf.globalOptions, optNoMain)
   of "forcebuild", "f": result = contains(conf.globalOptions, optForceFullMake)
@@ -349,9 +354,7 @@ proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool 
   of "fieldchecks": result = contains(conf.options, optFieldCheck)
   of "rangechecks": result = contains(conf.options, optRangeCheck)
   of "boundchecks": result = contains(conf.options, optBoundsCheck)
-  of "refchecks":
-    warningDeprecated(conf, info, "refchecks is deprecated!")
-    result = contains(conf.options, optRefCheck)
+  of "refchecks": result = contains(conf.options, optRefCheck)
   of "overflowchecks": result = contains(conf.options, optOverflowCheck)
   of "staticboundchecks": result = contains(conf.options, optStaticBoundsCheck)
   of "stylechecks": result = contains(conf.options, optStyleCheck)
@@ -364,56 +367,54 @@ proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool 
   of "threads": result = contains(conf.globalOptions, optThreads)
   of "tlsemulation": result = contains(conf.globalOptions, optTlsEmulation)
   of "implicitstatic": result = contains(conf.options, optImplicitStatic)
-  of "patterns", "trmacros":
-    if switch.normalize == "patterns": deprecatedAlias(switch, "trmacros")
-    result = contains(conf.options, optTrMacros)
+  of "patterns", "trmacros": result = contains(conf.options, optTrMacros)
   of "excessivestacktrace": result = contains(conf.globalOptions, optExcessiveStackTrace)
-  of "nilseqs", "nilchecks", "taintmode":
-    warningOptionNoop(switch)
-    result = false
+  of "nilseqs", "nilchecks", "taintmode": result = false
   of "panics": result = contains(conf.globalOptions, optPanics)
   of "jsbigint64": result = contains(conf.globalOptions, optJsBigInt64)
   of "mangle": result = contains(conf.globalOptions, optItaniumMangle)
   else:
     result = false
+    known = false
+
+proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool =
+  case switch.normalize
+  of "refchecks": warningDeprecated(conf, info, "refchecks is deprecated!")
+  of "patterns": deprecatedAlias(switch, "trmacros")
+  of "nilseqs", "nilchecks", "taintmode": warningOptionNoop(switch)
+  else: discard
+  var known = false
+  result = compileOptionValue(conf, switch, known)
+  if not known:
     invalidCmdLineOption(conf, passCmd1, switch, info)
 
 proc processPath(conf: ConfigRef; path: string, info: TLineInfo,
                  notRelativeToProj = false): AbsoluteDir =
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          elif notRelativeToProj:
-            getCurrentDir() / path
-          else:
-            conf.projectPath.string / path
+  let base = if notRelativeToProj: conf.getCurrentDir() else: conf.projectPath.string
   try:
-    result = AbsoluteDir pathSubs(conf, p, toFullPath(conf, info).splitFile().dir)
+    result = AbsoluteDir pathSubs(conf, path, toFullPath(conf, info).splitFile().dir, base)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 proc processCfgPath(conf: ConfigRef; path: string, info: TLineInfo): AbsoluteDir =
   let path = if path.len > 0 and path[0] == '"': strutils.unescape(path)
              else: path
   let basedir = toFullPath(conf, info).splitFile().dir
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          else:
-            basedir / path
   try:
-    result = AbsoluteDir pathSubs(conf, p, basedir)
+    result = AbsoluteDir pathSubs(conf, path, basedir, basedir)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 const
   errInvalidNumber = "$1 is not a valid number"
 
-proc makeAbsolute(s: string): AbsoluteFile =
+proc makeAbsolute(conf: ConfigRef; s: string): AbsoluteFile =
   if isAbsolute(s):
     AbsoluteFile pathnorm.normalizePath(s)
   else:
-    AbsoluteFile pathnorm.normalizePath(os.getCurrentDir() / s)
+    AbsoluteFile pathnorm.normalizePath(conf.getCurrentDir() / s)
 
 proc setTrackingInfo(conf: ConfigRef; dirty, file, line, column: string,
                      info: TLineInfo) =
@@ -425,13 +426,13 @@ proc setTrackingInfo(conf: ConfigRef; dirty, file, line, column: string,
   if parseUtils.parseInt(column, col) <= 0:
     localError(conf, info, errInvalidNumber % column)
 
-  let a = makeAbsolute(file)
+  let a = makeAbsolute(conf, file)
   if dirty == "":
     conf.m.trackPos = newLineInfo(conf, a, ln, col)
   else:
     let dirtyOriginalIdx = fileInfoIdx(conf, a)
     if dirtyOriginalIdx.int32 >= 0:
-      msgs.setDirtyFile(conf, dirtyOriginalIdx, makeAbsolute(dirty))
+      msgs.setDirtyFile(conf, dirtyOriginalIdx, makeAbsolute(conf, dirty))
     conf.m.trackPos = newLineInfo(dirtyOriginalIdx, ln, col)
 
 proc trackDirty(conf: ConfigRef; arg: string, info: TLineInfo) =
@@ -464,7 +465,7 @@ proc dynlibOverride(conf: ConfigRef; switch, arg: string, pass: TCmdLinePass, in
 
 template handleStdinOrCmdInput =
   conf.projectFull = conf.projectName.AbsoluteFile
-  conf.projectPath = AbsoluteDir getCurrentDir()
+  conf.projectPath = AbsoluteDir conf.getCurrentDir()
   if conf.outDir.isEmpty:
     conf.outDir = getNimcacheDir(conf)
 
@@ -596,23 +597,31 @@ proc unregisterArcOrc*(conf: ConfigRef) =
   excl conf.globalOptions, optSeqDestructors
   excl conf.globalOptions, optTinyRtti
 
+proc unregisterNonArcMms(conf: ConfigRef) =
+  undefSymbol(conf.symbols, "boehmgc")
+  undefSymbol(conf.symbols, "gcrefc")
+  undefSymbol(conf.symbols, "gcmarkandsweep")
+  undefSymbol(conf.symbols, "gchooks")
+  undefSymbol(conf.symbols, "gogc")
+  undefSymbol(conf.symbols, "nogc")
+  undefSymbol(conf.symbols, "gcregions")
+
 proc processMemoryManagementOption(switch, arg: string, pass: TCmdLinePass,
                 info: TLineInfo; conf: ConfigRef) =
   if conf.backend == backendJs: return # for: bug #16033
   expectArg(conf, switch, arg, pass, info)
   if pass in {passCmd2, passPP}:
+    unregisterArcOrc(conf)
+    unregisterNonArcMms(conf)
     case arg.normalize
     of "boehm":
-      unregisterArcOrc(conf)
       conf.selectedGC = gcBoehm
       defineSymbol(conf.symbols, "boehmgc")
       incl conf.globalOptions, optTlsEmulation # Boehm GC doesn't scan the real TLS
     of "refc":
-      unregisterArcOrc(conf)
       defineSymbol(conf.symbols, "gcrefc")
       conf.selectedGC = gcRefc
     of "markandsweep":
-      unregisterArcOrc(conf)
       conf.selectedGC = gcMarkAndSweep
       defineSymbol(conf.symbols, "gcmarkandsweep")
     of "destructors", "arc":
@@ -643,15 +652,12 @@ proc processMemoryManagementOption(switch, arg: string, pass: TCmdLinePass,
       if pass in {passCmd2, passPP}:
         defineSymbol(conf.symbols, "nimSeqsV2")
     of "go":
-      unregisterArcOrc(conf)
       conf.selectedGC = gcGo
       defineSymbol(conf.symbols, "gogc")
     of "none":
-      unregisterArcOrc(conf)
       conf.selectedGC = gcNone
       defineSymbol(conf.symbols, "nogc")
     of "stack", "regions":
-      unregisterArcOrc(conf)
       conf.selectedGC = gcRegions
       defineSymbol(conf.symbols, "gcregions")
     else: localError(conf, info, errNoneBoehmRefcExpectedButXFound % arg)
@@ -677,7 +683,7 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   # raw (often relative-to-config-dir) arguments here would misresolve.
   if pass == passPP and switch.normalize notin
       ["path", "p", "nimblepath", "lazypath", "excludepath",
-       "nonimblepath", "clearnimblepath", "nimcache"]:
+       "nonimblepath", "clearnimblepath", "nimcache", "import", "include"]:
     conf.icConfigSwitches.add (switch, arg)
   case switch.normalize
   of "eval":
@@ -977,10 +983,25 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     if pass in {passCmd2, passPP}:
       conf.icGroup.incl(canonicalizePath(conf, AbsoluteFile arg).string)
   of "icproject":
-    # `nim m`/`nim nifc` only: the ORIGINAL project file (see options.icProject)
+    # `nim m`/`nim nifc` only: the ORIGINAL project file (see options.icProject).
+    # Read it in passCmd1 as well so the child can restore the real project path
+    # before config replay and module parsing; its own source file may be a
+    # standard-library module whose `$projectpath` references must still resolve
+    # against the user's project (for example `system.nim`'s standalone
+    # `panicoverride` include).
     expectArg(conf, switch, arg, pass, info)
-    if pass in {passCmd2, passPP}:
+    if pass in {passCmd1, passCmd2, passPP}:
       conf.icProject = canonicalizePath(conf, AbsoluteFile arg).string
+  of "icsemdir", "icmainsemdir":
+    # IC children receive concrete semantic input directories; only the driver
+    # chooses configuration and entry-point subdirectories.
+    expectArg(conf, switch, arg, pass, info)
+    let dir = processPath(conf, arg, info, notRelativeToProj=true)
+    if switch.normalize == "icsemdir": conf.icSemDir = dir
+    else: conf.icMainSemDir = dir
+  of "icmainmodule":
+    expectArg(conf, switch, arg, pass, info)
+    if arg notin conf.icMainModules: conf.icMainModules.add arg
   of "icpreparsedconfig":
     # `nim m`/`nim nifc` only: path of the precompiled-config artifact (see
     # options.icPreparsedConfig). Read in `passCmd1`, before `loadConfigs`, so
@@ -1016,7 +1037,11 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
       if m.len == 0:
         localError(conf, info, "Cannot resolve filename: " & arg)
       else:
-        conf.implicitImports.add(if arg.startsWith(stdPrefix): arg else: m)
+        let resolved = if arg.startsWith(stdPrefix): arg else: m
+        conf.implicitImports.add resolved
+        # A config file's `--import` is relative to that file; record the
+        # resolved module so IC children replay it from any directory.
+        if pass == passPP: conf.icConfigSwitches.add (switch, resolved)
   of "include":
     expectArg(conf, switch, arg, pass, info)
     if pass in {passCmd2, passPP}:
@@ -1025,6 +1050,7 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
         localError(conf, info, "Cannot resolve filename: " & arg)
       else:
         conf.implicitIncludes.add m
+        if pass == passPP: conf.icConfigSwitches.add (switch, m)
   of "listcmd":
     processOnOffSwitchG(conf, {optListCmd}, arg, pass, info)
   of "asm":
@@ -1064,6 +1090,12 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     discard parseSaturatedNatural(arg, value)
     if value <= 0: localError(conf, info, "maxCallDepthVM must be a positive integer greater than zero")
     conf.maxCallDepthVM = value
+  of "reportlargestackobjects":
+    expectArg(conf, switch, arg, pass, info)
+    var value: int = 0
+    discard parseSaturatedNatural(arg, value)
+    if value <= 0: localError(conf, info, "reportLargeStackObjects must be a positive integer greater than zero")
+    conf.largeStackObjectSize = value
   of "errormax":
     expectArg(conf, switch, arg, pass, info)
     # Note: `nim check` (etc) can overwrite this.
@@ -1076,7 +1108,7 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "stdinfile":
     expectArg(conf, switch, arg, pass, info)
     conf.stdinFile = if os.isAbsolute(arg): AbsoluteFile(arg)
-                     else: AbsoluteFile(getCurrentDir() / arg)
+                     else: AbsoluteFile(conf.getCurrentDir() / arg)
   of "verbosity":
     expectArg(conf, switch, arg, pass, info)
     let verbosity = parseInt(arg)
@@ -1135,9 +1167,19 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "genscript", "gendeps":
     if switch.normalize == "gendeps": deprecatedAlias(switch, "genscript")
     processOnOffSwitchG(conf, {optGenScript}, arg, pass, info)
-    processOnOffSwitchG(conf, {optCompileOnly}, arg, pass, info)
+    # `--genScript:on` implies `--compileOnly` but `--genScript:off` must not
+    # undo an explicit `--compileOnly` (bug #26921)
+    if optGenScript in conf.globalOptions:
+      conf.globalOptions.incl optCompileOnly
   of "spawncodegen":
     processOnOffSwitchG(conf, {optSpawnCodegen}, arg, pass, info)
+  of "codegenchild":
+    # internal: passed by `spawnCodegenSubprocess` to the process it spawns.
+    # Not an on/off switch on purpose: nothing may turn the role off again.
+    expectNoArg(conf, switch, arg, pass, info)
+    conf.isCodegenChild = true
+  of "mergeableccode":
+    processOnOffSwitchG(conf, {optMergeableCcode}, arg, pass, info)
   of "gencdeps":
     processOnOffSwitchG(conf, {optGenCDeps}, arg, pass, info)
   of "colors": processOnOffSwitchG(conf, {optUseColors}, arg, pass, info)
@@ -1151,7 +1193,11 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "cc":
     if conf.backend != backendJs: # bug #19330
       expectArg(conf, switch, arg, pass, info)
-      setCC(conf, arg, info)
+      if pass == passPP:
+        if not conf.cmdlineCC: setCC(conf, arg, info)
+      else:
+        conf.cmdlineCC = true
+        setCC(conf, arg, info)
   of "track":
     expectArg(conf, switch, arg, pass, info)
     track(conf, arg, info)

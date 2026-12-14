@@ -14,7 +14,9 @@ from std/sequtils import toSeq,mapIt
 from std/algorithm import sorted
 import stdtest/[specialpaths, unittest_light]
 from std/private/globs import nativeToUnixPath
-from strutils import startsWith, strip, removePrefix
+from strutils import startsWith, strip, removePrefix, `%`
+when defined(musl):
+  from strutils import count, replace
 from std/sugar import dup
 import "$lib/../compiler/nimpaths"
 
@@ -71,9 +73,15 @@ when defined(nimTrunnerFfi):
 hello world stderr
 hi stderr
 """
-      let output = runNimCmdChk("vm/mevalffi.nim", fmt"{opt} --warnings:off --experimental:compiletimeFFI")
+      var output = runNimCmdChk("vm/mevalffi.nim", fmt"{opt} --warnings:off --experimental:compiletimeFFI")
+      when defined(musl):
+        # Check each stream without assuming their buffering order.
+        if prefix.len > 0:
+          doAssert output.count(prefix) == 1, output
+          output = output.replace(prefix, "")
+      let stderrPrefix = when defined(musl): "" else: prefix
       doAssert output == fmt"""
-{prefix}foo
+{stderrPrefix}foo
 foo:100
 foo:101
 foo:102:103
@@ -323,6 +331,19 @@ tests/newconfig/bar/mfoo.nims""".splitLines
     let cmd = fmt"{nim} check --hints:off {file}"
     check execCmdEx(cmd) == ("", 0)
 
+  block: # bug #26296
+    # relative paths containing `$` are made absolute like those without `$`
+    let file = testsDir / "misc/m26296.nim"
+    let dir = "build/D26296"
+    let nimcacheArg = quoteShell("--nimcache:" & dir & "/nimcache/$projectName")
+    let outdirArg = quoteShell("--outdir:" & dir & "/$projectName")
+    let cmd = fmt"{nim} check --hints:off {nimcacheArg} {outdirArg} {file}"
+    let (outp, exitCode) = execCmdEx(cmd, workingDir = nimRootDir)
+    doAssert exitCode == 0, outp
+    let base = nimRootDir / dir.unixToNativePath
+    let expected = base / "nimcache" / "m26296" & "\n" & base / "m26296" & "\n"
+    doAssert outp == expected, outp
+
   block: # mfoo2.customext
     let filename = testsDir / "newconfig/foo2/mfoo2.customext"
     let cmd = fmt"{nim} e --hint:conf {filename}"
@@ -401,6 +422,43 @@ running: v3
 running: v2
 """, ret
 
+  block: # nimBetterRun with spawned codegen
+    let file = "misc/mbetterrun.nim"
+    let nimcache3 = buildDir / ("D20260925T120000_" & mode)
+    removeDir nimcache3
+    let opt = fmt"-r -d:nimBetterRun --nimcache:{nimcache3}"
+    var ret = ""
+    for a in @["v1", "v1", "v2", "v2"]:
+      ret.add runNimCmdChk(file, fmt"{opt} -d:mbetterrunVal:{a}")
+    doAssert ret == """
+compiling: v1
+running: v1
+running: v1
+compiling: v2
+running: v2
+running: v2
+""", ret
+
+  block: # --noLinking with spawned codegen, bug #26580
+    let nimcache4 = buildDir / ("D20261030T120000_" & mode)
+    removeDir nimcache4
+    let exe = nimcache4 / "tnolinking_fakefile".addFileExt(ExeExt)
+    let output = runNimCmdChk("tnolinking_fakefile", fmt"""--noLinking:on --nimcache:{nimcache4.quoteShell} -o:{exe.quoteShell} --eval:"echo(12345)" """)
+    doAssert not fileExists(exe), output
+
+  block: # `nim c --run` of stdin with spawned codegen, bug #26572
+    let cmd = fmt"""{nim} {mode} --run --hints:off - """
+    let p = startProcess(cmd, options = {poEvalCommand})
+    p.inputStream.write("echo 12345")
+    p.inputStream.close
+    var output = p.outputStream.readAll
+    let error = p.errorStream.readAll
+    doAssert p.waitForExit == 0, error
+    output.stripLineEnd
+    doAssert output == "12345", output
+    p.errorStream.close
+    p.outputStream.close
+
   block: # nim dump
     let cmd = fmt"{nim} dump --dump.format:json -d:D20210428T161003 --hints:off ."
     let (ret, status) = execCmdEx(cmd)
@@ -426,6 +484,23 @@ running: v2
     doAssert outp2 == "12345\n", outp2
     doAssert status2 == 0
 
+  when not defined(windows):
+    block: # genscript with hot code reloading, bug #11970
+      const nimcache3 = buildDir / "D20261029T190000"
+      removeDir(nimcache3)
+      let input = "tgenscript_hcr_fakefile"
+      # the compiler must not link anything: the script links each module
+      # into its own library and the main module into the program
+      let output = runNimCmdChk(input, fmt"""--warning:Deprecated:off --genscript --hotCodeReloading:on --threads:off --nimcache:{nimcache3.quoteShell} --eval:"echo(12345)" """)
+      doAssert output.len == 0, output
+      let filename = fmt"compile_{input}.sh"
+      doAssert fileExists(nimcache3/filename), nimcache3/filename
+      doAssert not fileExists(nimcache3/input)
+      let (outp, status) = execCmdEx(genShellCmd(filename), options = {poStdErrToStdOut}, workingDir = nimcache3)
+      doAssert status == 0, outp
+      doAssert fileExists(nimcache3/input)
+      doAssert fileExists(nimcache3 / DynlibFormat % ("@psystem.nim." & mode))
+
   block: # UnusedImport
     proc fn(opt: string, expected: string) =
       let output = runNimCmdChk("msgs/mused3.nim", fmt"--warning:all:off --warning:UnusedImport --hint:DuplicateModuleImport {opt}")
@@ -449,6 +524,11 @@ mused3.nim(13, 8) Warning: imported and not used: 'mused3b' [UnusedImport]
     fn("-d:case12"): """
 mused3.nim(75, 10) Hint: duplicate import of 'mused3a'; previous import here: mused3.nim(74, 10) [DuplicateModuleImport]
 """
+
+  block: # bug #26921: `--genScript:off` made the codegen subprocess spawn itself endlessly
+    for opt in ["--genScript:off", "--compileOnly:off"]:
+      let output = runNimCmdChk("misc/m26921.nim", fmt"-r --nimcache:{nimcache}/m26921 {opt}")
+      doAssert "hello 26921" in output, opt & "\noutput:\n" & output
 
   block: # FieldDefect
     proc fn(opt: string, expected: string) =

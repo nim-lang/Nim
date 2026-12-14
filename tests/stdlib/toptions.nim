@@ -206,3 +206,11 @@ when not defined(js):
     doAssert it.option.isSome # Passes.
     it = nil
     doAssert it.option.isNone # Passes.
+
+block: # bug #24133
+  type Foo = ref object
+    name: string
+    prev: Option[Foo]
+  var foo1: Option[Foo] = none(Foo)
+  var foo2: Option[Foo] = foo1
+  doAssert not foo2.isSome
