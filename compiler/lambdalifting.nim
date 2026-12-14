@@ -327,7 +327,10 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
   # bare `void(*)(void)` proc representation but is then called with closure structs
   # (`eqdestroy__u2__stdZtypedthreads` type mismatch — broke megatest). So gate on
   # `cmdNifC`; normal builds keep the lazy (devel) behavior.
-  if g.config.cmd == cmdNifC:
+  #
+  # Only the hook based memory managers count the env; under --mm:refc a closure
+  # has no hooks, so there the flag would be a lie.
+  if g.config.cmd == cmdNifC and optSeqDestructors in g.config.globalOptions:
     incl(owner.typ, tfHasAsgn)
   if not isEnv:
     owner.typ.callConv = ccClosure
