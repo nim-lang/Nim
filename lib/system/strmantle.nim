@@ -105,6 +105,7 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
     expSign = 1
     firstDigit = -1
     hasSign = false
+    fracZeros = false # leading zeros of the fractional part were skipped
 
   # Sign?
   if i < s.len and (s[i] == '+' or s[i] == '-'):
@@ -146,6 +147,7 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
     # if no integer part, Skip leading zeros
     if kdigits <= 0:
       while i < s.len and s[i] == '0':
+        fracZeros = true
         inc(fracExponent)
         inc(i)
         while i < s.len and s[i] == '_': inc(i)
@@ -160,10 +162,9 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
       inc(i)
       while i < s.len and s[i] == '_': inc(i)
 
-  # if has no digits: return error
-  if kdigits + fdigits <= 0 and
-     (i == 0 or # no char consumed (empty string).
-     (i == 1 and hasSign)): # or only '+' or '-
+  # if has no digits: return error. This also covers "", "+", "-" and a
+  # decimal point without any digit around it such as "." or "-.e5".
+  if kdigits + fdigits <= 0 and not fracZeros:
     return 0
 
   if i+1 < s.len and s[i] in {'e', 'E'}:

@@ -203,6 +203,10 @@ parameter and result types, not just their source-level shape. Use
 - `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
   past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
   `IndexDefect`.
+- `parseutils.parseFloat` and `parseBiggestFloat` no longer accept a decimal
+  point without any digit (`"."`, `"-."`, `".e5"`): they now return 0, so
+  `strutils.parseFloat` raises `ValueError` for these inputs on all backends
+  instead of returning `0.0` (C, C++, VM) or `NaN` (JS).
 
 ## Language changes
 

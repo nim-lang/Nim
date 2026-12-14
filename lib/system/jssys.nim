@@ -759,17 +759,20 @@ proc nimParseBiggestFloat(s: openarray[char], number: var BiggestFloat): int {.c
     inc(i)
   template eatUnderscores =
     while s[i] == '_': inc(i)
+  var hasDigits = false
   while s[i] in {'0'..'9'}: # Read integer part
+    hasDigits = true
     buf.add s[i]
     inc(i)
     eatUnderscores()
   if s[i] == '.': # Decimal?
     addInc()
     while s[i] in {'0'..'9'}: # Read fractional part
+      hasDigits = true
       addInc()
       eatUnderscores()
-  # Again, read integer and fractional part
-  if buf.len == ord(sign): return 0
+  # a decimal point alone (".", "-.") is not a number
+  if not hasDigits: return 0
   if s[i] in {'e', 'E'}: # Exponent?
     addInc()
     if s[i] == '+': inc(i)

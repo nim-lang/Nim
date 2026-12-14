@@ -409,3 +409,18 @@ block: # digits that do not fit the slow path's buffer must not change the value
 
   testLongMantissa()
   static: testLongMantissa()
+
+block: # a decimal point without any digit is not a number
+  proc testLoneDecimalPoint() =
+    for src in [".", "-.", "+.", ".e5", "-.e5", "._", "._0", ".x"]:
+      var f = 1234.0
+      doAssert parseBiggestFloat(src, f) == 0, src
+      doAssert f == 1234.0, src
+    for (src, expected) in [(".0", 0.0), ("-.00", -0.0), ("0.", 0.0),
+                            (".00e3", 0.0)]:
+      var f = 1234.0
+      doAssert parseBiggestFloat(src, f) == src.len, src
+      doAssert f == expected, src
+
+  testLoneDecimalPoint()
+  static: testLoneDecimalPoint()
