@@ -327,7 +327,10 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
   # bare `void(*)(void)` proc representation but is then called with closure structs
   # (`eqdestroy__u2__stdZtypedthreads` type mismatch — broke megatest). So gate on
   # `cmdNifC`; normal builds keep the lazy (devel) behavior.
-  if g.config.cmd == cmdNifC:
+  #
+  # Only the hook based memory managers count the env; under --mm:refc a closure
+  # has no hooks, so there the flag would be a lie.
+  if g.config.cmd == cmdNifC and optSeqDestructors in g.config.globalOptions:
     incl(owner.typ, tfHasAsgn)
   if not isEnv:
     owner.typ.callConv = ccClosure
@@ -338,7 +341,6 @@ type
     capturedMacroParams: seq[PSym] # a macro body uses copies of its params
     ownerToType: Table[int, PType]
     somethingToDo: bool
-    inTypeOf: bool
     graph: ModuleGraph
     idgen: IdGenerator
 
@@ -522,10 +524,9 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
       # variable 's' is actually captured:
       if interestingVar(s):
         if not c.capturedVars.contains(s.id):
-          if not c.inTypeOf:
-            c.capturedVars.incl(s.id)
-            if s.kind == skParam and s.owner.kind == skMacro:
-              c.capturedMacroParams.add s
+          c.capturedVars.incl(s.id)
+          if s.kind == skParam and s.owner.kind == skMacro:
+            c.capturedMacroParams.add s
           let obj = c.getEnvTypeForOwner(ow, n.info).skipTypes({tyOwned, tyRef, tyPtr})
           #getHiddenParam(owner).typ.skipTypes({tyOwned, tyRef, tyPtr})
           discard addField(obj, s, c.graph.cache, c.idgen)
@@ -564,10 +565,15 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
     detectCapturedVars(n[^1], owner, c)
   else:
     if n.isCallExpr and n[0].isTypeOf:
-      c.inTypeOf = true
+      # Never evaluated, so nothing in it is captured, and `liftCapturedVars`
+      # leaves it alone (#21737, #22548). Its locals must not create env fields
+      # or `up` fields either: lifting keeps them as raw syms, so detection run
+      # again over a cached lifted body (a routine transformed twice in one
+      # process) would derive an `up` field against a fresh env type and clash
+      # with the first one ("up references do not agree", #26934).
+      return
     for i in 0..<n.len:
       detectCapturedVars(n[i], owner, c)
-    c.inTypeOf = false
 
 type
   LiftingPass = object
@@ -1034,7 +1040,16 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
   # static binding?
   var env: PSym = nil
   let op = call[0]
-  if op.kind == nkSym and op.sym.isIterator:
+  # bug #26805: a closure iterator nested in some routine can capture that
+  # routine's variables; its environment then needs an up reference that only
+  # the lifting pass of 'owner' can provide. For an 'owner' that is another
+  # inner routine this for loop is transformed before that pass ran (via
+  # 'transformBody' from 'detectCapturedVars', possibly even before the
+  # iterator's captures are known), so leave the closure creation to
+  # 'liftCapturedVars' by binding the iterator to a temporary.
+  let deferCreation = op.kind == nkSym and op.sym.isIterator and
+                      isInnerProc(op.sym) and op.sym.skipGenericOwner != owner
+  if op.kind == nkSym and op.sym.isIterator and not deferCreation:
     # createClosure()
     let iter = op.sym
 
@@ -1057,7 +1072,7 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
       for i in 0..<op.len-1:
         result.add op[i]
 
-  elif op.kind != nkSym: # might have side effects
+  elif op.kind != nkSym or deferCreation: # might have side effects
     # bug #25046
     # create a temp for the closure
     # var :closureTemp

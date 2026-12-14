@@ -389,3 +389,14 @@ block: # pegs shouldn't crash for invalid inputs but raise EInvalidPeg
   # documented behavior (deleting the last capture) still works:
   doAssert "ab".match(peg"{[a-z]} {}", captures)
   doAssert captures[0] == ""
+
+block: # pattern lexer must not read past the end of the pattern
+  # unterminated `[` class, `{` and `{@` used to raise IndexDefect
+  # (out-of-bounds read in getTok / getCharSet)
+  doAssertRaises(EInvalidPeg): discard peg"{"
+  doAssertRaises(EInvalidPeg): discard peg"{@"
+  for pat in ["[a", "[E", "C[E", "[ab", "x[y"]:
+    try:
+      discard peg(pat)
+    except EInvalidPeg:
+      discard  # raising EInvalidPeg is fine, an IndexDefect is not

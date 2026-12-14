@@ -331,6 +331,19 @@ tests/newconfig/bar/mfoo.nims""".splitLines
     let cmd = fmt"{nim} check --hints:off {file}"
     check execCmdEx(cmd) == ("", 0)
 
+  block: # bug #26296
+    # relative paths containing `$` are made absolute like those without `$`
+    let file = testsDir / "misc/m26296.nim"
+    let dir = "build/D26296"
+    let nimcacheArg = quoteShell("--nimcache:" & dir & "/nimcache/$projectName")
+    let outdirArg = quoteShell("--outdir:" & dir & "/$projectName")
+    let cmd = fmt"{nim} check --hints:off {nimcacheArg} {outdirArg} {file}"
+    let (outp, exitCode) = execCmdEx(cmd, workingDir = nimRootDir)
+    doAssert exitCode == 0, outp
+    let base = nimRootDir / dir.unixToNativePath
+    let expected = base / "nimcache" / "m26296" & "\n" & base / "m26296" & "\n"
+    doAssert outp == expected, outp
+
   block: # mfoo2.customext
     let filename = testsDir / "newconfig/foo2/mfoo2.customext"
     let cmd = fmt"{nim} e --hint:conf {filename}"
@@ -511,6 +524,11 @@ mused3.nim(13, 8) Warning: imported and not used: 'mused3b' [UnusedImport]
     fn("-d:case12"): """
 mused3.nim(75, 10) Hint: duplicate import of 'mused3a'; previous import here: mused3.nim(74, 10) [DuplicateModuleImport]
 """
+
+  block: # bug #26921: `--genScript:off` made the codegen subprocess spawn itself endlessly
+    for opt in ["--genScript:off", "--compileOnly:off"]:
+      let output = runNimCmdChk("misc/m26921.nim", fmt"-r --nimcache:{nimcache}/m26921 {opt}")
+      doAssert "hello 26921" in output, opt & "\noutput:\n" & output
 
   block: # FieldDefect
     proc fn(opt: string, expected: string) =

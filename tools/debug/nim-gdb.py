@@ -20,7 +20,7 @@ except Exception as e:
 # thing at all.
 gdb.write("Loading Nim Runtime support.\n", gdb.STDERR)
 
-# When error occure they occur regularly. This 'caches' known errors
+# When error occur they occur regularly. This 'caches' known errors
 # and prevents them from being reprinted over and over again.
 errorSet = set()
 def printErrorOnce(id, message):
