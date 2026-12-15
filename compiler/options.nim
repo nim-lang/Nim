@@ -526,6 +526,8 @@ type
                        ## should be run
     ideCmd*: IdeCmd
     cCompiler*: TSystemCC # the used compiler
+    cmdlineCC*: bool # `cc` was set via the command line; a config file's
+                     # `cc` must not hide it from `@if` blocks (bug #26943)
     modifiedyNotes*: TNoteKinds # notes that have been set/unset from either cmdline/configs
     cmdlineNotes*: TNoteKinds # notes that have been set/unset from cmdline
     foreignPackageNotes*: TNoteKinds

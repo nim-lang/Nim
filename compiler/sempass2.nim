@@ -1537,7 +1537,9 @@ proc track(tracked: PEffects, n: PNode) =
   of nkTryStmt: trackTryStmt(tracked, n)
   of nkPragma: trackPragmaStmt(tracked, n)
   of nkAsgn, nkFastAsgn, nkSinkAsgn:
-    track(tracked, n[1])
+    if n[1].typ == nil or n[1].typ.kind != tyError:
+      # an erroneous rhs can be unchecked, bug #26866
+      track(tracked, n[1])
     initVar(tracked, n[0], volatileCheck=true)
     invalidateFacts(tracked.guards, n[0])
     inc tracked.leftPartOfAsgn
@@ -1728,6 +1730,11 @@ proc track(tracked: PEffects, n: PNode) =
       track(tracked, n[1])
       if tracked.owner.kind != skMacro:
         createTypeBoundOps(tracked, n.typ, n.info)
+        if n.typ.skipTypes(abstractInst).kind in {tyString, tySequence}:
+          # injectdestructors copies the operand of such a cast (`passCopyToSink`),
+          # so its type needs hooks too. Lift them here, with a sem context: the
+          # on-demand lift in the backend (IC) cannot instantiate `setLen`; #26928.
+          createTypeBoundOps(tracked, n[1].typ, n[1].info)
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
     if optRangeCheck in tracked.currOptions and
         conversionCanRaiseDefect(tracked.config, n.typ, n[1].typ):
