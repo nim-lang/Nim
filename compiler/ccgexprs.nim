@@ -4286,6 +4286,10 @@ proc genBracedInit(p: BProc, n: PNode; isConst: bool; optionalType: PType; resul
     else:
       typ = skipTypes(optionalType, abstractInstOwned + {tyStatic})
       ty = typ.kind
+    if n.kind == nkType and ty in {tyArray, tyTuple}:
+      # the default value of the type, see `genObjectInit`
+      getDefaultValue(p, typ, n.info, result)
+      return
     case ty
     of tySet:
       let cs = toBitSet(p.config, n)
