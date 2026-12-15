@@ -170,6 +170,12 @@ proc matchGenericParam(m: var TCandidate, formal: PType, n: PNode) =
       arg.n = evaluated
   elif formalBase.kind == tyTypeDesc:
     discard # if arg is not tyTypeDesc, typeRel will report the mismatch
+  elif n.kind != nkType and arg.kind notin {tyTypeDesc, tyStatic,
+      tyGenericParam, tyFromExpr, tyError, tyNone}:
+    # a value is not a type: `proc p[T](x: T)` does not accept `p[12]` (#13906)
+    m.state = csNoMatch
+    m.firstMismatch.kind = kGenericParamTypeMismatch
+    return
   else:
     arg = arg.skipTypes({tyTypeDesc})
   let tm = typeRel(m, formal, arg)
@@ -1939,8 +1945,10 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         if x >= result:
           if  c.inheritancePenalty > -1:
             minInheritance = min(minInheritance, c.inheritancePenalty)
+          if x > result or bestBranch == nil or not aOrig.isEmptyContainer:
+            # `[]` and `@[]` take the type of the first branch they match
+            bestBranch = branch
           result = x
-          bestBranch = branch
           # an int literal must bind to the branch that accepted it, not to
           # its base type, else the constraint is circumvented (#1214)
           if x == isFromIntLit and intLitBranch == nil:
@@ -3397,7 +3405,15 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
           let existing = lookup(m.bindings, formal.typ)
           if existing == nil or existing.kind == tyTypeDesc:
             # see bug #11600:
-            put(m, formal.typ, defaultValue.typ)
+            if defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
+              # `@[]` for `seq[string] | seq[bool]` takes the type of the
+              # branch it matches (#13944):
+              let arg = paramTypesMatch(m, formal.typ, defaultValue.typ,
+                                        defaultValue, defaultValue)
+              if arg != nil: defaultValue = arg
+              else: put(m, formal.typ, defaultValue.typ)
+            else:
+              put(m, formal.typ, defaultValue.typ)
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
 
