@@ -131,18 +131,22 @@ proc parseCmdLine*(c: string): seq[string] {.
           a.add(c[i])
           inc(i)
     else:
-      # Quoted and unquoted pieces next to each other form one word. Inside
-      # a word, a quote without a closing quote is an ordinary character.
+      # A word is a run of unquoted characters and quoted pieces, ended by
+      # whitespace outside quotes. Inside a word a quote with no closing
+      # quote is an ordinary character; at the start of a word it runs to
+      # the end of the string.
       let start = i
-      var delim = '\0'
-      while i < c.len and (delim != '\0' or c[i] notin Delims):
-        if delim != '\0':
-          if c[i] == delim: delim = '\0'
-          else: add a, c[i]
-        elif c[i] in {'\'', '\"'} and (i == start or closes(c, i)):
-          delim = c[i]
-        else: add a, c[i]
-        inc(i)
+      while i < c.len and c[i] notin Delims:
+        if c[i] in {'\'', '\"'} and (i == start or closes(c, i)):
+          let quote = c[i]
+          inc(i) # skip the opening quote
+          while i < c.len and c[i] != quote:
+            add a, c[i]
+            inc(i)
+          if i < c.len: inc(i) # skip the closing quote
+        else:
+          add a, c[i]
+          inc(i)
     add(result, move a)
 
 when defined(nimdoc):
