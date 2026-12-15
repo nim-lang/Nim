@@ -1735,8 +1735,10 @@ proc parseReturnOrRaise(p: var Parser, kind: TNodeKind): PNode =
   if p.tok.tokType == tkComment:
     skipComment(p, result)
     result.add(p.emptyNode)
-  elif p.tok.indent >= 0 and p.tok.indent <= p.currInd or not isExprStart(p):
-    # NL terminates:
+  elif p.tok.indent >= 0 and (p.tok.indent <= p.currInd or
+      kind in {nkBreakStmt, nkContinueStmt}) or not isExprStart(p):
+    # NL terminates; the label of `break` and `continue` must be on the same
+    # line, so that a more indented line after them is an indentation error:
     result.add(p.emptyNode)
     # nimpretty here!
   else:
