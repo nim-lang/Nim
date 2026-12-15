@@ -1265,13 +1265,16 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   genRestoreFrameAfterException(p)
   let handled = saveCurrentException(p)
   # an exception escaping from an except section must drop the exception
-  # the section handled; C++ try statements are free on the happy path:
+  # the section handled; C++ try statements are free on the happy path.
+  # `std::rethrow_exception` instead of `throw;`: on MinGW (SEH) an unhandled
+  # `throw;` calls `abort` and skips the terminate handler that reports the
+  # exception (#21972):
   template guardedExceptBody(body: PNode) =
     p.s(cpsStmts).addLineEndIndent("try {")
     expr(p, body, d)
     p.s(cpsStmts).addLineEndDedent(ropecg(p.module,
-      "} catch (#Exception*) { #nimLeaveExcept($1, NIM_FALSE); throw; }" &
-      " catch (...) { #nimLeaveExcept($1, NIM_TRUE); throw; }", [handled]))
+      "} catch (#Exception*) { #nimLeaveExcept($1, NIM_FALSE); std::rethrow_exception(std::current_exception()); }" &
+      " catch (...) { #nimLeaveExcept($1, NIM_TRUE); std::rethrow_exception(std::current_exception()); }", [handled]))
   # an unhandled exception happened!
   lineCg(p, cpsStmts, "T$1_ = std::current_exception();$n", [etmp])
   p.nestedTryStmts[^1].inExcept = true
