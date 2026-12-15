@@ -1537,7 +1537,9 @@ proc track(tracked: PEffects, n: PNode) =
   of nkTryStmt: trackTryStmt(tracked, n)
   of nkPragma: trackPragmaStmt(tracked, n)
   of nkAsgn, nkFastAsgn, nkSinkAsgn:
-    track(tracked, n[1])
+    if n[1].typ == nil or n[1].typ.kind != tyError:
+      # an erroneous rhs can be unchecked, bug #26866
+      track(tracked, n[1])
     initVar(tracked, n[0], volatileCheck=true)
     invalidateFacts(tracked.guards, n[0])
     inc tracked.leftPartOfAsgn
