@@ -2291,6 +2291,20 @@ proc semProcAnnotation(c: PContext, prc: PNode;
 
       return result
 
+proc markIfCheckFailed(c: PContext; s: PSym; errorsBefore: int) =
+  ## Inside a `compiles` probe an error does not end compilation: it is
+  ## counted, and sem goes on, or a `type mismatch` unwinds the probe (hence
+  ## the callers' `defer`). A routine declared in the probe whose check
+  ## reported an error is left with a body that is not valid code: `1.nope()`
+  ## stays an untyped `nkDotExpr`. The probe drops its expression, but not the
+  ## routine, which still owns every type declared or instantiated in it and
+  ## every hook lifted for those. Mark it `sfError`, so that a use of it is an
+  ## error and no backend emits it. The per-module IC backend emits every used
+  ## routine a module serializes, and it serializes this one as the owner of
+  ## such a type.
+  if c.compilesContextId > 0 and c.config.errorCounter != errorsBefore:
+    incl(s, sfError)
+
 proc semInferredLambda(c: PContext, pt: LayeredIdTable, n: PNode): PNode =
   ## used for resolving 'auto' in lambdas based on their callsite
   var n = n
@@ -2298,6 +2312,8 @@ proc semInferredLambda(c: PContext, pt: LayeredIdTable, n: PNode): PNode =
   let s = original #copySym(original, false)
   #incl(s.flags, sfFromGeneric)
   #s.owner() = original
+  let errorsBefore = c.config.errorCounter
+  defer: markIfCheckFailed(c, s, errorsBefore)
 
   n = replaceTypesInBody(c, pt, n, original)
   result = n
@@ -2882,6 +2898,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         return
 
   assert s.kind in skProcKinds
+  let errorsBefore = c.config.errorCounter
+  defer: markIfCheckFailed(c, s, errorsBefore)
 
   s.ast = n
   s.options = c.config.options
