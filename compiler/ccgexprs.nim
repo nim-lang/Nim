@@ -1759,6 +1759,16 @@ proc genNew(p: BProc, e: PNode) =
     rawGenNew(p, a, "", needsInit = true)
   gcUsage(p.config, e)
 
+proc genSeqElemsObjectInit(p: BProc; dest: TLoc; first, last: Snippet) =
+  ## The old GCs zero the elements of a new or grown seq; set their type fields.
+  let elemType = skipTypes(dest.t, abstractVarRange).elementType
+  if analyseObjectWithTypeField(elemType) == frNone: return
+  var i: TLoc = getTemp(p, getSysType(p.module.g.graph, unknownLineInfo, tyInt))
+  p.s(cpsStmts).addForRangeExclusive(i.snippet, first, last):
+    var elem = initLoc(locExpr, lodeTyp elemType, OnHeap)
+    elem.snippet = subscript(dataField(p, rdLoc(dest)), rdLoc(i))
+    genObjectInit(p, cpsStmts, elemType, elem, constructObj)
+
 proc genNewSeqAux(p: BProc, dest: TLoc, length: Rope; lenIsZero: bool) =
   let seqtype = skipTypes(dest.t, abstractVarRange)
   var call: TLoc = initLoc(locExpr, dest.lode, OnHeap)
@@ -1799,6 +1809,8 @@ proc genNewSeqAux(p: BProc, dest: TLoc, length: Rope; lenIsZero: bool) =
       call.snippet = cCast(st,
         cgCall(p, "newSeq", typinfo, length))
     genAssignment(p, dest, call, {})
+  if not lenIsZero:
+    genSeqElemsObjectInit(p, dest, cIntValue(0), length)
 
 proc genNewSeq(p: BProc, e: PNode) =
   var a = initLocExpr(p, e.secondSon)
@@ -2375,11 +2387,20 @@ proc genSetLengthSeq(p: BProc, e: PNode, d: var TLoc, noinit = false) =
   else:
     pExpr = ra
 
+  var oldLen: TLoc = default(TLoc)
+  let initElems = not noinit and
+    analyseObjectWithTypeField(t.skipTypes(abstractInst).elementType) != frNone
+  if initElems:
+    oldLen = getTemp(p, getSysType(p.module.g.graph, unknownLineInfo, tyInt))
+    p.s(cpsStmts).addAssignment(rdLoc(oldLen), lenExpr(p, a))
+
   let name = if noinit: "setLengthSeqUninit" else: "setLengthSeqV2"
   call.snippet = cCast(rt, cgCall(p, name, pExpr, rti, rb,
           isTrivialTypesToSnippet(t.skipTypes(abstractInst).elementType)))
 
   genAssignment(p, a, call, {})
+  if initElems:
+    genSeqElemsObjectInit(p, a, rdLoc(oldLen), rb)
   gcUsage(p.config, e)
 
 proc genSetLengthStr(p: BProc, e: PNode, d: var TLoc) =
