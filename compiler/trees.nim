@@ -37,7 +37,7 @@ proc sameIntLitClass(a, b: TNodeKind): bool {.inline.} =
     (a in nkUnsignedIntLiterals and b in nkUnsignedIntLiterals)
 
 proc exprStructuralEquivalent*(a, b: PNode; strictSymEquality=false;
-                               ignoreIntLitWidth=false): bool =
+                               ignoreIntLitWidth=false; strictRoutineEquality=false): bool =
   ## Structural equality of two expressions.
   ##
   ## With `ignoreIntLitWidth`, integer literals of the same signedness are
@@ -52,7 +52,8 @@ proc exprStructuralEquivalent*(a, b: PNode; strictSymEquality=false;
       (a.kind == b.kind or (ignoreIntLitWidth and sameIntLitClass(a.kind, b.kind))):
     case a.kind
     of nkSym:
-      if strictSymEquality:
+      if strictSymEquality or
+          (strictRoutineEquality and (a.sym.kind in routineKinds or b.sym.kind in routineKinds)):
         result = a.sym == b.sym
       else:
         # don't go nuts here: same symbol as string is enough:
@@ -67,12 +68,17 @@ proc exprStructuralEquivalent*(a, b: PNode; strictSymEquality=false;
       if a.len == b.len:
         for i in 0..<a.len:
           if not exprStructuralEquivalent(a[i], b[i], strictSymEquality,
-                                          ignoreIntLitWidth): return
+                                          ignoreIntLitWidth, strictRoutineEquality): return
         result = true
       else:
         result = false
   else:
     result = false
+
+proc staticValueEquivalent*(a, b: PNode): bool =
+  ## A routine's identity is part of a static value, even inside a tuple.
+  exprStructuralEquivalent(a, b, ignoreIntLitWidth = true,
+                           strictRoutineEquality = true)
 
 proc sameTree*(a, b: PNode): bool =
   result = false
