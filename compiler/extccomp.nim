@@ -698,7 +698,13 @@ proc footprint(conf: ConfigRef; cfile: Cfile): SecureHash =
 
 proc cfileHashFile*(conf: ConfigRef; cfile: AbsoluteFile): AbsoluteFile =
   ## Where the footprint of the last compile of `cfile` is kept.
-  toGeneratedFile(conf, conf.mangleModuleName(cfile).AbsoluteFile, "sha1")
+  if cfile.splitFile.dir == getNimcacheDir(conf):
+    # a file generated into the nimcache is unique there by its name; its
+    # mangled path from the project repeats the nimcache's, which under the
+    # IC cache's nested directories is longer than Windows allows
+    result = AbsoluteFile(cfile.string & ".sha1")
+  else:
+    result = toGeneratedFile(conf, conf.mangleModuleName(cfile).AbsoluteFile, "sha1")
 
 proc externalFileChanged(conf: ConfigRef; cfile: Cfile): bool =
   if conf.backend == backendJs: return false # pre-existing behavior, but not sure it's good
@@ -707,9 +713,11 @@ proc externalFileChanged(conf: ConfigRef; cfile: Cfile): bool =
   let currentHash = footprint(conf, cfile)
   var f: File = default(File)
   if open(f, hashFile.string, fmRead):
-    let oldHash = parseSecureHash(f.readLine())
+    # an interrupted build can leave the file empty or truncated (bug #23364):
+    # anything but the current hash just means "changed"
+    var oldHash = ""
+    result = not f.readLine(oldHash) or oldHash != $currentHash
     close(f)
-    result = oldHash != currentHash
   else:
     result = true
   if result:
@@ -1100,11 +1108,18 @@ proc callCCompiler*(conf: ConfigRef) =
         execCmdsInParallel(conf, cmds, prettyCb)
         for lib in linkedLibs:
           moveFile(lib.linked.string, lib.target.string)
-        # only if not cached - copy the resulting main file from the nimcache folder to its originally intended destination
-        if CfileFlag.Cached notin conf.toCompile[mainFileIdx].flags:
-          let mainObjFile = getObjFilePath(conf, conf.toCompile[mainFileIdx])
-          let src = conf.hcrLinkTargetName(mainObjFile, true)
-          let dst = conf.prepareToWriteOutput
+        # copy the resulting main file from the nimcache folder to its
+        # originally intended destination. A cached one is the running program
+        # when it reloads itself, which stays in place; but the destination
+        # can hold the program of another nimcache, which loads that one's
+        # libraries
+        let mainObjFile = getObjFilePath(conf, conf.toCompile[mainFileIdx])
+        let src = conf.hcrLinkTargetName(mainObjFile, true)
+        let dst = conf.prepareToWriteOutput
+        if CfileFlag.Cached notin conf.toCompile[mainFileIdx].flags or
+            not fileExists(dst.string) or
+            getFileSize(src.string) != getFileSize(dst.string) or
+            not sameFileContent(src.string, dst.string):
           copyFileWithPermissions(src.string, dst.string)
     else:
       for x in conf.toCompile:
@@ -1287,18 +1302,18 @@ proc runJsonBuildInstructions*(conf: ConfigRef; jsonFile: AbsoluteFile) =
     writeBuildState(conf, bcache)
 
 proc spawnCodegenSubprocess*(conf: ConfigRef) =
-  ## Spawns a separate nim process with --compileOnly to perform
+  ## Spawns a separate nim process with --codegenChild to perform
   ## Nim-to-C code generation, then runs the C compile/link steps from the
   ## generated JSON build instructions. This reclaims the Nim compiler's memory
   ## before proceeding with C compilation.
 
   # The subprocess args consist of the existing args and options up to the
-  # project file with `--compileOnly` injected first - anything after the project
+  # project file with `--codegenChild` injected first - anything after the project
   # file is meant for running the project (`-r`) so we should have exactly two
   # non-option arguments.
   # We also disable the conf hint since it would otherwise show twice as the
   # config files get parsed by both processes.
-  var subArgs = @["--compileOnly", "--hint[Conf]:off"]
+  var subArgs = @["--codegenChild", "--hint[Conf]:off"]
   var projectFileAdded = false
   var commandAdded = false
   for a in os.commandLineParams():

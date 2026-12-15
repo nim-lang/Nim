@@ -82,7 +82,7 @@ type                          # please make sure we have under 32 options
     optOptimizeSpeed, optOptimizeSize,
     optStackTrace, # stack tracing support
     optStackTraceMsgs, # enable custom runtime msgs via `setFrameMsg`
-    optLineTrace,             # line tracing support (includes stack tracing)
+    optLineTrace,             # line numbers in the stack trace of optStackTrace
     optByRef,                 # use pass by ref for objects
                               # (for interfacing with C)
     optProfiler,              # profiler turned on
@@ -526,6 +526,8 @@ type
                        ## should be run
     ideCmd*: IdeCmd
     cCompiler*: TSystemCC # the used compiler
+    cmdlineCC*: bool # `cc` was set via the command line; a config file's
+                     # `cc` must not hide it from `@if` blocks (bug #26943)
     modifiedyNotes*: TNoteKinds # notes that have been set/unset from either cmdline/configs
     cmdlineNotes*: TNoteKinds # notes that have been set/unset from cmdline
     foreignPackageNotes*: TNoteKinds
@@ -539,6 +541,8 @@ type
     errorMax*: int
     maxLoopIterationsVM*: int ## VM: max iterations of all loops
     maxCallDepthVM*: int ## VM: max call depth
+    largeStackObjectSize*: BiggestInt ## C backend: report stack objects of at
+      ## least this many bytes; 0 = disabled
     isVmTrace*: bool
     configVars*: StringTableRef
     symbols*: StringTableRef ## We need to use a StringTableRef here as defined
@@ -558,6 +562,7 @@ type
     projectPath*: AbsoluteDir # holds a path like /home/alice/projects/nim/compiler/
     projectFull*: AbsoluteFile # projectPath/projectName
     projectIsStdin*: bool # whether we're compiling from stdin
+    isCodegenChild*: bool # we are the codegen subprocess spawned by `spawnCodegenSubprocess`
     stdinFile*: AbsoluteFile # Filename to use in messages for stdin
     lastMsgWasDot*: set[StdOrrKind] # the last compiler message was a single '.'
     projectMainIdx*: FileIndex # the canonical path id of the main module
@@ -627,6 +632,22 @@ proc setNoteDefaults*(conf: ConfigRef, note: TNoteKind, enabled = true) =
     conf.mainPackageNotes.op note
     conf.foreignPackageNotes.op note
   if enabled: fun(incl) else: fun(excl)
+
+const
+  IcProgressEnv* = "NIM_IC_PROGRESS"
+    ## Set by the `nim ic` driver while `nifmake` draws its progress bar. The
+    ## `nim m`/`nim nifc` children then do not print the per-module noise
+    ## (`.` per module, `CC: x.nim`) that would tear the bar apart. An
+    ## environment variable and not a switch: switches are part of the child
+    ## command lines and thus of the build files and the configuration key,
+    ## so a terminal and a redirected build would not share a cache.
+
+proc quietForIcProgress*(conf: ConfigRef) =
+  ## See `IcProgressEnv`. Warnings and errors are kept.
+  if getEnv(IcProgressEnv).len > 0:
+    for n in [hintProcessing, hintCC, hintLinking, hintExecuting, hintSuccessX,
+              hintConf, hintSuccess]:
+      setNoteDefaults(conf, n, false)
 
 proc setNote*(conf: ConfigRef, note: TNoteKind, enabled = true) =
   # see also `prepareConfigNotes` which sets notes
@@ -1089,6 +1110,14 @@ proc pathSubs*(conf: ConfigRef; p, config: string): string =
     "projectpath", conf.projectPath.string,
     "projectdir", conf.projectPath.string,
     "nimcache", getNimcacheDir(conf).string]).expandTilde
+
+proc pathSubs*(conf: ConfigRef; p, config, base: string): string =
+  ## Like `pathSubs`, but a relative path is resolved against `base`. For a
+  ## path with `$` variables this happens after the substitution, so that
+  ## e.g. `build/$projectname` also becomes absolute (#26296).
+  result = pathSubs(conf, if isAbsolute(p) or '$' in p: p else: base / p, config)
+  if '$' in p and not isAbsolute(result):
+    result = base / result
 
 iterator nimbleSubs*(conf: ConfigRef; p: string): string =
   let pl = p.toLowerAscii

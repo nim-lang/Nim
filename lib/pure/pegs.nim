@@ -1639,7 +1639,7 @@ func getCharSet(c: var PegLexer, tok: var Token) =
         ch = c.buf[pos]
         inc(pos)
       incl(tok.charset, ch)
-      if c.buf[pos] == '-':
+      if pos < c.buf.len and c.buf[pos] == '-':
         if pos+1 < c.buf.len and c.buf[pos+1] == ']':
           incl(tok.charset, '-')
           inc(pos)
@@ -1709,12 +1709,12 @@ func getTok(c: var PegLexer, tok: var Token) {.raises: [].} =
   case c.buf[c.bufpos]
   of '{':
     inc(c.bufpos)
-    if c.buf[c.bufpos] == '@' and c.bufpos+2 < c.buf.len and
+    if c.bufpos < c.buf.len and c.buf[c.bufpos] == '@' and c.bufpos+2 < c.buf.len and
       c.buf[c.bufpos+1] == '}':
       tok.kind = tkCurlyAt
       inc(c.bufpos, 2)
       add(tok.literal, "{@}")
-    elif c.buf[c.bufpos] == '}' and c.bufpos < c.buf.len:
+    elif c.bufpos < c.buf.len and c.buf[c.bufpos] == '}':
       tok.kind = tkEmptyCurl
       inc(c.bufpos)
       add(tok.literal, "{}")
@@ -1800,7 +1800,7 @@ func getTok(c: var PegLexer, tok: var Token) {.raises: [].} =
     tok.kind = tkAt
     inc(c.bufpos)
     add(tok.literal, '@')
-    if c.buf[c.bufpos] == '@':
+    if c.bufpos < c.buf.len and c.buf[c.bufpos] == '@':
       tok.kind = tkCurlyAt
       inc(c.bufpos)
       add(tok.literal, '@')

@@ -34,6 +34,10 @@ rounding guarantees (via the
 - With `-d:nimPreviewCheckedFlush`, the `flushFile` function in the `std/syncio`
   module raises an IO exception when the buffered data cannot be written.
 
+- On the JS backend, `json.parseJson` raises `JsonParsingError` for input that is
+  not JSON, as on the other backends. It used to let the `SyntaxError` of
+  `JSON.parse` escape, which `except JsSyntaxError` caught.
+
 - Unknown warnings and hints now gives warnings `warnUnknownNotes` instead of
 errors.
 
@@ -59,6 +63,25 @@ errors.
 parameter and result types, not just their source-level shape. Use
 `--legacy:procParamTypeBackendAliases` to restore the older behavior.
 
+- In `std/atomics` the memory order is a constant expression now: `MemoryOrder`
+  is `static[MemoryOrderKind]`, where `MemoryOrderKind` is the enum that
+  `MemoryOrder` used to be. The C and C++ compilers pick the order when they
+  expand the atomic operation, so an order that is not constant there silently
+  degrades to `seq_cst` (GCC) or to a switch over the order (Clang). A wrapper
+  that declares its own parameter as `MemoryOrder` forwards the constant
+  through it and needs no change:
+
+  ```nim
+  proc load(futex: var Futex; order: MemoryOrder): uint32 {.inline.} =
+    futex.value.load(order)
+  ```
+
+  A type class may only be used once per signature, so the two orders of
+  `compareExchange` are `success: MemoryOrder; failure: FailureOrder`; a wrapper
+  that passes both on has to do the same. Use `MemoryOrderKind` where a concrete
+  type is required - a variable, an object field, a `seq` of orders, a return
+  type or iteration over the orders - and write the `case` over the order
+  yourself where it really has to be computed at run time.
 - `items` for `array` now yields `lent T`, as it already did for `seq` and
   `openArray`, instead of a copy of each element. A closure cannot capture a
   `lent` value, so a closure that captures the loop variable of such a `for`
@@ -79,6 +102,48 @@ parameter and result types, not just their source-level shape. Use
 - `std/net` and `std/asyncnet` now also check the certificate host name on
   Windows. Before, the check was skipped there because `X509_check_host` was
   imported from the wrong DLL (libssl instead of libcrypto).
+
+- With `--mm:arc` and `--mm:orc`, a variable of a nested scope at module level
+  that a routine declared in that scope names (a closure, for example) is now
+  destroyed at the end of the program instead of at the end of the scope.
+  Before, the routine read freed memory once the scope had ended. Other
+  variables of the scope are destroyed with the scope as before.
+
+- An object that has a field whose type declares `=wasMoved` with `{.error.}` can
+  no longer be moved either, like it already could not be copied if the field
+  declared `=copy` or `=sink` with `{.error.}`.
+
+- `Thread[T]` can no longer be moved: returning a `Thread`, or an object that
+  contains one, from a routine, or assigning it, is now a compile-time error.
+  Before, the running thread kept pointing at the object it was started on, which
+  was zeroed by the move. Declare the `Thread` where it is started, as a global,
+  a local or a field of an object that is not moved, and pass it by `var` or `ptr`.
+- A conversion involving a range type no longer keeps the l-value of its
+  operand, so it cannot be passed to a `var` parameter: `inc int(r)` and
+  `proc p(x: var int)` called with `int(r)` for `r: range[0..5]` are errors,
+  and so is the same for a tuple whose element types differ by a range type.
+  Before, the callee could store a value the range excludes without a range
+  check. Conversions between a `distinct` type and its base type are unchanged.
+
+- A conversion of a `ref` or `ptr` object to its parent type no longer keeps the
+  l-value of its operand, so it cannot be passed to a `var` parameter. Before,
+  `proc p(x: var Parent)` called with `Parent(child)` could store a parent object
+  into the variable of a `Child` and make later reads of its fields unsafe. Object
+  (not reference) conversions are unchanged.
+- On Linux 5.3 and later, `registerProcess` in `std/selectors` (and with it
+  `addProcess` in `std/asyncdispatch`) waits for the process with a pidfd
+  instead of a signalfd for `SIGCHLD`. It now reports a child that ended
+  before it was registered, which before was never reported, and a process
+  that is not a child. It raises `IOSelectorsException` for a pid that does
+  not exist, as on the BSDs and macOS. Older kernels use the signalfd as
+  before.
+- A `--cc:` switch given on the command line is now visible while the
+  `nim.cfg`/`config.nims` configuration files are evaluated: a config file's
+  `cc` setting no longer clobbers it first, so `@if clang:`/`@if gcc:` blocks
+  and NimScript's `defined(clang)`/`defined(gcc)` see the compiler chosen on
+  the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
+  during config-file evaluation even when `--cc:` was passed (bug #26943).
+
 
 ## Standard library additions and changes
 
@@ -157,6 +222,10 @@ parameter and result types, not just their source-level shape. Use
 - `min`, `max`, and `sequtils`' `minIndex`, `maxIndex` and `minmax` for `openArray`s now accept a comparison function.
 - `system.substr` implementation now uses `copymem` (wrapped C `memcpy`) for copying data, if available at compilation.
 - `system.newStringUninit` is now considered free of side-effects allowing it to be used with `--experimental:strictFuncs`.
+- `xmlparser.parseXml` and `xmlparser.loadXml` no longer have the effect `Exception`;
+  they raise `XmlError`, `IOError`, `OSError` and `ValueError`.
+- `htmlparser.parseHtml` and `htmlparser.loadHtml` no longer have the effect
+  `Exception`; they raise `IOError`, `OSError` and `ValueError`.
 - `os.moveFile`, `os.copyFileWithPermissions` and `os.copyDirWithPermissions`
   no longer have the effect `Exception`; they raise `OSError` and `IOError`.
 - `dynlib.loadLibPattern` and `dynlib.checkedSymAddr` no longer have the
@@ -174,6 +243,9 @@ parameter and result types, not just their source-level shape. Use
 - `std/uri`: The `?` operator now appends query parameters to an existing query
   string instead of replacing it. Fixes [#19782](https://github.com/nim-lang/Nim/issues/19782).
 - `std/jsonutils`: `fromJson` now throws an exception when converting to `array`/`seq` if the JSON isn't an array instead of silently failing
+- `std/jsonutils`: `fromJson` for `HashSet`, `OrderedSet`, `Table` and `OrderedTable` now raises
+  `ValueError` (via `checkJson`) when the JSON has the wrong kind, instead of an `AssertionDefect`
+  (or, with `-d:danger`, silently accepting it). Fixes [#26958](https://github.com/nim-lang/Nim/issues/26958).
 - `std/strutils`: `rsplit` with a string separator that can overlap itself
   (e.g. `".."`, `"aa"`) no longer matches bytes already consumed by the
   separator to its right, so `"a...b".rsplit("..")` is `@["a.", "b"]` instead of
@@ -185,6 +257,13 @@ parameter and result types, not just their source-level shape. Use
   (e.g. ``[^\n]``) raise `EInvalidPeg` instead of `IndexDefect`. An empty
   capture `{}` with no previous capture is now a no-op instead of
   underflowing the matcher's capture array.
+- `std/pegs`: truncated patterns such as ``[a``, ``{`` or ``{@`` no longer read
+  past the end of the pattern. `{` and `{@` now raise `EInvalidPeg` instead of
+  `IndexDefect`.
+- The checks of preconditions on the caller's arguments in `std/times` (the `DateTime`
+  getters and the calendar helpers that take a day, month and year), `std/xmltree` (the node kind of
+  `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
+  `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
 
 ## Language changes
 
@@ -267,9 +346,18 @@ parameter and result types, not just their source-level shape. Use
 
 ## Compiler changes
 
+- The new switch `--reportLargeStackObjects:N` makes the C/C++ backends report
+  every local variable or compiler temporary that occupies at least `N` bytes
+  of stack space, via the new warning `LargeStackObject`. Combined with
+  `--warningAsError:LargeStackObject` it turns an accidental stack copy of a
+  huge object into a compile error.
+
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
   reload now stops the program with a message naming the global.
+
+- Hot code reloading does the same for a `{.threadvar.}` whose type changed:
+  the slot kept for a thread was read with the new layout.
 
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.
@@ -301,11 +389,30 @@ parameter and result types, not just their source-level shape. Use
   to dispatch before; `std/logging` works with it now. A thread-local
   variable keeps its value, for each thread, when its module is reloaded.
 
+- A new warning, `UnreachableExcept`, reports an `except` branch for a type
+  whose base type an earlier branch of the same `try` already catches: such a
+  branch never runs. A subtype listed next to its base type in one branch
+  (`except ValueError, KeyError:`) is not reported, since the branch runs.
+
+- A new parser warning, `NotCmp`, reports `not` as the left operand of a
+  comparison: `not a == b` is `(not a) == b`, which for an integer `a`
+  compares its bitwise complement. The meaning of the code does not change;
+  adding parentheses silences the warning.
+
+- The pragmas `compile`, `link`, `passC`, `passL` and `localPassC` act on the
+  whole module, so the compiler now rejects them inside a routine with an error
+  that says so. Before, `localPassC` there stopped a compiler built with
+  assertions, and the others were accepted. Move the pragma to module level.
+
 ## Tool changes
 
 - Added `--raw` flag when generating JSON docs to not render markup.
 - Added `--stdinfile` flag to name of the file used when running program from stdin (defaults to `stdinfile.nim`)
 - Added `--styleCheck:warning` flag to treat style check violations as warnings.
+- `nim ic` shows a single `[NN%]` progress line (frontend 0..50%, backend
+  51..100%, ending in `[100%] done`) instead of the per-module `.` and `CC:`
+  output when stdout is a terminal and `--verbosity` is 1 (the default).
+  Warnings and errors are still shown.
 
 ## Documentation changes
 

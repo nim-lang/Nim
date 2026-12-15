@@ -797,7 +797,10 @@ proc binaryArith(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
     res = cCast(t, cOp(Sub, ot, cCast(ot, ra), cCast(ot, rb)))
   of mMulU:
     let t = getType()
-    let ot = cUintType(s)
+    # C promotes operands narrower than `int` to signed `int`, so a 16 bit
+    # multiplication such as 65535 * 65535 would overflow (undefined behaviour).
+    # Multiply in at least 32 bits and truncate back to the result type.
+    let ot = cUintType(max(s, 32))
     res = cCast(t, cOp(Mul, ot, cCast(ot, ra), cCast(ot, rb)))
   of mDivU:
     let t = getType()
@@ -1895,25 +1898,6 @@ proc genFieldObjConstr(p: BProc; ty: PType; useTemp, isRef: bool; nField: PNode;
   else:
     expr(p, val, tmp2)
 
-proc mentionsSym(n: PNode; s: PSym): bool =
-  # `typeof(x)` in `typeof(x)(f: v)` does not read `x` (bug #26417):
-  if n.isCompileTimeOnlyNode: return false
-  if n.kind == nkSym: return n.sym == s
-  for i in 0..<n.safeLen:
-    if mentionsSym(n[i], s): return true
-  result = false
-
-proc constrAliasFlags(dest, constr: PNode): set[PartFlag] =
-  ## The common `dest = Constr(...)` where `dest` is `x` or `x[]` (a `var`
-  ## parameter or a `ref`) and `x` is not mentioned by the constructor needs no reverse
-  ## check: it would treat every read of a value whose type can be part of
-  ## `dest`'s type as an alias and produce a needless temporary (bug #26274).
-  let x = if dest != nil and dest.kind in {nkHiddenDeref, nkDerefExpr}: dest[0] else: dest
-  if x != nil and x.kind == nkSym and not mentionsSym(constr, x.sym):
-    result = {pfStructural}
-  else:
-    result = {pfStructural, pfBidirectional}
-
 proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # inheritance in C++ does not allow struct initialization so
   # we skip this step here:
@@ -1944,7 +1928,11 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # evaluated into field sized temporaries first instead of constructing the
   # whole (potentially huge) object in a temporary (bug #26417).
   var hoisted: seq[TLoc] = @[]
-  if not useTemp and isPartOf(d.lode, e, constrAliasFlags(d.lode, e)) != arNo:
+  # The reverse check (`pfBidirectional`) is required: a field value can read
+  # the destination through another `var` parameter or a pointer (bug
+  # #26687). It is decided by the roots of the locations the values read, so a
+  # read of a local or of an unrelated parameter does not count (bug #26904).
+  if not useTemp and isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo:
     for it in sonsFrom(e, 1):
       if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
         useTemp = true
@@ -1952,7 +1940,7 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
     if not useTemp:
       for it in sonsFrom(e, 1):
         let val = it.secondSon
-        if nfPreventCg in it.flags or val.kind in nkLiterals or val.isCompileTimeOnlyNode:
+        if nfPreventCg in it.flags or isInertValue(val):
           hoisted.add default(TLoc)
         else:
           var v = getTemp(p, val.typ)
@@ -2994,7 +2982,13 @@ proc genMagicExpr(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
   case op
   of mAsgn:
     let kind = if e.firstSon.sym.name.s == "=sink": nkSinkAsgn else: nkAsgn
-    let lhs = e.secondSon.skipHiddenAddr
+    let arg = e.secondSon
+    var lhs = arg.skipHiddenAddr
+    if lhs == arg and arg.typ != nil and
+        arg.typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
+      # the argument is already an address (e.g. a `var T` parameter that is
+      # passed on), so we need to dereference it (bug #26772):
+      lhs = newDeref(arg)
     let n = newTreeI(kind, e.info, lhs, son(e, 2))
     n.typ = e.typ
     cow(p, son(e, 2))
@@ -3159,6 +3153,10 @@ proc genMagicExpr(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
       # - in the case of hot code-reloading we generate function pointers instead
       #   of forward declarations and in C++ it is an error to redefine a global
       let wasDeclared = containsOrIncl(p.module.declaredProtos, prc.id)
+      if wasDeclared and p.hcrOn:
+        # The other order: the proc behind the magic was declared first (by a
+        # `cgsym` of its own), so the genCall must not declare it again.
+        p.module.declaredProtos.incl opr.id
       # Make the function behind the magic get actually generated - this will
       # not lead to a forward declaration! The genCall will lead to one.
       cgsym(p.module, $opr.loc.snippet)
@@ -3546,9 +3544,10 @@ proc genConstHeader(m, q: BModule; p: BProc, sym: PSym) =
           getModuleDllPath(q, sym),
           '"' & sym.loc.snippet & '"')
   else:
+    # unmarked: a name at the artifact's top level would be a liveness root
     var headerDecl = newBuilder("")
     headerDecl.addDeclWithVisibility(Extern):
-      headerDecl.addVar(kind = Local, name = sym.loc.snippet,
+      headerDecl.addVar(kind = Local, name = stripCnifMarks(sym.loc.snippet),
         typ = constType(getTypeDesc(m, sym.loc.t, dkVar)))
     m.s[cfsData].add(extract(headerDecl))
     if sfExportc in sym.flags and p.module.g.generatedHeader != nil:
@@ -3566,14 +3565,17 @@ proc genConstDefinition(q: BModule; p: BProc; sym: PSym) =
     # Each `cg` process that demands this const emits its definition
     # (emit-everywhere). Always declare it first (the data analogue of a proc
     # prototype) so a TU whose copy the merge stage drops still has a valid
-    # declaration; wrap the definition as a droppable `'d'` unit the merge
-    # stage assigns to a single owner.
+    # declaration; wrap the definition as a droppable `'u'` unit the merge
+    # stage assigns to a single owner. It is no root (its uses are marked)
+    # unless C code may name it, or HCR registers it from the module's init
+    # under its `_const` name, which no marked use refers to.
     let cname = stripCnifMarks(actualConstName)
     var decl = newBuilder("")
     decl.addDeclWithVisibility(Extern):
-      decl.addVar(kind = Local, name = actualConstName, typ = td)
+      decl.addVar(kind = Local, name = cname, typ = td)
     q.s[cfsData].add(extract(decl))
-    q.s[cfsData].add(cnifDefDirective(cname, "d", icNifName(q, sym)))
+    q.s[cfsData].add(cnifDefDirective(cname,
+      if sfExportc in sym.flags or q.hcrOn: "d" else: "u", icNifName(q, sym)))
     q.s[cfsData].add(extract(data))
     q.s[cfsData].add(cnifEndDefs())
     q.icDataDefs.add (cname, icNifName(q, sym))
