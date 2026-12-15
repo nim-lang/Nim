@@ -1,10 +1,13 @@
 discard """
-  output: '''3 d
+  output: '''@[1] @["a"] @["local"]
+3 d
 done'''
 """
 
 # IC: a routine whose check fails inside `compiles` is not emitted, though it
 # is serialized as the owner of a type declared or used in it.
+
+import mcompileslocaltype
 
 proc id[T](x: T) = discard
 proc run(f: proc(x: int)) = f(1)
@@ -25,6 +28,41 @@ static:
     id(L(1))
     nope()
   ))
+
+# the hooks lifted for a type local to the anonymous proc
+reject((proc() =
+  type L = object
+    s: string
+  proc f(x: L): L = x
+  discard f(L())
+  1.nope()
+))
+
+# a type instance of a type local to the anonymous proc
+reject((proc() =
+  type L = object
+    s: string
+  var x: seq[L]
+  x.add L()
+  1.nope()
+))
+
+# a generic of another module, with a local type of its own
+reject((proc() =
+  type L = object
+    s: string
+  discard mk(L())
+  1.nope()
+))
+
+# a type local to a routine of the program keeps its hooks
+proc local(): string =
+  type Q = object
+    s: seq[string]
+  let q = Q(s: @["local"])
+  $q.s
+
+echo mk(1), " ", mk("a"), " ", local()
 
 # a named proc, used in the probe
 reject:
