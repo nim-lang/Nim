@@ -66,5 +66,15 @@ try:
   let changed = both(@["c", "-r", "--out:" & dir / "prog-env", "env.nim"])
   same "putEnv", changed
   doAssert changed.on.stdout.strip == "7", $changed
+
+  # ... and one that also prints shows it once from the second run on, as the
+  # plain load does (the first run has run it in the producer as well)
+  config "echo \"config-echo\"\nputEnv(\"NIM_TPCF_VALUE\", \"8\")\n"
+  for i in 1..3:
+    let r = run(@["check", "--hints:off", "--skipUserCfg", "--precompiledConfig:on",
+                  "--nimcache:" & dir / "nc-print-env", "main.nim"])
+    doAssert r.code == 0, r.stderr
+    if i > 1:
+      doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
 finally:
   removeDir(dir)

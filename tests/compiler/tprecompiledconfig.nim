@@ -67,12 +67,19 @@ echo cfgValue
   discard build("5")
   removeFile(dir / "config.nims")
   discard build("0")
-  # a script that changes the process cannot be replayed: never reuse its artifact
+  # a script that changes the process cannot be replayed (tprecompiledfallback
+  # looks at what it does): the later runs load it in the compiling process,
+  # without a producer, as long as nothing it was made from has changed
   config "putEnv(\"NIM_TPCC_SIDE\", \"1\")\nswitch(\"define\", \"cfgValue=9\")\n"
   discard build("9")
-  let volatileMade = artifactTime()
+  let processMade = artifactTime()
   discard build("9")
-  doAssert artifactTime() != volatileMade, "a config that calls putEnv was reused"
+  doAssert artifactTime() == processMade, "a producer ran for a config that calls putEnv"
+  # ... and when it is edited, the artifact is made again
+  config "switch(\"define\", \"cfgValue=8\")\n"
+  discard build("8")
+  doAssert artifactTime() != processMade, "the edited config was not produced again"
+  discard build("8")
   # the command line
   discard build("6", ["-d:cfgValue=6"])
   # what NimScript says through a proc rather than a switch: patchFile

@@ -270,7 +270,10 @@ proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): 
   ## so this needs no out-of-band knowledge of which `nim.cfg`s were read.
   ## `changesProcess` is set when the config script changed the process
   ## ("process" probe: working directory, environment), which a replay cannot
-  ## do for the process that replays it. `printsOutput` is set when it wrote to
+  ## do for the process that replays it, and no input of the config has changed
+  ## (such an artifact is always reported as stale: `nim ic` has no process to
+  ## change).
+  ## `printsOutput` is set when it wrote to
   ## the console ("output" probe, `echo`), which a replay does not repeat.
   if not fileExists(configFile): return true
   let modtime = getLastModificationTime(configFile)
@@ -289,6 +292,7 @@ proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): 
     return true
   var version = ""
   var depsChanged = false
+  var sawProcess, sawVolatile = false
   c.loopInto:
     if c.kind == TagLit and c.cursorTagId == metaTag:
       c.loopInto:
@@ -308,9 +312,10 @@ proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): 
             else:
               skip c
           if parts.len == 3:
-            if parts[0] == "process": changesProcess = true
             if parts[0] == "output": printsOutput = true
-            if probeChanged(parts[0], parts[1], parts[2]):
+            if parts[0] == "process": sawProcess = true
+            elif parts[0] == "volatile": sawVolatile = true
+            elif probeChanged(parts[0], parts[1], parts[2]):
               depsChanged = true
         else:
           skip c
@@ -335,7 +340,12 @@ proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): 
     else:
       skip c
   endRead(c)
-  result = depsChanged or version != IcConfigVersion
+  # `changesProcess`: no input of the config has changed. It has to run in the
+  # process that uses it, whatever else it does (a command it runs is no
+  # reason to run it again before that).
+  if sawProcess and not depsChanged and version == IcConfigVersion:
+    changesProcess = true
+  result = depsChanged or sawProcess or sawVolatile or version != IcConfigVersion
 
 proc sourcesChanged*(configFile: string): bool =
   var changesProcess, printsOutput = false
@@ -467,6 +477,13 @@ proc ensureIcConfig*(conf: ConfigRef) =
     $getFileSize(exe) & ":" & $getLastModificationTime(exe).toUnix &
     "\n--cwd:" & getCurrentDir() # relative paths a config file probes
   let argsChanged = not fileExists(argsPath) or readFile(argsPath) != argsContent
+  if not isIc and not argsChanged and fileExists(outPath):
+    # What the artifact recorded about this command line: a config that changes
+    # the process is loaded by this process right away, without a producer that
+    # would run it (and print what it prints) once more.
+    var changesProcess, printsOutput = false
+    discard checkArtifact(outPath, changesProcess, printsOutput)
+    if changesProcess: return
   if not fileExists(outPath) or argsChanged or sourcesChanged(outPath):
     createDir(cacheDir)
     let started = getTime()
@@ -516,10 +533,10 @@ proc ensureIcConfig*(conf: ConfigRef) =
       if changesProcess:
         # The config changed this process's working directory or environment
         # (`cd`, `putEnv`): only a run of the config in the process itself does
-        # that, so it is loaded the plain way below. The artifact is stored like
-        # any other, but never stamped, and its "process" probe makes every later
-        # run stale.
-        removeFile(argsPath)
+        # that, so it is loaded the plain way below. The artifact and its stamp
+        # are stored, and the next run, seeing the "process" probe, loads the
+        # config plainly without a producer.
+        writeFile(argsPath, argsContent)
       elif printsOutput:
         # The config printed: the producer showed it to the user in this run, and
         # a replay would not show it again. Without the `.args` stamp the next
@@ -528,8 +545,6 @@ proc ensureIcConfig*(conf: ConfigRef) =
       else:
         writeFile(argsPath, argsContent)
       setLastModificationTime(outPath, started)
-    if changesProcess:
-      rawMessage(conf, hintUser, "precompiled config not used: a config script changes the working directory or the environment")
-      return
+    if changesProcess: return
   conf.icConfigOfPlainCommand = not isIc
   conf.icPreparsedConfig = outPath
