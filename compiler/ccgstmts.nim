@@ -476,7 +476,8 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
         makeCString($hashTypeLayout(v.loc.t, p.config)),
         traverseProc,
         cCast(ptrType(CPointer), cAddr(v.loc.snippet))))
-  if value.kind != nkEmpty and valueAsRope.len == 0:
+  if value.kind != nkEmpty and valueAsRope.len == 0 and
+      not (sfGlobal in v.flags and initsInlineGlobalElsewhere(p.module, v)):
     genLineDir(targetProc, vn)
     if not isCppCtorCall:
       backendEnsureMutable v

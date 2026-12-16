@@ -1066,6 +1066,7 @@ proc assignLocalVar(p: BProc; n: PNode) =
 include ccgthreadvars
 
 proc varInDynamicLib(m: BModule, sym: PSym)
+proc genVarPrototype(m: BModule, n: PNode)
 
 proc setDynLibSymbolName(m: BModule; sym: PSym; name: Rope): Rope =
   # Multiple translation units can share this symbol. Save the import name
@@ -1143,6 +1144,15 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
       initializer = initializer,
       initializerKind = initializerKind)
 
+proc initsInlineGlobalElsewhere(m: BModule; s: PSym): bool =
+  ## bug #26976: an `.inline` proc is emitted in every module calling it; the
+  ## first of them initializes its `.global` variables, the others must not.
+  if s.owner.kind in routineKinds and s.owner.typ.callConv == ccInline:
+    result = m.g.inlineGlobalInits.mgetOrPut(s.id, m.module.position) !=
+      m.module.position
+  else:
+    result = false
+
 proc assignGlobalVar(p: BProc; n: PNode; value: Rope) =
   let s = n.sym
   if s.loc.k == locNone:
@@ -1167,6 +1177,13 @@ proc assignGlobalVar(p: BProc; n: PNode; value: Rope) =
     return
   useHeader(p.module, s)
   if lfNoDecl in s.loc.flags: return
+  if s.owner.kind in routineKinds and s.owner.typ.callConv == ccInline:
+    # bug #26976: an `.inline` proc is emitted in every module calling it,
+    # but its `.global` and `.threadvar` variables must be defined only once
+    let q = findPendingModule(p.module, s)
+    if q != p.module:
+      assignGlobalVar(q.initProc, n, value)
+      genVarPrototype(p.module, n)
   if not containsOrIncl(p.module.declaredThings, s.id):
     if p.config.cmd == cmdNifC and sfImportc notin s.flags:
       p.module.icDataDefs.add (stripCnifMarks(s.loc.snippet),
@@ -1244,7 +1261,6 @@ proc getLabel(p: BProc): TLabel =
 proc fixLabel(p: BProc, labl: TLabel) =
   p.s(cpsStmts).addLabel(labl)
 
-proc genVarPrototype(m: BModule, n: PNode)
 proc requestConstImpl(p: BProc, sym: PSym)
 proc genStmts(p: BProc, t: PNode)
 proc expr(p: BProc, n: PNode, d: var TLoc)
@@ -3332,6 +3348,9 @@ proc handleProcGlobals(m: BModule) =
   var procGlobals: seq[PNode] = move m.g.graph.procGlobals
 
   for i in 0..<procGlobals.len:
+    if procGlobals[i][0].kind == nkSym and
+        initsInlineGlobalElsewhere(m, procGlobals[i][0].sym):
+      continue
     var stmts = newBuilder("")
 
     # fixes recursive calls #24997
