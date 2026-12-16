@@ -1302,21 +1302,21 @@ proc runJsonBuildInstructions*(conf: ConfigRef; jsonFile: AbsoluteFile) =
     writeBuildState(conf, bcache)
 
 proc spawnCodegenSubprocess*(conf: ConfigRef) =
-  ## Spawns a separate nim process with --compileOnly to perform
+  ## Spawns a separate nim process with --codegenChild to perform
   ## Nim-to-C code generation, then runs the C compile/link steps from the
   ## generated JSON build instructions. This reclaims the Nim compiler's memory
   ## before proceeding with C compilation.
 
   # The subprocess args consist of the existing args and options up to the
-  # project file with `--compileOnly` injected first - anything after the project
+  # project file with `--codegenChild` injected first - anything after the project
   # file is meant for running the project (`-r`) so we should have exactly two
   # non-option arguments.
   # We also disable the conf hint since it would otherwise show twice as the
   # config files get parsed by both processes.
-  var subArgs = @["--compileOnly", "--hint[Conf]:off"]
+  var subArgs = @["--codegenChild", "--hint[Conf]:off"]
   # The child replays the very config this process replayed (see
   # `icconfig.ensureIcConfig`); left alone it would find its own arguments
-  # different (`--compileOnly`), produce another artifact and make the two
+  # different (`--codegenChild`), produce another artifact and make the two
   # disagree about what the config said.
   if conf.icPreparsedConfig.len > 0:
     subArgs.add "--icPreparsedConfig:" & conf.icPreparsedConfig
