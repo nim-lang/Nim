@@ -494,8 +494,11 @@ proc tryConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
 const
   errConstExprExpected = "constant expression expected"
 
-proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
+proc semConstExprChecked(c: PContext, n: PNode; checked: var PNode;
+                          expectedType: PType = nil): PNode =
+  ## Like 'semConstExpr'; 'checked' is the type checked 'n' that was evaluated.
   var e = semExprWithType(c, n, expectedType = expectedType)
+  checked = e
   if e == nil:
     localError(c.config, n.info, errConstExprExpected)
     return n
@@ -519,6 +522,10 @@ proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
       result = fixupTypeAfterEval(c, result, e, producedClosure)
       if producedClosure:
         result = nil
+
+proc semConstExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
+  var checked: PNode = nil
+  result = semConstExprChecked(c, n, checked, expectedType)
 
 proc semExprFlagDispatched(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode =
   if efNeedStatic in flags:

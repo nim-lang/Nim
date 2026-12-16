@@ -676,6 +676,17 @@ proc isOpImpl(c: PContext, n: PNode, flags: TExprFlags): PNode =
   result = newIntNode(nkIntLit, ord(res))
   result.typ = n.typ
 
+proc withDeclarations(decls: seq[PNode]; n: PNode): PNode =
+  ## Puts the name-only declarations 'decls' (see 'operandDeclarations') before
+  ## 'n', which replaces an operand or a condition that is not evaluated
+  ## (#19287).
+  if decls.len == 0: return n
+  let isExpr = n.typ != nil and n.typ.kind != tyVoid
+  result = newNodeI(if isExpr: nkStmtListExpr else: nkStmtList, n.info)
+  for d in decls: result.add d
+  result.add n
+  if isExpr: result.typ = n.typ
+
 proc semIs(c: PContext, n: PNode, flags: TExprFlags): PNode =
   if n.len != 3 or n[2].kind == nkEmpty:
     localError(c.config, n.info, "'is' operator takes 2 arguments")
@@ -687,6 +698,7 @@ proc semIs(c: PContext, n: PNode, flags: TExprFlags): PNode =
   var liftLhs = true
 
   n[1] = semExprWithType(c, n[1], {efDetermineType, efWantIterator})
+  let operand = n[1]
   if n[2].kind notin {nkStrLit..nkTripleStrLit}:
     let t2 = semTypeNode(c, n[2], nil)
     n[2] = newNodeIT(nkType, n[2].info, t2)
@@ -722,6 +734,10 @@ proc semIs(c: PContext, n: PNode, flags: TExprFlags): PNode =
       return
 
   result = isOpImpl(c, n, flags)
+  # the operand is not evaluated but a name it declares stays visible (#19287)
+  var decls: seq[PNode] = @[]
+  operandDeclarations(operand, decls)
+  result = withDeclarations(decls, result)
 
 proc semOpAux(c: PContext, n: PNode) =
   const flags = {efDetermineType, efAllowSymChoice}
@@ -2845,7 +2861,10 @@ proc semNimvmBranch(c: PContext, n: PNode, flags: TExprFlags): PNode =
     c.config.warningAsErrors = oldWarningAsErrors
     c.features = oldFeatures
 
-proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
+proc semWhenImpl(c: PContext, n: PNode, semCheck: bool;
+                 decls: var seq[PNode]): PNode =
+  # 'decls' receives the declarations of the names that the evaluated
+  # conditions declare; they stay visible after the condition (#19287).
   # If semCheck is set to false, ``when`` will return the verbatim AST of
   # the correct branch. Otherwise the AST will be passed through semStmt.
   result = nil
@@ -2898,7 +2917,9 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
             setResult(it[1])
             return # we're not in nimvm and we already have a result
       else:
-        let e = forceBool(c, semConstExpr(c, it[0]))
+        var checked: PNode = nil
+        let e = forceBool(c, semConstExprChecked(c, it[0], checked))
+        operandDeclarations(checked, decls)
         if e.kind != nkIntLit:
           # can happen for cascading errors, assume false
           # InternalError(n.info, "semWhen")
@@ -2930,6 +2951,11 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
     result.typ = typ
     if n.len == 1:
       result.add(newTree(nkElse, newNode(nkStmtList)))
+
+proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
+  var decls: seq[PNode] = @[]
+  result = semWhenImpl(c, n, semCheck, decls)
+  if semCheck: result = withDeclarations(decls, result)
 
 proc semSetConstr(c: PContext, n: PNode, expectedType: PType = nil): PNode =
   result = newNodeI(nkCurly, n.info)
@@ -3711,12 +3737,13 @@ proc semExpr(c: PContext, n: PNode, flags: TExprFlags = {}, expectedType: PType 
     if efWantStmt in flags:
       result = semWhen(c, n, true)
     else:
-      result = semWhen(c, n, false)
+      var decls: seq[PNode] = @[]
+      result = semWhenImpl(c, n, false, decls)
       if result == n:
         # This is a "when nimvm" stmt.
         result = semWhen(c, n, true)
       else:
-        result = semExpr(c, result, flags, expectedType)
+        result = withDeclarations(decls, semExpr(c, result, flags, expectedType))
   of nkBracketExpr:
     checkMinSonsLen(n, 1, c.config)
     result = semArrayAccess(c, n, flags, expectedType)

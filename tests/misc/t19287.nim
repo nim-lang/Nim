@@ -16,10 +16,20 @@ shared: 0
 nested: 0 0
 initializer does not run: 0
 const: 8 8
+is: true 0
+when: 0
+when without branch: 0
+proc is: true 0
+proc when: 0
+generic is: true 0 0
+is and when: 0
+the value of the name: 0
+initializer does not run for is and when: 0
 '''
 """
 
-# Given a name declared inside the operand of sizeof or alignof (#19287),
+# Given a name declared inside the operand of sizeof or alignof, the left
+# operand of is or a when condition (#19287),
 # When the name is used after the operand,
 # Then the backend declares it with the default value of its type, and the
 # initializer is not run.
@@ -105,3 +115,45 @@ block:
 const cs = sizeof((let kc = 1'i64; kc))
 const ca = alignof((let kc2 = 1'i64; kc2))
 echo "const: ", cs, " ", ca
+
+# the left operand of 'is' and a 'when' condition
+let c1 = (let k3 = 3; k3) is int
+echo "is: ", c1, " ", k3
+
+when (let k4 = 4; k4 == 4):
+  echo "when: ", k4
+else:
+  doAssert false
+
+when (let k9 = 9; k9 == 0):
+  doAssert false
+echo "when without branch: ", k9
+
+proc q() =
+  let c = (let k3 = 7; k3) is int
+  echo "proc is: ", c, " ", k3
+  when (let k4 = 8; k4 == 8):
+    echo "proc when: ", k4
+  else:
+    doAssert false
+q()
+
+proc h[T](x: T) =
+  let c = (let k2 = x; k2) is T
+  when (let k3 = 3; k3 == 3):
+    echo "generic is: ", c, " ", k2, " ", k3
+  else:
+    doAssert false
+h(1)
+
+# an `is` in a `when` condition
+when ((let ki = 1; ki) is int):
+  echo "is and when: ", ki
+
+# the initializer is not run by 'is' or 'when' either
+block:
+  let c = (let kk = f(); kk) is int
+  when (let kw = 5; kw == 5):
+    echo "the value of the name: ", kw
+  doAssert c
+  echo "initializer does not run for is and when: ", calls
