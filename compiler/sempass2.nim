@@ -1537,7 +1537,9 @@ proc track(tracked: PEffects, n: PNode) =
   of nkTryStmt: trackTryStmt(tracked, n)
   of nkPragma: trackPragmaStmt(tracked, n)
   of nkAsgn, nkFastAsgn, nkSinkAsgn:
-    track(tracked, n[1])
+    if n[1].typ == nil or n[1].typ.kind != tyError:
+      # an erroneous rhs can be unchecked, bug #26866
+      track(tracked, n[1])
     initVar(tracked, n[0], volatileCheck=true)
     invalidateFacts(tracked.guards, n[0])
     inc tracked.leftPartOfAsgn
@@ -1728,6 +1730,11 @@ proc track(tracked: PEffects, n: PNode) =
       track(tracked, n[1])
       if tracked.owner.kind != skMacro:
         createTypeBoundOps(tracked, n.typ, n.info)
+        if n.typ.skipTypes(abstractInst).kind in {tyString, tySequence}:
+          # injectdestructors copies the operand of such a cast (`passCopyToSink`),
+          # so its type needs hooks too. Lift them here, with a sem context: the
+          # on-demand lift in the backend (IC) cannot instantiate `setLen`; #26928.
+          createTypeBoundOps(tracked, n[1].typ, n[1].info)
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
     if optRangeCheck in tracked.currOptions and
         conversionCanRaiseDefect(tracked.config, n.typ, n[1].typ):
@@ -2016,8 +2023,10 @@ proc trackProc*(c: PContext; s: PSym, body: PNode) =
   let raisesSpec = effectSpec(p, wRaises)
   if not isNil(raisesSpec):
     let useWarning = s.name.s == "=destroy"
+    # the spec of a generic covers all of its instances; a single instance
+    # that does not raise a listed exception does not make it superfluous:
     checkRaisesSpec(g, useWarning, raisesSpec, t.exc, "can raise an unlisted exception: ",
-                    hints=on, subtypeRelation, hintsArg=s.ast[0], unknownRaises = t.unknownRaises)
+                    hints = sfFromGeneric notin s.flags, subtypeRelation, hintsArg=s.ast[0], unknownRaises = t.unknownRaises)
     # after the check, use the formal spec:
     effects[exceptionEffects] = raisesSpec
   else:

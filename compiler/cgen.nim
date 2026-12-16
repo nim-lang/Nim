@@ -667,6 +667,9 @@ proc genLineDir(p: BProc; t: PNode) =
       (p.prc == nil or sfPure notin p.prc.flags) and t.info.fileIndex != InvalidFileIdx:
       if freshLine:
         p.s(cpsStmts).addLineEnd(genPostprocessDir("nimln", $line, $t.info.fileIndex.int32))
+        # `#line` describes the line that FOLLOWS it and the `nimln_` line took
+        # that place, so restate it for the statement itself (bug #25923)
+        genCLineDir(p.s(cpsStmts), t.info.fileIndex, line, p, t.info, lastFileIndex)
 
 proc accessThreadLocalVar(p: BProc, s: PSym)
 proc emulatedThreadVars(conf: ConfigRef): bool {.inline.}
@@ -1099,7 +1102,8 @@ proc useHcrThreadVar(m: BModule, s: PSym) =
   if lfIndirect notin s.loc.flags:
     backendEnsureMutable s
     s.locImpl.snippet = cCast(ptrType(typ), cCall("hcrGetThreadVar",
-      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ)))
+      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ),
+      makeCString($hashTypeLayout(s.loc.t, m.config))))
     incl(s, lfIndirect)
 
 proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
@@ -1117,7 +1121,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     typ = constType(typ)
   if p.hcrOn:
     typ = ptrType(typ)
-  if p.config.cmd == cmdNifC and vis == Private and sfImportc notin s.flags:
+  if p.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
     # A `{.global.}` var (e.g. chronos's per-call-site `var loc {.global.} =
     # SrcLoc(...)`, or a gensym'd `var dummy`/`var topic` with no initializer)
     # declared inside a routine is emitted by every module that emit-everywhere's
@@ -1128,8 +1132,13 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     # globals too — they collide just the same. A module-level global has a
     # single claimant → its sole emitter is the owner merge keeps.
     let cname = stripCnifMarks(s.loc.snippet)
-    res.addDeclWithVisibility(Extern):
-      res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    if sfCodegenDecl in s.flags:
+      res.addDeclWithVisibility(Extern):
+        res.addVar(kind = Local, name = s.loc.snippet, typ = typ)
+    else:
+      # The declaration must carry the qualifiers of the definition below
+      # (`volatile`): C rejects two declarations that differ in them.
+      res.addVar(p.module, s, name = s.loc.snippet, typ = typ, visibility = Extern)
     res.add(cnifDefDirective(cname, "d", icNifName(p.module, s)))
     res.addVar(p.module, s,
       name = s.loc.snippet, typ = typ, visibility = vis,
@@ -1534,6 +1543,15 @@ proc cgsym(m: BModule, name: string) =
   let sym = magicsys.getCompilerProc(m.g.graph, name)
   if sym != nil:
     cgsymImpl m, sym
+    if m.config.cmd == cmdNifC and sym.kind in routineKinds:
+      # The caller writes `name` into the C text itself, unmarked: the merge
+      # stage cannot see that use, so it is recorded explicitly. Uses
+      # through `cgsymValue` (and `#name` in `ropecg`) carry the marked name.
+      # Inside a proc (or RTTI init) it is an invisible use of that definition.
+      let r = stripCnifMarks(sym.loc.snippet)
+      if m.icProcDepth > 0:
+        if r notin m.icProcUses: m.icProcUses.add r
+      elif r notin m.icCgsymRoots: m.icCgsymRoots.add r
   else:
     rawMessage(m.config, errGenerated, "system module needs: " & name)
 
@@ -1829,7 +1847,7 @@ proc resultDestructorCpp(p: BProc; prc: PSym; res: PSym; procBody: PNode): PNode
         arg = newTreeIT(nkHiddenAddr, res.info, makePtrType(res.typ, p.module.idgen), arg)
       result = newTreeI(nkCall, res.info, newSymNode(op), arg)
 
-proc genProcLvl3*(m: BModule, prc: PSym) =
+proc genProcLvl3Impl(m: BModule, prc: PSym) =
   if m.config.cmd == cmdNifC:
     fillBackendName(m, prc)
     if (prc.disamb and (InstanceDisambBit or HookDisambBit)) != 0'i32 and
@@ -1904,6 +1922,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
 
   # `=destroy(result)` to run when the body raises, see `resultDestructorCpp`:
   var resultCleanup: PNode = nil
+  var cleanedResult: PSym = nil
   if sfPure notin prc.flags and prc.typ.returnType != nil:
     if resultPos >= prc.ast.len:
       internalError(m.config, prc.info, "proc has no result symbol")
@@ -1920,6 +1939,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
         assignLocalVar(p, resNode)
         assert(res.loc.snippet != "")
         resultCleanup = resultDestructorCpp(p, prc, res, procBody)
+        if resultCleanup != nil: cleanedResult = res
         let paths = allPathsAsgnResult(p, procBody)
         if p.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc} and
             paths == InitSkippable and resultCleanup == nil:
@@ -2004,6 +2024,10 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
     p.s(cpsStmts).addLineEndIndent(" catch (...) {")
     genRestoreFrameAfterException(p)
     genStmts(p, resultCleanup)
+    # bug #26864: with NRVO plus g++'s return slot optimization for
+    # `dest = call()`, `result` can be the caller's `dest`, which the caller
+    # destroys again. Leave it in the moved-from state so that is a no-op.
+    resetLoc(p, cleanedResult.locImpl)
     p.s(cpsStmts).addLineEnd("throw;")
     p.s(cpsStmts).addLineEndDedent("}")
   icProfStop(tGenBody)
@@ -2061,7 +2085,12 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
     # cfsProcs emitters (NimMain block, trav markers, ...) never end up
     # inside a definition's span.
     var defFlags = ""
-    if sfExportc in prc.flags or sfConstructor in prc.flags: defFlags.add 'x'
+    # A compilerproc is `exportc` only to fix its C name: like in whole-program
+    # codegen it is generated when used, so it is no root (unless exported
+    # from a library).
+    if (sfExportc in prc.flags and sfCompilerProc notin prc.flags) or
+        sfConstructor in prc.flags or lfExportLib in prc.loc.flags:
+      defFlags.add 'x'
     if sfCompilerProc in prc.flags: defFlags.add 'c'
     if prc.kind == skMethod or sfDispatcher in prc.flags: defFlags.add 'm'
     if (prc.typ == nil or prc.typ.callConv != ccInline) and
@@ -2090,6 +2119,7 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
       if sfCppMember * prc.flags != {}: icNifName(m, prc)
       else: stripCnifMarks(prc.loc.snippet)
     m.s[cfsProcs].add(cnifDefDirective(defName, defFlags, icNifName(m, prc)))
+    for u in m.icProcUses: m.s[cfsProcs].add(cnifUse(u))
     let pushed = icTargetPush(m, prc)
     m.s[cfsProcs].add(extract(generatedProc))
     if pushed: icTargetPop(m)
@@ -2107,6 +2137,17 @@ proc genProcLvl3*(m: BModule, prc: PSym) =
           getModuleDllPath(m, prc),
           '"' & prc.loc.snippet & '"',
           cCast(CPointer, prc.loc.snippet & "_actual"))
+
+proc genProcLvl3*(m: BModule, prc: PSym) =
+  if m.config.cmd == cmdNifC:
+    # collect the compilerprocs `cgsym` demands by name for this proc's text
+    var saved = move m.icProcUses
+    inc m.icProcDepth
+    genProcLvl3Impl(m, prc)
+    dec m.icProcDepth
+    swap m.icProcUses, saved
+  else:
+    genProcLvl3Impl(m, prc)
 
 proc requiresExternC(m: BModule; sym: PSym): bool {.inline.} =
   result = (sfCompileToCpp in m.module.flags and
@@ -2396,8 +2437,14 @@ proc getCopyright(conf: ConfigRef; cfile: Cfile): Rope =
       result.add "/* Command for C compiler: assembled by the link stage\L" &
                  "   from every module's recorded C directives. */\L"
     else:
+      # The nimcache is where this file and its object live, so its location
+      # says nothing about how the file is compiled. Spelling it out would
+      # make the text, and with it every compiler cache keyed on the text,
+      # depend on where the cache directory is. The rest of the command stays,
+      # as a changed command has to recompile (see `shouldRecompile`).
+      let nimcache = getNimcacheDir(conf).string & DirSep
       result.add ("/* Command for C compiler:$n   $1 */$N") %
-          [rope(getCompileCFileCmd(conf, cfile))]
+          [rope(getCompileCFileCmd(conf, cfile).replace(nimcache, "$nimcache" & DirSep))]
 
 proc getFileHeader(conf: ConfigRef; cfile: Cfile): Rope =
   var res = newBuilder(getCopyright(conf, cfile))
@@ -3117,6 +3164,7 @@ proc genModule(m: BModule, cfile: Cfile): Rope =
     # close the definitions section: the init procs that follow belong to
     # the artifact's top level (always-run code, hence liveness roots)
     res.add(cnifEndDefs())
+    for r in m.icCgsymRoots: res.add(cnifUse(r))
 
   if m.s[cfsInitProc].buf.len > 0:
     moduleIsEmpty = false

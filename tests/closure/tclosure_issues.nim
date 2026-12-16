@@ -139,3 +139,21 @@ block: # bug #25321
   p2()
   p3() # segfaulted if p3 is assigned in the 'elif' block
   doAssert seen == @["@[1, 0, 0]", "@[1, 2, 0]", "@[1, 2, 3]"]
+
+var init25599: proc()
+var seen25599: seq[int]
+
+block: # bug #25599
+  var nums: seq[int] = @[1, 2, 3]
+  init25599 = proc() =
+    for w in nums:
+      seen25599.add w
+
+init25599()
+
+block:
+  var nums2: seq[int] = @[4, 5, 6]
+  doAssert nums2.len == 3
+
+init25599()
+doAssert seen25599 == @[1, 2, 3, 1, 2, 3]
