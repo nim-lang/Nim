@@ -25,6 +25,15 @@ generic is: true 0 0
 is and when: 0
 the value of the name: 0
 initializer does not run for is and when: 0
+generic when: 0
+generic when after: 0
+generic when: 0
+generic when after: 0
+generic when else: 0
+generic is of T: true [0]
+generic is of T: false []
+generic when of T: int false
+generic when of T: other false
 '''
 """
 
@@ -157,3 +166,36 @@ block:
     echo "the value of the name: ", kw
   doAssert c
   echo "initializer does not run for is and when: ", calls
+
+# a condition that depends on the type parameter, decided when the generic is
+# instantiated
+proc ta[T](x: T) =
+  when (let w = sizeof(T); w > 0):
+    echo "generic when: ", w
+  else:
+    doAssert false
+  echo "generic when after: ", w
+ta(1)
+ta("s")
+
+proc tb[T](x: T) =
+  when (let w2 = sizeof(T); w2 > 100):
+    doAssert false
+  else:
+    echo "generic when else: ", w2
+tb(1)
+
+proc tc[T](x: T) =
+  echo "generic is of T: ", ((let k = default(T); k) is int), " [", k, "]"
+tc(1)
+tc("s")
+
+proc td[T](x: T) =
+  # the branch is chosen because w3 is true, but the name has the default value
+  # of its type, as every name of a checked operand
+  when (let w3 = (T is int); w3):
+    echo "generic when of T: int ", w3
+  else:
+    echo "generic when of T: other ", w3
+td(1)
+td(1.0)
