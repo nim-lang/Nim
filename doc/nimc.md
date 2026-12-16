@@ -247,9 +247,7 @@ command line, the working directory or the compiler itself. A NimScript that
 runs a command (`exec`, `gorge`, `staticExec`) or writes a file is evaluated
 again on every run, and so is one that prints something. One that changes the
 working directory or the environment (`setCurrentDir`, `putEnv`, `delEnv`) is
-run by the compiler process itself, as without the switch. If the nimcache
-cannot be written the compiler says so (hint `User`) and loads the
-configuration as usual.
+run by the compiler process itself, as without the switch.
 `--precompiledConfig:off` turns this off.
 
 The default build of a project is a `debug build`:idx:. To compile a
