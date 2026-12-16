@@ -105,6 +105,22 @@ block tpermutations:
     echo v
 
 
+block tpermutationsNaN:
+  # issue #23541: bare >=/<= are false with NaN, nextPermutation cycled forever
+  var v = [1.0, NaN, NaN]
+  var n = 0
+  while v.nextPermutation():
+    inc n
+    doAssert n < 10
+  doAssert n == 0
+
+  var w = [3.0, 2.0, 1.0]
+  var m = 0
+  while w.prevPermutation():
+    inc m
+  doAssert m == 5
+
+
 
 block treguse:
   proc main(a, b: int) =
