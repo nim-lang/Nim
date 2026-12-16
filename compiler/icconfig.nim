@@ -361,6 +361,9 @@ proc wantsPrecompiledConfig*(conf: ConfigRef): bool =
   ## would run it and the real run would then not.
   conf.precompiledConfig and conf.icConfigOut.len == 0 and
     conf.icPreparsedConfig.len == 0 and
+    # the codegen child of `nim c` gets the config its parent replayed, or
+    # loads it plainly: it never runs a producer of its own
+    not conf.isCodegenChild and
     conf.cmd in {cmdCompileToC, cmdCompileToCpp, cmdCompileToOC, cmdCompileToJS,
                  cmdCheck} and
     conf.projectName.len > 0 and not conf.projectIsStdin and
