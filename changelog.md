@@ -338,11 +338,11 @@ parameter and result types, not just their source-level shape. Use
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
 
-- A name declared inside an operand that the compiler only checks (`sizeof`,
-  `alignof`, the left side of `is`, a `when` condition) can be used after the
-  operand. Before, a use that needed its value failed in the C compiler or with
-  an internal error. The backend now declares the name where it is first used,
-  with the default value of its type; the initializer does not run.
+- A name declared inside the operand of `sizeof` or `alignof`, like `k` in
+  `sizeof((let k = 1; k))`, can be used after the operand. Before, a use that
+  needed its value failed in the C compiler or with an internal error. The
+  backend now declares the name with the default value of its type; the
+  initializer does not run.
 
 ## Tool changes
 

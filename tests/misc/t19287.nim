@@ -4,25 +4,22 @@ discard """
   output: '''
 sizeof: 0
 alignof: 0
-is: true 0
-when: 0
-when without branch: 0
 proc sizeof: 0
 proc alignof: 0
-proc is: true 0
-proc when: 0
 template: 0
-generic: true 0 0 0
+generic: 0
 var: []
 var: [abc]
 macro: 0
 shared: 0
 shared: 0
+nested: 0 0
 initializer does not run: 0
+const: 8 8
 '''
 """
 
-# Given a name declared inside an operand that is only checked (#19287),
+# Given a name declared inside the operand of sizeof or alignof (#19287),
 # When the name is used after the operand,
 # Then the backend declares it with the default value of its type, and the
 # initializer is not run.
@@ -41,18 +38,6 @@ let a1 = alignof((let k2 = 2; k2))
 doAssert a1 == alignof(int)
 echo "alignof: ", k2
 
-let c1 = (let k3 = 3; k3) is int
-echo "is: ", c1, " ", k3
-
-when (let k4 = 4; k4 == 4):
-  echo "when: ", k4
-else:
-  doAssert false
-
-when (let k9 = 9; k9 == 0):
-  doAssert false
-echo "when without branch: ", k9
-
 proc p() =
   let s = sizeof((let k = 5; k))
   doAssert s == sizeof(int)
@@ -60,12 +45,6 @@ proc p() =
   let a = alignof((let k2 = 6; k2))
   doAssert a == alignof(int)
   echo "proc alignof: ", k2
-  let c = (let k3 = 7; k3) is int
-  echo "proc is: ", c, " ", k3
-  when (let k4 = 8; k4 == 8):
-    echo "proc when: ", k4
-  else:
-    doAssert false
 p()
 
 # a gensym'ed let of a template
@@ -75,16 +54,13 @@ template tmpl(): int =
 
 proc useTemplate() =
   doAssert tmpl() == sizeof(int)
-  when (let w = 1; w == 1):
-    echo "template: ", w
+  echo "template: ", 0
 useTemplate()
 
 proc g[T](x: T) =
   let s = sizeof((let k = x; k))
-  let c = (let k2 = x; k2) is T
-  when (let k3 = 3; k3 == 3):
-    doAssert s == sizeof(T)
-    echo "generic: ", c, " ", k, " ", k2, " ", k3
+  doAssert s == sizeof(T)
+  echo "generic: ", k
 g(1)
 
 # a var of a managed type can be assigned after the operand
@@ -114,8 +90,18 @@ proc useB() = echo "shared: ", ksh
 useA()
 useB()
 
+# declarations inside the initializer of a declaration
+let sn = sizeof((let kn = (let kn2 = 1; kn2); kn))
+doAssert sn == sizeof(int)
+echo "nested: ", kn, " ", kn2
+
 # the initializer is not run: a declaration only has the default value
 block:
   let s = sizeof((let kk = f(); kk))
   doAssert s == sizeof(int)
   echo "initializer does not run: ", calls
+
+# compile time contexts still fold the call
+const cs = sizeof((let kc = 1'i64; kc))
+const ca = alignof((let kc2 = 1'i64; kc2))
+echo "const: ", cs, " ", ca

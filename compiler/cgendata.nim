@@ -182,8 +182,6 @@ type
                               # 1 ABI check per occurrence in code
     forwTypeCache*: TypeCache # cache for forward declarations of types
     declaredThings*: IntSet   # things we have declared in this .c file
-    undeclaredGlobals*: seq[PNode] # globals of this module used before their
-                              # declaration was generated, see finalCodegenActions
     declaredProtos*: IntSet   # prototypes we have declared in this .c file
     emittedContentDefs*: HashSet[string]
       # cmdNifC per-module backend: content-addressed C names (generic
