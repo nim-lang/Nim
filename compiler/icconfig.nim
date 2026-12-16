@@ -494,30 +494,37 @@ proc ensureIcConfig*(conf: ConfigRef) =
       return
     if not isIc:
       discard checkArtifact(tmpPath, changesProcess, printsOutput)
-    try:
-      moveFile(tmpPath, outPath)
-    except OSError:
-      if isIc: raise
-      # Windows refuses to replace a file that another process has open. Two
-      # first runs at the same time produce the same artifact (same command
-      # line, same config): when the other one is in place, theirs will do.
+    if not isIc and not changesProcess and not printsOutput and fileExists(argsPath) and
+        readFile(argsPath) == argsContent and not sourcesChanged(outPath):
+      # A run that started at the same time has stored this very config (same
+      # command line, config files unchanged). Replacing its artifact would
+      # fail on Windows while a third process reads it, so leave it be.
       removeFile(tmpPath)
-      if not fileExists(outPath): raise
-    if changesProcess:
-      # The config changed this process's working directory or environment
-      # (`cd`, `putEnv`): only a run of the config in the process itself does
-      # that, so it is loaded the plain way below. The artifact is stored like
-      # any other, but never stamped, and its "process" probe makes every later
-      # run stale.
-      removeFile(argsPath)
-    elif printsOutput:
-      # The config printed: the producer showed it to the user in this run, and
-      # a replay would not show it again. Without the `.args` stamp the next
-      # run produces the config again, so every run shows it once.
-      removeFile(argsPath)
     else:
-      writeFile(argsPath, argsContent)
-    setLastModificationTime(outPath, started)
+      try:
+        moveFile(tmpPath, outPath)
+      except OSError:
+        if isIc: raise
+        # Windows refuses to replace a file that another process has open. Two
+        # first runs at the same time produce the same artifact (same command
+        # line, same config): when the other one is in place, theirs will do.
+        removeFile(tmpPath)
+        if not fileExists(outPath): raise
+      if changesProcess:
+        # The config changed this process's working directory or environment
+        # (`cd`, `putEnv`): only a run of the config in the process itself does
+        # that, so it is loaded the plain way below. The artifact is stored like
+        # any other, but never stamped, and its "process" probe makes every later
+        # run stale.
+        removeFile(argsPath)
+      elif printsOutput:
+        # The config printed: the producer showed it to the user in this run, and
+        # a replay would not show it again. Without the `.args` stamp the next
+        # run produces the config again, so every run shows it once.
+        removeFile(argsPath)
+      else:
+        writeFile(argsPath, argsContent)
+      setLastModificationTime(outPath, started)
     if changesProcess:
       rawMessage(conf, hintUser, "precompiled config not used: a config script changes the working directory or the environment")
       return

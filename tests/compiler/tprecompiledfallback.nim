@@ -7,8 +7,9 @@ discard """
 # stderr, same exit code, and a config that prints does so once per run.
 import std/[assertions, os, osproc, streams, strutils, tempfiles]
 const nim = getCurrentCompilerExe()
-# `echo` is a built-in of cmd, not a program: the config runs it through cmd on Windows
-const execEcho = when defined(windows): "cmd.exe /d /c echo exec-marker" else: "echo exec-marker"
+# `exec` of a command shows nothing on a pipe on Windows, with or without the
+# precompiled config, so the command is only part of the test elsewhere
+const execLine = when defined(windows): "" else: "exec \"echo exec-marker\"\n"
 let dir = createTempDir("nim_precompiled_fallback_", "")
 let proj = dir / "proj"
 type Run = tuple[stdout, stderr: string, code: int]
@@ -36,14 +37,16 @@ try:
   # a config that prints, runs a command and then fails: the error, its
   # position and the exit code are the plain load's, and what the config did
   # happens once, in the same order
-  config "echo \"config-echo\"\nexec \"" & execEcho & "\"\nraise newException(ValueError, \"config failed\")\n"
+  config "echo \"config-echo\"\n" & execLine & "raise newException(ValueError, \"config failed\")\n"
   let failing = both(@["c", "--out:" & dir / "prog", "main.nim"])
   same "failing config", failing
   doAssert failing.on.code != 0, failing.on.stderr
   doAssert failing.on.stdout.count("config-echo") == 1, failing.on.stdout
-  doAssert failing.on.stdout.count("exec-marker") == 1, failing.on.stdout
-  doAssert failing.on.stdout.find("config-echo") < failing.on.stdout.find("exec-marker")
-  doAssert "config.nims(3, 1) Error: unhandled exception: config failed [ValueError]" in failing.on.stderr, failing.on.stderr
+  when not defined(windows):
+    doAssert failing.on.stdout.count("exec-marker") == 1, failing.on.stdout
+    doAssert failing.on.stdout.find("config-echo") < failing.on.stdout.find("exec-marker")
+  let raiseLine = when defined(windows): 2 else: 3
+  doAssert "config.nims(" & $raiseLine & ", 1) Error: unhandled exception: config failed [ValueError]" in failing.on.stderr, failing.on.stderr
   doAssert "failed to produce precompiled config" notin failing.on.stderr
 
   # a config that prints and succeeds: the print is seen on every run, on its
