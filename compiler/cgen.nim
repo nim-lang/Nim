@@ -1026,6 +1026,10 @@ proc localVarDecl(res: var Builder, p: BProc; n: PNode,
                   initializer: Snippet = "",
                   initializerKind: VarInitializerKind = Assignment) =
   let s = n.sym
+  # A C block may declare a name only once. A template argument that declares
+  # a local and is used twice, as in 'when e is T: ...; use(e)', puts the
+  # same symbol into the routine twice; the second is an assignment.
+  if containsOrIncl(p.blocks[^1].declaredLocals, s.id): return
   if s.loc.k == locNone:
     fillLocalName(p, s)
     backendEnsureMutable s

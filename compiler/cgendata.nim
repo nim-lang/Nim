@@ -60,6 +60,9 @@ type
     nestedTryStmts*: int16    # how many try statements is it nested into
     nestedExceptStmts*: int16 # how many except statements is it nested into
     frameLen*: int16
+    declaredLocals*: IntSet   # the locals this C block declared; a template
+                              # argument that is used twice declares its
+                              # locals twice
 
   TCProcFlag* = enum
     beforeRetNeeded,

@@ -420,6 +420,7 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
     registerTraverseProc(p, v)
   else:
     if imm and p.module.compileToCpp and p.splitDecls == 0 and
+        v.id notin p.blocks[^1].declaredLocals and
         not containsHiddenPointer(v.typ) and
         nimErrorFlagAccessed notin p.flags:
       # C++ really doesn't like things like 'Foo f; f = x' as that invokes a
