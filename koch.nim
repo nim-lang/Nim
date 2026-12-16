@@ -11,11 +11,12 @@
 
 const
   # examples of possible values for repos: Head, ea82b54
+  NimbleStableCommit = "9d01187fd7f350e91e108b5e4ad9373dfe3c8f6e"    # 0.28.1
   AtlasStableCommit = "fa19ace5c5d176d0e19f9b6ad08239ce2ceea676"     # 0.16.4
   ChecksumsStableCommit = "5c132cd332cce5d64a0da9ac3e4c9664313dccb4" # 0.2.2
   SatStableCommit = "9d52513b3c68bfb929dbd687d4fb2836cfee6936"
 
-  NimonyStableCommit = "668edddcaa5651051e7683a38a04f31fba778f35" # unversioned \
+  NimonyStableCommit = "95afaa04c950bca65dd34054e39aba68956b14ff" # unversioned \
     # Note that Nimony uses Nim as a git submodule but we don't want to install
     # Nimony's dependency to Nim as we are Nim. So a `git clone` without --recursive
     # is **required** here.
@@ -28,13 +29,6 @@ const
   # examples of possible values for fusion: #head, #ea82b54, 1.2.3
   FusionStableHash = "#562467452b32cb7a97410ea177f083e6d8405734"
   HeadHash = "#head"
-
-# Nimble 0.26.2 lacks illumos support; use a supporting commit on illumos.
-# Remove this override once the common Nimble pin includes illumos support.
-when defined(illumos):
-  const NimbleStableCommit = "302a71139254b43b1488d65de111b6734d1a7490"
-else:
-  const NimbleStableCommit = "5798d2385808f6593afe77e4c36250c6ec63e53c"    # 0.26.2
 
 when not defined(windows):
   const
@@ -383,6 +377,24 @@ proc thVersion(i: int): string =
 
 template doUseCpp(): bool = getEnv("NIM_COMPILE_TO_CPP", "false") == "true"
 
+proc splitIcArgs(args: string): tuple[useIc: bool, rest: string] =
+  ## Whether `args` turns on the incremental compiler (`--ic:on`, also spelled
+  ## `--incremental:on`), and `args` without those switches. Without one of
+  ## them `args` is returned unchanged.
+  result = (false, args)
+  var rest: seq[string] = @[]
+  var found = false
+  for a in parseCmdLine(args):
+    let colon = a.find({':', '='})
+    if a.startsWith("-") and colon > 0 and
+        a[0..<colon].strip(trailing = false, chars = {'-'}).normalize in
+          ["ic", "incremental", "symbolfiles"]:
+      result.useIc = a.substr(colon+1).normalize == "on"
+      found = true
+    else:
+      rest.add a
+  if found: result.rest = quoteShellCommand(rest)
+
 proc boot(args: string, skipIntegrityCheck: bool) =
   ## bootstrapping is a process that involves 3 steps:
   ## 1. use csourcesAny to produce nim1.exe. This nim1.exe is buggy but
@@ -391,12 +403,20 @@ proc boot(args: string, skipIntegrityCheck: bool) =
   ## 3. We use nim2.exe to build nim3.exe. nim3.exe is equal to nim2.exe except for timestamps.
   ## This step ensures a minimum amount of quality. We know that nim2.exe can be used
   ## for Nim compiler development.
+  ##
+  ## With `--ic:on` the steps 2 and 3 build through the incremental compiler.
+  ## nim1.exe cannot do that (`-d:nimKochBootstrap` disables it), so step 1
+  ## also rebuilds nim1.exe with itself, without `--ic:on`.
+  let (useIc, classicArgs) = splitIcArgs(args)
   var output = "compiler" / "nim".exe
   var finalDest = "bin" / "nim".exe
   # default to use the 'c' command:
   let useCpp = doUseCpp()
   let smartNimcache = (if "release" in args or "danger" in args: "nimcache/r_" else: "nimcache/d_") &
                       hostOS & "_" & hostCPU
+  let icNimcache = smartNimcache & "_ic"
+  # the bootstrap compiler that the first iteration produces with `--ic:on`
+  let nimi1 = ("compiler" / "nim_bootstrap").exe
 
   bundleChecksums(false)
 
@@ -427,13 +447,33 @@ proc boot(args: string, skipIntegrityCheck: bool) =
       if version.startsWith "Nim Compiler Version 0.20.0":
         extraOption.add " --lib:lib" # see https://github.com/nim-lang/Nim/pull/14291
 
-    # in order to use less memory, we split the build into two steps:
-    # --compileOnly produces a $project.json file and does not run GCC/Clang.
-    # jsonbuild then uses the $project.json file to build the Nim binary.
-    exec "$# $# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
-      [nimi, bootOptions, extraOption, smartNimcache, args]
-    exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
-      [nimi, smartNimcache, args]
+    if useIc and i > 0:
+      # `nim c --ic:on` drives the per-module build and the link itself (via
+      # `nifmake`): there is no `$project.json` for `jsonscript`. Every
+      # iteration starts from a clean cache: a warm one would keep the
+      # artifacts that the previous compiler produced.
+      removeDir icNimcache
+      # nor may a build that links nothing pass for a fixed point
+      removeFile output
+      exec "$# $# --nimcache:$# $# --noNimblePath compiler" / "nim.nim" %
+        [nimi, bootOptions, icNimcache, args]
+    else:
+      # in order to use less memory, we split the build into two steps:
+      # --compileOnly produces a $project.json file and does not run GCC/Clang.
+      # jsonbuild then uses the $project.json file to build the Nim binary.
+      exec "$# $# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
+        [nimi, bootOptions, extraOption, smartNimcache, classicArgs]
+      exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
+        [nimi, smartNimcache, classicArgs]
+      if useIc:
+        # nim1 is a bootstrap build without the incremental compiler: rebuild
+        # it with itself as a complete compiler
+        copyExe(output, nimi1)
+        exec "$# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
+          [nimi1, bootOptions, smartNimcache, classicArgs]
+        exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
+          [nimi1, smartNimcache, classicArgs]
+        removeFile nimi1
 
     if sameFileContent(output, i.thVersion):
       copyExe(output, finalDest)
