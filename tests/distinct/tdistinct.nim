@@ -223,5 +223,19 @@ proc main() = # proc instead of template because of MCS/UFCS.
         doAssert stack.len == 1
       fn()
 
+  block: # bug #26841
+    type
+      Wrapped = distinct int
+      WrappedSeq = distinct seq[int]
+      Alias[T] = T
+    proc bump(x: var Alias[Wrapped]) = inc int(x)
+    var a: Alias[Wrapped]
+    inc int(a)
+    bump(a)
+    doAssert int(a) == 2
+    var s: Alias[WrappedSeq]
+    setLen(seq[int](s), 2)
+    doAssert seq[int](s) == @[0, 0]
+
 static: main()
 main()
