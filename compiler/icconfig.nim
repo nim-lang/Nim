@@ -359,8 +359,13 @@ proc produceIcConfig*(conf: ConfigRef) =
   if outPath.len == 0:
     rawMessage(conf, errGenerated, "icconfig: missing output path (--icConfigOut)")
     return
-  createDir(parentDir(outPath))
-  writeIcConfig(conf, outPath)
+  try:
+    createDir(parentDir(outPath))
+    writeIcConfig(conf, outPath)
+  except IOError, OSError:
+    # the nimcache cannot be written: reported like the C files that cannot be
+    # written there (`cgen.nim`), not as a crash of the producer
+    rawMessage(conf, errCannotOpenFile, outPath)
 
 proc wantsPrecompiledConfig*(conf: ConfigRef): bool =
   ## Whether this process, the one the user started, loads its config through

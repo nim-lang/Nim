@@ -76,5 +76,23 @@ try:
     doAssert r.code == 0, r.stderr
     if i > 1:
       doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
+
+  # a nimcache that cannot be written: the compiler reports it as it reports C
+  # files it cannot write there, and stops, instead of crashing
+  when defined(posix):
+    let ro = dir / "nc-ro"
+    createDir(ro)
+    setFilePermissions(ro, {fpUserRead, fpUserExec})
+    var writable = true
+    try: writeFile(ro / "probe", "")
+    except IOError: writable = false
+    if not writable: # root writes anyway; nothing to test then
+      config "switch(\"define\", \"tpcfReadOnly\")\n"
+      let r = run(@["check", "--hints:off", "--skipUserCfg", "--precompiledConfig:on",
+                    "--nimcache:" & ro, "main.nim"])
+      doAssert r.code != 0, $r
+      doAssert "Error: cannot open '" & ro in r.stderr, $r
+      doAssert "unhandled exception" notin r.stderr, $r
+    setFilePermissions(ro, {fpUserRead, fpUserWrite, fpUserExec})
 finally:
   removeDir(dir)
