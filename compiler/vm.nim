@@ -1560,6 +1560,8 @@ proc rawExecute(c: PCtx, start: int, tos: PStackFrame): Address =
       var outp = ""
       for i in 0..<count:
         outp.add readString(c, slotAddr(ra + 2*i))
+      # a config script that prints is not replayable (see `icconfig.checkArtifact`)
+      c.config.noteConfigProbe("output", "echo", "")
       msgWriteln(c.config, outp, {msgStdout, msgNoUnitSep})
 
     # ----------------------------- control flow

@@ -1,11 +1,14 @@
 discard """
   joinable: false
 """
-# A config that changes the process it runs in (`putEnv`, `cd`) is loaded by the
-# process that compiles, not replayed from the artifact: what it set is seen by
-# compile-time code, as with `--precompiledConfig:off`.
+# `--precompiledConfig:on` must be invisible to the user except for the time it
+# saves: what the plain config load (`--precompiledConfig:off`) shows for a
+# failing config or a config with side effects, it shows too: same stdout, same
+# stderr, same exit code, and a config that prints does so once per run.
 import std/[assertions, os, osproc, streams, strutils, tempfiles]
 const nim = getCurrentCompilerExe()
+# `echo` is a built-in of cmd, not a program: the config runs it through cmd on Windows
+const execEcho = when defined(windows): "cmd.exe /d /c echo exec-marker" else: "echo exec-marker"
 let dir = createTempDir("nim_precompiled_fallback_", "")
 let proj = dir / "proj"
 type Run = tuple[stdout, stderr: string, code: int]
@@ -29,6 +32,29 @@ proc config(text: string) = writeFile(proj / "config.nims", text)
 try:
   createDir(proj)
   writeFile(proj / "main.nim", "echo \"main\"\n")
+
+  # a config that prints, runs a command and then fails: the error, its
+  # position and the exit code are the plain load's, and what the config did
+  # happens once, in the same order
+  config "echo \"config-echo\"\nexec \"" & execEcho & "\"\nraise newException(ValueError, \"config failed\")\n"
+  let failing = both(@["c", "--out:" & dir / "prog", "main.nim"])
+  same "failing config", failing
+  doAssert failing.on.code != 0, failing.on.stderr
+  doAssert failing.on.stdout.count("config-echo") == 1, failing.on.stdout
+  doAssert failing.on.stdout.count("exec-marker") == 1, failing.on.stdout
+  doAssert failing.on.stdout.find("config-echo") < failing.on.stdout.find("exec-marker")
+  doAssert "config.nims(3, 1) Error: unhandled exception: config failed [ValueError]" in failing.on.stderr, failing.on.stderr
+  doAssert "failed to produce precompiled config" notin failing.on.stderr
+
+  # a config that prints and succeeds: the print is seen on every run, on its
+  # stream, and only once, not only on the run that produced the artifact
+  config "echo \"config-echo\"\n"
+  for i in 1..3:
+    let r = run(@["check", "--hints:off", "--skipUserCfg", "--precompiledConfig:on",
+                  "--nimcache:" & dir / "nc-print", "main.nim"])
+    doAssert r.code == 0, r.stderr
+    doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
+    doAssert "config-echo" notin r.stderr, "run " & $i & ": " & r.stderr
 
   # a config that changes the process (`putEnv`, `cd`) has to run in the process
   # that compiles: what it set is seen by compile-time code

@@ -259,9 +259,10 @@ proc probeChanged(kind, key, val: string): bool =
   of "dir": result = (if dirExists(key): "1" else: "0") != val
   of "env": result = (if existsEnv(key): getEnv(key) else: EnvAbsent) != val
   of "hash": result = fileHash(key) != val
+  of "output": result = false # not an input: see `checkArtifact`
   else: result = true # "volatile" and anything unknown: cannot be vouched for
 
-proc checkArtifact(configFile: string; changesProcess: var bool): bool =
+proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): bool =
   ## True when the precompiled config at `configFile` is missing, malformed,
   ## written by an incompatible version, or any recorded config *source* file is
   ## newer than it (or has vanished) — i.e. the artifact must be regenerated.
@@ -269,7 +270,8 @@ proc checkArtifact(configFile: string; changesProcess: var bool): bool =
   ## so this needs no out-of-band knowledge of which `nim.cfg`s were read.
   ## `changesProcess` is set when the config script changed the process
   ## ("process" probe: working directory, environment), which a replay cannot
-  ## do for the process that replays it.
+  ## do for the process that replays it. `printsOutput` is set when it wrote to
+  ## the console ("output" probe, `echo`), which a replay does not repeat.
   if not fileExists(configFile): return true
   let modtime = getLastModificationTime(configFile)
   var pool = newPool()
@@ -307,6 +309,7 @@ proc checkArtifact(configFile: string; changesProcess: var bool): bool =
               skip c
           if parts.len == 3:
             if parts[0] == "process": changesProcess = true
+            if parts[0] == "output": printsOutput = true
             if probeChanged(parts[0], parts[1], parts[2]):
               depsChanged = true
         else:
@@ -335,8 +338,8 @@ proc checkArtifact(configFile: string; changesProcess: var bool): bool =
   result = depsChanged or version != IcConfigVersion
 
 proc sourcesChanged*(configFile: string): bool =
-  var changesProcess = false
-  result = checkArtifact(configFile, changesProcess)
+  var changesProcess, printsOutput = false
+  result = checkArtifact(configFile, changesProcess, printsOutput)
 
 proc produceIcConfig*(conf: ConfigRef) =
   ## The `cmdIcConfig` command. By the time it runs, the normal pipeline has
@@ -471,7 +474,7 @@ proc ensureIcConfig*(conf: ConfigRef) =
     var spawnArgs = pargs
     for a in spawnArgs.mitems:
       if a == "--icConfigOut:" & outPath: a = "--icConfigOut:" & tmpPath
-    var changesProcess = false
+    var changesProcess, printsOutput = false
     # `nim ic` reads the producer's output and reports its failure itself. The
     # producer of an ordinary command writes to the streams of the user's
     # command, so that what the config prints (`echo`) or fails with is what
@@ -490,7 +493,7 @@ proc ensureIcConfig*(conf: ConfigRef) =
         "failed to produce precompiled config (exit code " & $code & "):\n" & outp)
       return
     if not isIc:
-      discard checkArtifact(tmpPath, changesProcess)
+      discard checkArtifact(tmpPath, changesProcess, printsOutput)
     try:
       moveFile(tmpPath, outPath)
     except OSError:
@@ -506,6 +509,11 @@ proc ensureIcConfig*(conf: ConfigRef) =
       # that, so it is loaded the plain way below. The artifact is stored like
       # any other, but never stamped, and its "process" probe makes every later
       # run stale.
+      removeFile(argsPath)
+    elif printsOutput:
+      # The config printed: the producer showed it to the user in this run, and
+      # a replay would not show it again. Without the `.args` stamp the next
+      # run produces the config again, so every run shows it once.
       removeFile(argsPath)
     else:
       writeFile(argsPath, argsContent)
