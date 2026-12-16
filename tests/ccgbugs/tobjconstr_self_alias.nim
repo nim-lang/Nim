@@ -3,8 +3,6 @@ discard """
   output: '''42
 55
 42
-42
-42
 42'''
 """
 
@@ -60,26 +58,7 @@ proc viaCall(v: int) =
   t.h = Inner(a: readsField(t))
   echo t.h.a
 
-proc viaClosureGlobal(v: int) =
-  # read of dest hidden behind a closure reaching it through a global
-  let t = RefT()
-  t.h.a = v
-  gT = t
-  let cl = proc(): int = gT.h.a
-  t.h = Inner(a: cl())
-  echo t.h.a
-
-proc viaClosureCapture(v: int) =
-  # read of dest hidden behind a closure that captures the root ref
-  let t = RefT()
-  t.h.a = v
-  let cl = proc(): int = t.h.a
-  t.h = Inner(a: cl())
-  echo t.h.a
-
 refDotField(42)
 nestedConstr(55)
 refDeepField(42)
 viaCall(42)
-viaClosureGlobal(42)
-viaClosureCapture(42)

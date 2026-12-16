@@ -1146,8 +1146,8 @@ proc compareTypes*(x, y: PType,
 
 proc inheritanceDiff*(a, b: PType): int =
   # | returns: 0 iff `a` == `b`
-  # | returns: -x iff `a` is the x'th direct superclass of `b`
-  # | returns: +x iff `a` is the x'th direct subclass of `b`
+  # | returns: -x iff `a` is the x'th direct subclass of `b`
+  # | returns: +x iff `a` is the x'th direct superclass of `b`
   # | returns: `maxint` iff `a` and `b` are not compatible at all
   if a == b or a.kind == tyError or b.kind == tyError: return 0
   assert a.kind in {tyObject} + skipPtrs
@@ -1332,6 +1332,11 @@ proc compatibleExceptions(se, re: PNode): bool =
           break search
       return false
   result = true
+
+proc isParentEffect*(effect, forbidden: PType): bool =
+  ## `effect` is broader than `forbidden`, so it may be `forbidden`
+  let d = safeInheritanceDiff(effect, forbidden)
+  result = d > 0 and d != high(int)
 
 proc forbiddenEffect(se, re: PNode): (PNode, PNode) =
   ## the first effect of `re` that the `.forbids` list `se` rejects, and the
@@ -1608,8 +1613,7 @@ proc addForbiddenEffect*(message: var string, formal, actual: PType, conf: Confi
   let (effect, forbidden) = forbiddenEffect(spec, actual.n[0][tagEffects])
   message.add "\n  The effect $1 is forbidden by `.forbids: $2`" %
     [typeToString(effect.typ), renderTree(spec)]
-  if safeInheritanceDiff(effect.typ, forbidden.typ) > 0:
-    # an effect that is broader than a forbidden one may be that one
+  if isParentEffect(effect.typ, forbidden.typ):
     message.add " ($1 is a parent of $2, so it may be $2)" %
       [typeToString(effect.typ), typeToString(forbidden.typ)]
   message.addEffectOrigin(effect, conf)

@@ -44,9 +44,7 @@ proc p(param1, param2: TC, param3: var TC): TC =
   plocal2[] ?<| local
 
   param1 ?<| param2
-  # `param3` cannot point to `local`: it is a local of `p` whose address is
-  # never taken
-  local !<| param3
+  local ?<| param3
 
   local.arr[0] !<| param1
   local.arr !<| param1

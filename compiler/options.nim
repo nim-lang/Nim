@@ -526,6 +526,8 @@ type
                        ## should be run
     ideCmd*: IdeCmd
     cCompiler*: TSystemCC # the used compiler
+    cmdlineCC*: bool # `cc` was set via the command line; a config file's
+                     # `cc` must not hide it from `@if` blocks (bug #26943)
     modifiedyNotes*: TNoteKinds # notes that have been set/unset from either cmdline/configs
     cmdlineNotes*: TNoteKinds # notes that have been set/unset from cmdline
     foreignPackageNotes*: TNoteKinds
@@ -1108,6 +1110,14 @@ proc pathSubs*(conf: ConfigRef; p, config: string): string =
     "projectpath", conf.projectPath.string,
     "projectdir", conf.projectPath.string,
     "nimcache", getNimcacheDir(conf).string]).expandTilde
+
+proc pathSubs*(conf: ConfigRef; p, config, base: string): string =
+  ## Like `pathSubs`, but a relative path is resolved against `base`. For a
+  ## path with `$` variables this happens after the substitution, so that
+  ## e.g. `build/$projectname` also becomes absolute (#26296).
+  result = pathSubs(conf, if isAbsolute(p) or '$' in p: p else: base / p, config)
+  if '$' in p and not isAbsolute(result):
+    result = base / result
 
 iterator nimbleSubs*(conf: ConfigRef; p: string): string =
   let pl = p.toLowerAscii

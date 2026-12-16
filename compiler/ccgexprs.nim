@@ -1898,107 +1898,6 @@ proc genFieldObjConstr(p: BProc; ty: PType; useTemp, isRef: bool; nField: PNode;
   else:
     expr(p, val, tmp2)
 
-proc mayCallOrRaise(p: BProc; n: PNode): bool =
-  ## Whether evaluating `n` can run code that reads a location it does not
-  ## mention (a call that is not a side effect free routine) or can raise.
-  ## Defects are ignored here, like for `preventNrvo`.
-  if n.isCompileTimeOnlyNode: return false
-  case n.kind
-  of nkCallKinds:
-    let fn = n.firstSon
-    if fn.kind == nkSym and fn.sym.magic != mNone:
-      # magics do not run user code that could read the destination
-      discard
-    elif fn.kind == nkSym and sfNoSideEffect in fn.sym.flags and
-        not canRaiseDisp(p, fn):
-      discard
-    else:
-      return true
-  of nkRaiseStmt:
-    return true
-  of nkSym, nkEmpty, nkType, nkNilLit, nkCharLit..nkUInt64Lit,
-      nkFloatLit..nkFloat128Lit, nkStrLit..nkTripleStrLit, nkLambdaKinds,
-      nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
-      nkMacroDef, nkTemplateDef:
-    return false
-  of nkObjConstr:
-    # the first son is the type; after a template expansion it can be a
-    # generic invocation such as `G[int]` that looks like a call (bug #26907)
-    for it in sonsFrom(n, 1):
-      if mayCallOrRaise(p, it): return true
-    return false
-  else:
-    discard
-  result = false
-  for it in sons(n):
-    if mayCallOrRaise(p, it): return true
-
-proc mayWrite(n: PNode): bool =
-  ## Whether evaluating `n` can write to a location. Used to decide whether
-  ## a plain read can be evaluated after `n` instead of before it.
-  if n.isCompileTimeOnlyNode: return false
-  case n.kind
-  of nkCallKinds:
-    let fn = n.firstSon
-    if fn.kind != nkSym or fn.sym.kind notin routineKinds or
-        (fn.sym.magic == mNone and sfNoSideEffect notin fn.sym.flags):
-      return true
-    # a side effect free routine can still write through what it receives
-    let t = fn.sym.typ
-    if t == nil: return true
-    for i in 1..<t.len:
-      if t[i].skipTypes(abstractInst).kind in {tyVar, tyPtr, tyPointer, tyRef,
-          tyProc, tyOpenArray, tyVarargs}:
-        return true
-  of nkAsgn, nkFastAsgn, nkSinkAsgn, nkRaiseStmt, nkVarSection, nkLetSection,
-      nkWhileStmt, nkForStmt, nkTryStmt, nkHiddenAddr, nkAddr:
-    return true
-  of nkSym, nkEmpty, nkType, nkNilLit, nkCharLit..nkUInt64Lit,
-      nkFloatLit..nkFloat128Lit, nkStrLit..nkTripleStrLit, nkLambdaKinds:
-    return false
-  of nkObjConstr:
-    for it in sonsFrom(n, 1):
-      if mayWrite(it): return true
-    return false
-  else:
-    discard
-  result = false
-  for it in sons(n):
-    if mayWrite(it): return true
-
-proc needsHoisting(p: BProc; values: seq[PNode]; aliased: bool): seq[bool] =
-  ## Which of the constructor values have to be evaluated into a temporary
-  ## before the destination is written to. If a value can read the destination
-  ## (`aliased`) every value that is not inert is hoisted. Otherwise the
-  ## destination is only observable by a call or a raise: then only the values
-  ## that can call or raise are hoisted, so that e.g. a huge array that is
-  ## merely copied does not end up in a stack temporary (bug #26909).
-  ## A plain read is evaluated after the hoisted values then, which is only
-  ## valid if no hoisted value that follows it can write to a location.
-  result = newSeq[bool](values.len)
-  var laterWrites = false
-  for i in countdown(values.high, 0):
-    let v = values[i]
-    if v == nil or isInertValue(v):
-      result[i] = false
-    elif aliased or laterWrites or mayCallOrRaise(p, v) or mayWrite(v):
-      result[i] = true
-      if mayWrite(v): laterWrites = true
-
-proc constrObservesDest(p: BProc; d: TLoc; values: PNode; first: int): bool =
-  ## bug #26712: `dest = Constr(...)` is constructed in place. That is only
-  ## correct if no constructor value can read `dest` through a call or raise
-  ## after `dest` was partially overwritten while `dest` is observable.
-  ## A compiler temporary (or a field of one, like the fresh object of a
-  ## `(ref T)(...)` constructor) is not observable (bug #26767); note that
-  ## for these `d.lode` is not the location but the constructed value.
-  if d.lode == nil or d.k == locTemp: return false
-  result = false
-  for i in first..<values.len:
-    if mayCallOrRaise(p, values[i]):
-      return locationEscapes(p, d.lode, p.nestedTryStmts.len > 0 or
-                                        p.withinTryWithExcept > 0)
-
 proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # inheritance in C++ does not allow struct initialization so
   # we skip this step here:
@@ -2033,26 +1932,20 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # the destination through another `var` parameter or a pointer (bug
   # #26687). It is decided by the roots of the locations the values read, so a
   # read of a local or of an unrelated parameter does not count (bug #26904).
-  # Reads by a callee and raises are handled by `constrObservesDest`.
-  if not useTemp:
-    let aliased = isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo
-    if aliased or constrObservesDest(p, d, e, 1):
+  if not useTemp and isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo:
+    for it in sonsFrom(e, 1):
+      if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
+        useTemp = true
+        break
+    if not useTemp:
       for it in sonsFrom(e, 1):
-        if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
-          useTemp = true
-          break
-      if not useTemp:
-        var values: seq[PNode] = @[]
-        for it in sonsFrom(e, 1):
-          values.add(if nfPreventCg in it.flags: nil else: it.secondSon)
-        let mask = needsHoisting(p, values, aliased)
-        for i, val in values:
-          if mask[i]:
-            var v = getTemp(p, val.typ)
-            expr(p, val, v)
-            hoisted.add v
-          else:
-            hoisted.add default(TLoc)
+        let val = it.secondSon
+        if nfPreventCg in it.flags or isInertValue(val):
+          hoisted.add default(TLoc)
+        else:
+          var v = getTemp(p, val.typ)
+          expr(p, val, v)
+          hoisted.add v
 
   var tmp: TLoc = default(TLoc)
   var r: Rope
@@ -2103,9 +1996,8 @@ proc lhsDoesAlias(a, b: PNode): bool =
 proc genSeqConstr(p: BProc, n: PNode, d: var TLoc) =
   var arr: TLoc
   var tmp: TLoc = default(TLoc)
-  # bug #668, bug #26712
-  let doesAlias = d.k != locNone and (lhsDoesAlias(d.lode, n) or
-                                     constrObservesDest(p, d, n, 0))
+  # bug #668
+  let doesAlias = lhsDoesAlias(d.lode, n)
   let dest = if doesAlias: addr(tmp) else: addr(d)
   if doesAlias:
     tmp = getTemp(p, n.typ)
@@ -2850,7 +2742,63 @@ proc genCast(p: BProc, e: PNode, d: var TLoc) =
     # C code; plus it's the right thing to do for closures:
     genSomeCast(p, e, d)
 
+proc floatConvSource(n: PNode): PNode =
+  ## `transf` turns `int8(x)` with `x: float` into
+  ## `chckRange(int8(int64(x)), low(int8), high(int8))`. Returns `x` for such
+  ## a conversion chain, nil otherwise.
+  result = n
+  while result.kind in {nkConv, nkHiddenStdConv, nkHiddenSubConv} and
+      result.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    result = result[1]
+  if result == n or
+      result.typ.skipTypes(abstractVarRange).kind notin {tyFloat..tyFloat128}:
+    result = nil
+
+proc nextFloat(x: float64; up: bool): float64 =
+  # only called for an integral `x` with abs(x) > 2^53, so `x != 0`
+  let bits = cast[uint64](x)
+  if (x > 0) == up: cast[float64](bits + 1) else: cast[float64](bits - 1)
+
+proc floatBoundLit(b: Int128; up: bool): Snippet =
+  ## The exclusive float bound `f` with: trunc(x) <= b iff x < f (`up`), or
+  ## trunc(x) >= b iff x > f (`not up`). `f` is integral, so the C literal
+  ## is exact.
+  let x = if up: b + One else: b - One
+  var f = toFloat64(x)
+  let back = toInt128(f)
+  if (up and back < x) or (not up and x < back):
+    # `x` is not representable and was rounded inwards
+    f = nextFloat(f, up)
+  result = $toInt128(f) & ".0"
+
+proc genFloatToIntRangeChck(p: BProc, n, src: PNode, dest: PType, d: var TLoc) =
+  ## Range check for a float to signed integer conversion. It is done on the
+  ## float so that it covers NaN, infinities and values that do not fit an
+  ## int64: converting those is undefined behaviour in C (bug #20102).
+  var a: TLoc = initLocExpr(p, src)
+  let rca = rdLoc(a)
+  let lo = floatBoundLit(firstOrd(p.config, dest), up = false)
+  let hi = floatBoundLit(lastOrd(p.config, dest), up = true)
+  cgsym(p.module, "raiseRangeErrorF")
+  var first = newBuilder("")
+  genLiteral(p, n.secondSon, dest, first)
+  var last = newBuilder("")
+  genLiteral(p, son(n, 2), dest, last)
+  # `!(lo < x && x < hi)` so that NaN fails the check
+  p.s(cpsStmts).addSingleIfStmt(cOp(Not, cOp(And,
+      cOp(GreaterThan, rca, lo), cOp(LessThan, rca, hi)))):
+    p.s(cpsStmts).addCallStmt("raiseRangeErrorF", rca,
+      cCast(NimFloat, extract(first)), cCast(NimFloat, extract(last)))
+    raiseInstr(p, p.s(cpsStmts))
+  putIntoDest(p, d, n, cCast(getTypeDesc(p.module, dest), wrapPar(rca)), a.storage)
+
 proc genRangeChck(p: BProc, n: PNode, d: var TLoc) =
+  if optRangeCheck in p.options and
+      n.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    let src = floatConvSource(n.firstSon)
+    if src != nil:
+      genFloatToIntRangeChck(p, n, src, skipTypes(n.typ, abstractVar), d)
+      return
   var a: TLoc = initLocExpr(p, n.firstSon)
   var dest = skipTypes(n.typ, abstractVar)
   if optRangeCheck notin p.options or (dest.kind in {tyUInt..tyUInt64} and
@@ -3408,8 +3356,7 @@ proc genTupleConstr(p: BProc, n: PNode, d: var TLoc) =
 
     var tmp: TLoc = default(TLoc)
     # bug #16331
-    let doesAlias = d.k != locNone and (lhsDoesAlias(d.lode, n) or
-                                       constrObservesDest(p, d, n, 0))
+    let doesAlias = lhsDoesAlias(d.lode, n)
     let dest = if doesAlias: addr(tmp) else: addr(d)
     if doesAlias:
       tmp = getTemp(p, n.typ)
@@ -3470,33 +3417,12 @@ proc genClosure(p: BProc, n: PNode, d: var TLoc) =
 proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
   var arr: TLoc
   if not handleConstExpr(p, n, d):
-    # bug #26712: if an element reads the destination (`a = [a[1], a[0]]`)
-    # or a call could read it or raise while it is observable, the elements
-    # are evaluated into element sized temporaries first.
-    var hoisted: seq[TLoc] = @[]
-    if d.k == locNone:
-      d = getTemp(p, n.typ)
-    elif d.lode != nil:
-      let aliased = isPartOf(d.lode, n, {pfStructural}) != arNo
-      if aliased or constrObservesDest(p, d, n, 0):
-        var values: seq[PNode] = @[]
-        for ni in sons(n): values.add ni
-        let mask = needsHoisting(p, values, aliased)
-        for i, ni in values:
-          if mask[i]:
-            var v = getTemp(p, ni.typ)
-            expr(p, ni, v)
-            hoisted.add v
-          else:
-            hoisted.add default(TLoc)
+    if d.k == locNone: d = getTemp(p, n.typ)
     for i, ni in isons(n):
       arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
       let lit = cIntLiteral(i)
       arr.snippet = subscript(rdLoc(d), lit)
-      if hoisted.len > 0 and hoisted[i].k != locNone:
-        genAssignment(p, arr, hoisted[i], {})
-      else:
-        expr(p, ni, arr)
+      expr(p, ni, arr)
 
 proc genComplexConst(p: BProc, sym: PSym, d: var TLoc) =
   requestConstImpl(p, sym)

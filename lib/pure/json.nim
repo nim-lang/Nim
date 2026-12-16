@@ -969,7 +969,7 @@ proc parseJson*(s: Stream, filename: string = ""; rawIntegers = false, rawFloats
 
 when defined(js):
   from std/math import `mod`
-  from std/jsffi import JsObject, `[]`, to
+  from std/jsffi import JsObject, JsSyntaxError, `[]`, to
   from std/private/jsutils import getProtoName, isInteger, isSafeInteger
 
   proc parseNativeJson(x: cstring): JsObject {.importjs: "JSON.parse(#)".}
@@ -1034,10 +1034,17 @@ when defined(js):
       result = newJNull()
 
   proc parseJson*(buffer: string): JsonNode =
+    ## Parses JSON from `buffer` with the native `JSON.parse`.
+    ## If `buffer` is not valid JSON, it raises `JsonParsingError`, as on the other backends.
     when nimvm:
       return parseJson(newStringStream(buffer), "input")
     else:
-      return parseNativeJson(buffer).convertObject()
+      var native: JsObject
+      try:
+        native = parseNativeJson(buffer)
+      except JsSyntaxError as e:
+        raise newException(JsonParsingError, "input: " & $e.message)
+      result = native.convertObject()
 
 else:
   proc parseJson*(buffer: string; rawIntegers = false, rawFloats = false): JsonNode =
