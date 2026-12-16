@@ -2031,7 +2031,7 @@ proc semGeneric(c: PContext, n: PNode, s: PSym, prev: PType): PType =
       err.add "\ngot: <$1>\nbut expected: <$2>" % [describeArgs(c, n), describeArgs(c, t.n, 0)]
       if m.firstMismatch.kind == kTypeMismatch and m.firstMismatch.arg < n.len:
         let nArg = n[m.firstMismatch.arg]
-        if nArg.kind in nkSymChoices:
+        if nArg.kind in nkSymChoices and not m.firstMismatch.noMatchingStaticProc:
           err.add "\n"
           err.add ambiguousIdentifierMsg(nArg)
       localError(c.config, n.info, errGenerated, err)
