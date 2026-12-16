@@ -67,15 +67,18 @@ try:
   same "putEnv", changed
   doAssert changed.on.stdout.strip == "7", $changed
 
-  # ... and one that also prints shows it once from the second run on, as the
-  # plain load does (the first run has run it in the producer as well)
+  # ... and one that also prints shows it once in every run, as the plain load
+  # does: in the first run the producer has shown it already
   config "echo \"config-echo\"\nputEnv(\"NIM_TPCF_VALUE\", \"8\")\n"
   for i in 1..3:
     let r = run(@["check", "--hints:off", "--skipUserCfg", "--precompiledConfig:on",
                   "--nimcache:" & dir / "nc-print-env", "main.nim"])
     doAssert r.code == 0, r.stderr
-    if i > 1:
-      doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
+    doAssert r.stdout.count("config-echo") == 1, "run " & $i & ": " & r.stdout
+  # `nim c` loads the config in its codegen child too: as many times as the plain load
+  config "echo \"config-echo\"\nputEnv(\"NIM_TPCF_VALUE\", \"9\")\n"
+  let printedC = both(@["c", "--out:" & dir / "prog-print-env", "main.nim"])
+  doAssert printedC.on.stdout.count("config-echo") == printedC.off.stdout.count("config-echo"), $printedC
 
   # a nimcache that cannot be written: the compiler reports it as it reports C
   # files it cannot write there, and stops, instead of crashing

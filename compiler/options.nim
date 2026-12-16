@@ -488,6 +488,11 @@ type
                               # the user typed (`nim c`), not for `nim ic`: if
                               # config files then turn `--ic:on`, the `nim ic`
                               # driver needs an artifact of its own kind.
+    icConfigOutputShown*: bool
+                              # the producer of this run ran the config and
+                              # showed what it printed; the config is loaded in
+                              # this process again because it changes the process,
+                              # so its `echo` is not shown a second time.
     slurpedFiles*: Table[int32, seq[string]]
                               # under `nim m`: per module (keyed by its
                               # position), the files `staticRead`/`slurp` read

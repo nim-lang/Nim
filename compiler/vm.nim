@@ -1564,7 +1564,8 @@ proc rawExecute(c: PCtx, start: int, tos: PStackFrame): Address =
         outp.add readString(c, slotAddr(ra + 2*i))
       # a config script that prints is not replayable (see `icconfig.checkArtifact`)
       c.config.noteConfigProbe("output", "echo", "")
-      msgWriteln(c.config, outp, {msgStdout, msgNoUnitSep})
+      if not (c.config.icConfigOutputShown and optWithinConfigSystem in c.config.globalOptions):
+        msgWriteln(c.config, outp, {msgStdout, msgNoUnitSep})
 
     # ----------------------------- control flow
     of opcTJmp:

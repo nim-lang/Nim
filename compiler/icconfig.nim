@@ -550,6 +550,9 @@ proc ensureIcConfig*(conf: ConfigRef) =
       else:
         writeFile(argsPath, argsContent)
       setLastModificationTime(outPath, started)
-    if changesProcess: return
+    if changesProcess:
+      # the producer has shown what the config printed in this run
+      conf.icConfigOutputShown = true
+      return
   conf.icConfigOfPlainCommand = not isIc
   conf.icPreparsedConfig = outPath
