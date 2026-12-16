@@ -567,7 +567,7 @@ proc getDataUri*(data, mime: string, encoding = "utf-8"): string {.since: (1, 3)
   ## * https://tools.ietf.org/html/rfc2397
   ## * https://en.wikipedia.org/wiki/Data_URI_scheme
   runnableExamples: static: assert getDataUri("Nim", "text/plain") == "data:text/plain;charset=utf-8;base64,Tmlt"
-  assert encoding.len > 0 and mime.len > 0 # Must *not* be URL-Safe, see RFC-2397
+  doAssert encoding.len > 0 and mime.len > 0 # Must *not* be URL-Safe, see RFC-2397
   let base64encoded: string = base64.encode(data)
   # ("data:".len + ";charset=".len + ";base64,".len) == 22
   result = newStringOfCap(22 + mime.len + encoding.len + base64encoded.len)

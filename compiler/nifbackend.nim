@@ -935,12 +935,7 @@ proc mainCFile(g: ModuleGraph; mainFileIdx: FileIndex): string =
 proc addCFileWithParts(g: ModuleGraph; cpath, nimname: string) =
   ## Hands a module's `.c` to the C compiler, and the extra C files `emit`
   ## split it into, as listed by its `CPartsExt` manifest.
-  var files = @[cpath]
-  let manifest = cpath & CPartsExt
-  if fileExists(manifest):
-    for line in lines(manifest):
-      let sp = line.rfind(' ')
-      if sp > 0: files.add line[0 ..< sp]
+  let files = @[cpath] & cPartFiles(cpath)
   for f in files:
     let cfile = AbsoluteFile f
     var cf = Cfile(nimname: nimname, cname: cfile,

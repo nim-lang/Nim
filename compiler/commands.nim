@@ -390,31 +390,22 @@ proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool 
 
 proc processPath(conf: ConfigRef; path: string, info: TLineInfo,
                  notRelativeToProj = false): AbsoluteDir =
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          elif notRelativeToProj:
-            conf.getCurrentDir() / path
-          else:
-            conf.projectPath.string / path
+  let base = if notRelativeToProj: conf.getCurrentDir() else: conf.projectPath.string
   try:
-    result = AbsoluteDir pathSubs(conf, p, toFullPath(conf, info).splitFile().dir)
+    result = AbsoluteDir pathSubs(conf, path, toFullPath(conf, info).splitFile().dir, base)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 proc processCfgPath(conf: ConfigRef; path: string, info: TLineInfo): AbsoluteDir =
   let path = if path.len > 0 and path[0] == '"': strutils.unescape(path)
              else: path
   let basedir = toFullPath(conf, info).splitFile().dir
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          else:
-            basedir / path
   try:
-    result = AbsoluteDir pathSubs(conf, p, basedir)
+    result = AbsoluteDir pathSubs(conf, path, basedir, basedir)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 const
   errInvalidNumber = "$1 is not a valid number"
@@ -1176,9 +1167,17 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "genscript", "gendeps":
     if switch.normalize == "gendeps": deprecatedAlias(switch, "genscript")
     processOnOffSwitchG(conf, {optGenScript}, arg, pass, info)
-    processOnOffSwitchG(conf, {optCompileOnly}, arg, pass, info)
+    # `--genScript:on` implies `--compileOnly` but `--genScript:off` must not
+    # undo an explicit `--compileOnly` (bug #26921)
+    if optGenScript in conf.globalOptions:
+      conf.globalOptions.incl optCompileOnly
   of "spawncodegen":
     processOnOffSwitchG(conf, {optSpawnCodegen}, arg, pass, info)
+  of "codegenchild":
+    # internal: passed by `spawnCodegenSubprocess` to the process it spawns.
+    # Not an on/off switch on purpose: nothing may turn the role off again.
+    expectNoArg(conf, switch, arg, pass, info)
+    conf.isCodegenChild = true
   of "mergeableccode":
     processOnOffSwitchG(conf, {optMergeableCcode}, arg, pass, info)
   of "gencdeps":
@@ -1194,7 +1193,11 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "cc":
     if conf.backend != backendJs: # bug #19330
       expectArg(conf, switch, arg, pass, info)
-      setCC(conf, arg, info)
+      if pass == passPP:
+        if not conf.cmdlineCC: setCC(conf, arg, info)
+      else:
+        conf.cmdlineCC = true
+        setCC(conf, arg, info)
   of "track":
     expectArg(conf, switch, arg, pass, info)
     track(conf, arg, info)

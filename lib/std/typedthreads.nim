@@ -16,6 +16,15 @@ When creating a thread, you can pass arguments to it. As Nim's garbage collector
 `ref` and other variables managed by the garbage collector between threads is not supported.
 Use global variables to do so, or pointers.
 
+A `Thread` cannot be copied or moved: once `createThread` has started it, the
+running thread refers to the `Thread` object by its address, so the object must stay
+where it was created. Declare it as a global, as a local variable or as a field of an
+object that is not itself moved, and pass it by `var` or `ptr` if another routine has to
+start or join it. Returning a `Thread` (or an object that contains one) from a routine is
+therefore not supported, and neither is growing a `seq` of threads after a thread was
+started: the compiler rejects the copies and moves it can see, but a `seq` that grows
+moves its elements without telling it.
+
 Memory allocated using [`sharedAlloc`](./system.html#allocShared.t%2CNatural) can be used and shared between threads.
 
 To communicate between threads, consider using [channels](./system.html#Channel)
@@ -116,8 +125,10 @@ when defined(gcDestructors):
   proc allocThreadStorage(size: int): pointer =
     result = c_malloc(csize_t size)
     zeroMem(result, size)
+  proc deallocThreadStorage(p: pointer) = c_free(p)
 else:
   template allocThreadStorage(size: untyped): untyped = allocShared0(size)
+  template deallocThreadStorage(p: pointer) = deallocShared(p)
 
 #const globalsSlot = ThreadVarSlot(0)
 #sysAssert checkSlot.int == globalsSlot.int
@@ -210,6 +221,12 @@ when false:
       deallocThreadStorage(t.core)
       t.core = nil
 
+proc undoCreateThread[TArg](t: var Thread[TArg]) =
+  # the thread could not be started: it is not running and owns no storage
+  t.dataFn = nil
+  deallocThreadStorage(t.core)
+  t.core = nil
+
 when hostOS == "windows":
   proc createThread*[TArg](t: var Thread[TArg],
                            tp: proc (arg: TArg) {.thread, nimcall.},
@@ -228,6 +245,7 @@ when hostOS == "windows":
     t.sys = createThread(nil, ThreadStackSize, threadProcWrapper[TArg],
                          addr(t), 0'i32, dummyThreadId)
     if t.sys <= 0:
+      undoCreateThread(t)
       raise newException(ResourceExhaustedError, "cannot create thread")
 
   proc pinToCpu*[Arg](t: var Thread[Arg]; cpu: Natural) =
@@ -287,9 +305,14 @@ else:
     when not defined(ios):
       # This fails on iOS
       doAssert(setstacksizeResult == 0)
-    if pthread_create(t.sys, a, threadProcWrapper[TArg], addr(t)) != 0:
-      raise newException(ResourceExhaustedError, "cannot create thread")
+    let createResult = pthread_create(t.sys, a, threadProcWrapper[TArg], addr(t))
     doAssert pthread_attr_destroy(a) == 0
+    if createResult != 0:
+      when hasAllocStack:
+        deallocThreadStorage(t.rawStack)
+        t.rawStack = nil
+      undoCreateThread(t)
+      raise newException(ResourceExhaustedError, "cannot create thread")
 
   proc pinToCpu*[Arg](t: var Thread[Arg]; cpu: Natural) =
     ## Pins a thread to a `CPU`:idx:.

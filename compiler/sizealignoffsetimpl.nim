@@ -267,7 +267,11 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
   of tyArray:
     computeSizeAlign(conf, typ.elementType)
     let elemSize = typ.elementType.size
-    let len = lengthOrd(conf, typ.indexType)
+    let len =
+      if typ.indexType.kind in {tyGenericParam, tyNone}:
+        NegOne # unbound index type, e.g. `sizeof(array)`
+      else:
+        lengthOrd(conf, typ.indexType)
     if elemSize < 0:
       typ.size = elemSize
       typ.align = int16(elemSize)
@@ -306,7 +310,7 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
         typ.size = 8
         typ.align = int16(conf.floatInt64Align)
   of tySet:
-    if typ.elementType.kind == tyGenericParam:
+    if typ.elementType.kind in {tyGenericParam, tyNone}:
       typ.size = szUncomputedSize
       typ.align = szUncomputedSize
     elif lengthOrd(conf, typ.elementType) > toInt128(MaxSetElements):

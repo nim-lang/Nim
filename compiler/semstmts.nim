@@ -88,6 +88,8 @@ proc semBreakOrContinue(c: PContext, n: PNode): PNode =
   elif (c.p.nestedLoopCounter <= 0) and ((c.p.nestedBlockCounter <= 0) or n.kind == nkContinueStmt):
     localError(c.config, n.info, errInvalidControlFlowX %
                renderTree(n, {renderNoComments}))
+  elif n.kind == nkContinueStmt and c.p.inFieldsLoop:
+    localError(c.config, n.info, "'continue' not supported in a 'fields' loop")
 
 proc semAsm(c: PContext, n: PNode): PNode =
   checkSonsLen(n, 2, c.config)
@@ -103,15 +105,21 @@ proc semWhile(c: PContext, n: PNode; flags: TExprFlags): PNode =
   inc(c.p.nestedLoopCounter)
   let oldBreakInLoop = c.p.breakInLoop
   c.p.breakInLoop = true
+  let oldInFieldsLoop = c.p.inFieldsLoop
+  c.p.inFieldsLoop = false
   n[1] = semStmt(c, n[1], flags)
   c.p.breakInLoop = oldBreakInLoop
+  c.p.inFieldsLoop = oldInFieldsLoop
   dec(c.p.nestedLoopCounter)
   closeScope(c)
   if n[1].typ == c.enforceVoidContext:
     result.typ = c.enforceVoidContext
   elif efInTypeof in flags:
     result.typ = n[1].typ
-  elif implicitlyDiscardable(n[1]):
+  elif not isEmptyType(n[1].typ) and implicitlyDiscardable(n[1]):
+    # only a body that produces a value needs to be marked as discarded; marking
+    # a `break` body would turn the loop into a void context when it is sem'checked
+    # again (typed macro arguments), see #26487
     result[1].typ = c.enforceVoidContext
 
 proc semProc(c: PContext, n: PNode): PNode
@@ -338,6 +346,8 @@ proc semIf(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil):
 
 proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   var check = initIntSet()
+  var caught: seq[PType] = @[] # the Nim exception types of the earlier except branches
+  var pending: seq[PType] = @[] # those of the branch being checked
   template semExceptBranchType(typeNode: PNode): bool =
     # returns true if exception type is imported type
     let typ = semTypeNode(c, typeNode, nil).toObject()
@@ -351,6 +361,15 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
     if containsOrIncl(check, typ.id):
       localError(c.config, typeNode.info, errExceptionAlreadyHandled)
+    elif not isImported and typ.kind == tyObject:
+      # a branch never runs for a subtype of a type an earlier branch catches (#26812)
+      for prev in caught:
+        if inheritanceDiff(typ, prev) < 0:
+          message(c.config, typeNode.info, warnUnreachableExcept,
+            "'" & typeToString(typ) & "' is a subtype of '" &
+            typeToString(prev) & "', which an earlier branch catches")
+          break
+      pending.add typ
     typeNode = newNodeIT(nkType, typeNode.info, typ)
     isImported
 
@@ -369,6 +388,8 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
   for i in 1..last:
     let a = n[i]
+    caught.add pending
+    pending.setLen(0)
     checkMinSonsLen(a, 1, c.config)
     openScope(c)
     if a.kind == nkExceptBranch:
@@ -1195,12 +1216,15 @@ proc semForVars(c: PContext, n: PNode; flags: TExprFlags): PNode =
   inc(c.p.nestedLoopCounter)
   let oldBreakInLoop = c.p.breakInLoop
   c.p.breakInLoop = true
+  let oldInFieldsLoop = c.p.inFieldsLoop
+  c.p.inFieldsLoop = false
   openScope(c)
   n[^1] = semExprBranch(c, n[^1], flags)
   if efInTypeof notin flags:
     discardCheck(c, n[^1], flags)
   closeScope(c)
   c.p.breakInLoop = oldBreakInLoop
+  c.p.inFieldsLoop = oldInFieldsLoop
   dec(c.p.nestedLoopCounter)
 
 proc implicitIterator(c: PContext, it: string, arg: PNode, flags: TExprFlags): PNode =
@@ -2460,12 +2484,16 @@ proc semOverride(c: PContext, s: PSym, n: PNode) =
       s.ast[pragmasPos].add newTree(nkExprColonExpr,
           newIdentNode(c.cache.getIdent("raises"),  s.info), newNodeI(nkBracket, s.info))
   of "deepcopy", "=deepcopy":
-    if s.typ.len == 2 and
-        s.typ.firstParamType.skipTypes(abstractInst).kind in {tyRef, tyPtr} and
+    # `SomeObj[T]` for `SomeObj[T] = ref object` is a `ref` too (#14573):
+    var pt = if s.typ.len == 2: s.typ.firstParamType.skipTypes(abstractInst) else: nil
+    if pt != nil and pt.kind == tyGenericInvocation and
+        pt.genericHead.kind == tyGenericBody:
+      pt = pt.genericHead.typeBodyImpl.skipTypes(abstractInst)
+    if pt != nil and pt.kind in {tyRef, tyPtr} and
         sameType(s.typ.firstParamType, s.typ.returnType):
       # Note: we store the deepCopy in the base of the pointer to mitigate
       # the problem that pointers are structural types:
-      var t = s.typ.firstParamType.skipTypes(abstractInst).elementType.skipTypes(abstractInst)
+      var t = pt.elementType.skipTypes(abstractInst)
       while true:
         if t.kind == tyGenericBody: t = t.typeBodyImpl
         elif t.kind == tyGenericInvocation: t = t.genericHead
@@ -2924,7 +2952,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     incl(s.typ, tfNoSideEffect)
 
   var (proto, comesFromShadowScope) =
-      if isAnon: (nil, false)
+      # a gensym'ed routine is not in a scope, a routine of the same name
+      # that is found there is not its forward declaration (#13973):
+      if isAnon or sfGenSym in s.flags: (nil, false)
       else: searchForProc(c, declarationScope, s)
   if proto == nil and sfForward in s.flags and n[bodyPos].kind != nkEmpty:
     ## In cases such as a macro generating a proc with a gensymmed name we

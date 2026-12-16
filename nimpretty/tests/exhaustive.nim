@@ -376,6 +376,19 @@ let res = execProcess(
 
 let res = execProcess("echo | openssl s_client -connect example.com:443 2>/dev/null | openssl x509 -noout -dates")
 
+# bug #26691 and #26692: a binary operator at the end of a joined line keeps
+# its space
+
+proc makeCommand(after: JsonNode; name, key, cert: string): string =
+  for node in after:
+    if node.kind == JObject:
+      if node.contains("rule") and node["rule"]["chain"].getStr() == "nginwho" and
+          node["rule"]["expr"].len > 2:
+        discard
+  result = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=" & name &
+      " -addext subjectAltName=IP:127.0.0.1 -keyout " & key & " -out " & cert &
+      " 2>/dev/null"
+
 
 # bug #10177
 
@@ -847,3 +860,21 @@ type
 
 proc hid_open*(vendor_id: cushort; product_id: cushort; serial_number: cstring): ptr HidDevice {.
     importc: "hid_open", dynlib: hidapi.}
+
+# bug #26694: a comment line inside a list or a condition must not change the
+# indentation of the lines after it
+
+proc classify(p: string): string =
+  if p.anyOf([".aws", "aws.json", "aws.yml", "aws.yaml", "credential", ".ssh", "id_rsa",
+              "id_ed25519", ".npmrc",
+              # keys for paid APIs
+              "anthropic", "openai"]):
+    return "creds"
+  return "other"
+
+proc check(a, b: bool): string =
+  if a and
+      # a comment line inside the condition
+      b:
+    return "both"
+  return "not both"

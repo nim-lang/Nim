@@ -338,6 +338,19 @@ proc genOpenArrayConv(p: BProc; d: TLoc; a: TLoc; flags: TAssignmentFlags) =
 template cgCall(p: BProc, name: string, args: varargs[untyped]): untyped =
   cCall(cgsymValue(p.module, name), args)
 
+proc rdMType(p: BProc; a: TLoc; nilCheck: var Rope; result: var Snippet; enforceV1 = false)
+
+proc genObjAsgnCheck(p: BProc, dest: PType, src: TLoc) =
+  # bug #7002: the counterpart of the check in the lifted hooks, for the
+  # objects that are assigned without calling a hook.
+  var nilCheck: Rope = ""
+  var r: Snippet = ""
+  rdMType(p, src, nilCheck, r)
+  let ti = genTypeInfoV2(p.module, dest, src.lode.info)
+  p.s(cpsStmts).addSingleIfStmt(cgCall(p, "isObjAsgnSlicing", r, ti)):
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "raiseObjectAssignmentError"))
+    raiseInstr(p, p.s(cpsStmts))
+
 proc genAssignment(p: BProc, dest, src: TLoc, flags: TAssignmentFlags) =
   # This function replaces all other methods for generating
   # the assignment operation in C.
@@ -411,6 +424,8 @@ proc genAssignment(p: BProc, dest, src: TLoc, flags: TAssignmentFlags) =
     if ty.isImportedCppType:
       simpleAsgn(p.s(cpsStmts), dest, src)
     elif not isObjLackingTypeField(ty):
+      if optTinyRtti in p.config.globalOptions and optObjCheck in p.options:
+        genObjAsgnCheck(p, ty, src)
       genGenericAsgn(p, dest, src, flags)
     elif containsGarbageCollectedRef(ty):
       if ty.baseClass.isNil and asgnComplexity(ty.n) <= 4 and
@@ -797,7 +812,10 @@ proc binaryArith(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
     res = cCast(t, cOp(Sub, ot, cCast(ot, ra), cCast(ot, rb)))
   of mMulU:
     let t = getType()
-    let ot = cUintType(s)
+    # C promotes operands narrower than `int` to signed `int`, so a 16 bit
+    # multiplication such as 65535 * 65535 would overflow (undefined behaviour).
+    # Multiply in at least 32 bits and truncate back to the result type.
+    let ot = cUintType(max(s, 32))
     res = cCast(t, cOp(Mul, ot, cCast(ot, ra), cCast(ot, rb)))
   of mDivU:
     let t = getType()
@@ -1895,48 +1913,6 @@ proc genFieldObjConstr(p: BProc; ty: PType; useTemp, isRef: bool; nField: PNode;
   else:
     expr(p, val, tmp2)
 
-proc mayCallOrRaise(p: BProc; n: PNode): bool =
-  ## Whether evaluating `n` can run code that reads a location it does not
-  ## mention (a call that is not a side effect free routine) or can raise.
-  ## Defects are ignored here, like for `preventNrvo`.
-  case n.kind
-  of nkCallKinds:
-    let fn = n.firstSon
-    if fn.kind == nkSym and fn.sym.magic != mNone:
-      # magics do not run user code that could read the destination
-      discard
-    elif fn.kind == nkSym and sfNoSideEffect in fn.sym.flags and
-        not canRaiseDisp(p, fn):
-      discard
-    else:
-      return true
-  of nkRaiseStmt:
-    return true
-  of nkSym, nkEmpty, nkType, nkNilLit, nkCharLit..nkUInt64Lit,
-      nkFloatLit..nkFloat128Lit, nkStrLit..nkTripleStrLit, nkLambdaKinds,
-      nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
-      nkMacroDef, nkTemplateDef:
-    return false
-  else:
-    discard
-  result = false
-  for it in sons(n):
-    if mayCallOrRaise(p, it): return true
-
-proc constrObservesDest(p: BProc; d: TLoc; values: PNode; first: int): bool =
-  ## bug #26712: `dest = Constr(...)` is constructed in place. That is only
-  ## correct if no constructor value can read `dest` through a call or raise
-  ## after `dest` was partially overwritten while `dest` is observable.
-  ## A compiler temporary (or a field of one, like the fresh object of a
-  ## `(ref T)(...)` constructor) is not observable (bug #26767); note that
-  ## for these `d.lode` is not the location but the constructed value.
-  if d.lode == nil or d.k == locTemp: return false
-  result = false
-  for i in first..<values.len:
-    if mayCallOrRaise(p, values[i]):
-      return locationEscapes(p, d.lode, p.nestedTryStmts.len > 0 or
-                                        p.withinTryWithExcept > 0)
-
 proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # inheritance in C++ does not allow struct initialization so
   # we skip this step here:
@@ -1968,11 +1944,10 @@ proc genObjConstr(p: BProc, e: PNode, d: var TLoc) =
   # whole (potentially huge) object in a temporary (bug #26417).
   var hoisted: seq[TLoc] = @[]
   # The reverse check (`pfBidirectional`) is required: a field value can read
-  # the destination through a call, a closure or another `var` parameter, or
-  # raise after the destination was already overwritten (bug #26687). Since
-  # the values are hoisted into field sized temporaries, it is cheap.
-  if not useTemp and (isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo or
-                     constrObservesDest(p, d, e, 1)):
+  # the destination through another `var` parameter or a pointer (bug
+  # #26687). It is decided by the roots of the locations the values read, so a
+  # read of a local or of an unrelated parameter does not count (bug #26904).
+  if not useTemp and isPartOf(d.lode, e, {pfStructural, pfBidirectional}) != arNo:
     for it in sonsFrom(e, 1):
       if it.firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
         useTemp = true
@@ -2036,9 +2011,8 @@ proc lhsDoesAlias(a, b: PNode): bool =
 proc genSeqConstr(p: BProc, n: PNode, d: var TLoc) =
   var arr: TLoc
   var tmp: TLoc = default(TLoc)
-  # bug #668, bug #26712
-  let doesAlias = d.k != locNone and (lhsDoesAlias(d.lode, n) or
-                                     constrObservesDest(p, d, n, 0))
+  # bug #668
+  let doesAlias = lhsDoesAlias(d.lode, n)
   let dest = if doesAlias: addr(tmp) else: addr(d)
   if doesAlias:
     tmp = getTemp(p, n.typ)
@@ -2783,7 +2757,63 @@ proc genCast(p: BProc, e: PNode, d: var TLoc) =
     # C code; plus it's the right thing to do for closures:
     genSomeCast(p, e, d)
 
+proc floatConvSource(n: PNode): PNode =
+  ## `transf` turns `int8(x)` with `x: float` into
+  ## `chckRange(int8(int64(x)), low(int8), high(int8))`. Returns `x` for such
+  ## a conversion chain, nil otherwise.
+  result = n
+  while result.kind in {nkConv, nkHiddenStdConv, nkHiddenSubConv} and
+      result.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    result = result[1]
+  if result == n or
+      result.typ.skipTypes(abstractVarRange).kind notin {tyFloat..tyFloat128}:
+    result = nil
+
+proc nextFloat(x: float64; up: bool): float64 =
+  # only called for an integral `x` with abs(x) > 2^53, so `x != 0`
+  let bits = cast[uint64](x)
+  if (x > 0) == up: cast[float64](bits + 1) else: cast[float64](bits - 1)
+
+proc floatBoundLit(b: Int128; up: bool): Snippet =
+  ## The exclusive float bound `f` with: trunc(x) <= b iff x < f (`up`), or
+  ## trunc(x) >= b iff x > f (`not up`). `f` is integral, so the C literal
+  ## is exact.
+  let x = if up: b + One else: b - One
+  var f = toFloat64(x)
+  let back = toInt128(f)
+  if (up and back < x) or (not up and x < back):
+    # `x` is not representable and was rounded inwards
+    f = nextFloat(f, up)
+  result = $toInt128(f) & ".0"
+
+proc genFloatToIntRangeChck(p: BProc, n, src: PNode, dest: PType, d: var TLoc) =
+  ## Range check for a float to signed integer conversion. It is done on the
+  ## float so that it covers NaN, infinities and values that do not fit an
+  ## int64: converting those is undefined behaviour in C (bug #20102).
+  var a: TLoc = initLocExpr(p, src)
+  let rca = rdLoc(a)
+  let lo = floatBoundLit(firstOrd(p.config, dest), up = false)
+  let hi = floatBoundLit(lastOrd(p.config, dest), up = true)
+  cgsym(p.module, "raiseRangeErrorF")
+  var first = newBuilder("")
+  genLiteral(p, n.secondSon, dest, first)
+  var last = newBuilder("")
+  genLiteral(p, son(n, 2), dest, last)
+  # `!(lo < x && x < hi)` so that NaN fails the check
+  p.s(cpsStmts).addSingleIfStmt(cOp(Not, cOp(And,
+      cOp(GreaterThan, rca, lo), cOp(LessThan, rca, hi)))):
+    p.s(cpsStmts).addCallStmt("raiseRangeErrorF", rca,
+      cCast(NimFloat, extract(first)), cCast(NimFloat, extract(last)))
+    raiseInstr(p, p.s(cpsStmts))
+  putIntoDest(p, d, n, cCast(getTypeDesc(p.module, dest), wrapPar(rca)), a.storage)
+
 proc genRangeChck(p: BProc, n: PNode, d: var TLoc) =
+  if optRangeCheck in p.options and
+      n.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    let src = floatConvSource(n.firstSon)
+    if src != nil:
+      genFloatToIntRangeChck(p, n, src, skipTypes(n.typ, abstractVar), d)
+      return
   var a: TLoc = initLocExpr(p, n.firstSon)
   var dest = skipTypes(n.typ, abstractVar)
   if optRangeCheck notin p.options or (dest.kind in {tyUInt..tyUInt64} and
@@ -3341,8 +3371,7 @@ proc genTupleConstr(p: BProc, n: PNode, d: var TLoc) =
 
     var tmp: TLoc = default(TLoc)
     # bug #16331
-    let doesAlias = d.k != locNone and (lhsDoesAlias(d.lode, n) or
-                                       constrObservesDest(p, d, n, 0))
+    let doesAlias = lhsDoesAlias(d.lode, n)
     let dest = if doesAlias: addr(tmp) else: addr(d)
     if doesAlias:
       tmp = getTemp(p, n.typ)
@@ -3403,29 +3432,12 @@ proc genClosure(p: BProc, n: PNode, d: var TLoc) =
 proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
   var arr: TLoc
   if not handleConstExpr(p, n, d):
-    # bug #26712: if an element reads the destination (`a = [a[1], a[0]]`)
-    # or a call could read it or raise while it is observable, the elements
-    # are evaluated into element sized temporaries first.
-    var hoisted: seq[TLoc] = @[]
-    if d.k == locNone:
-      d = getTemp(p, n.typ)
-    elif d.lode != nil and (isPartOf(d.lode, n, {pfStructural}) != arNo or
-                            constrObservesDest(p, d, n, 0)):
-      for ni in sons(n):
-        if isInertValue(ni):
-          hoisted.add default(TLoc)
-        else:
-          var v = getTemp(p, ni.typ)
-          expr(p, ni, v)
-          hoisted.add v
+    if d.k == locNone: d = getTemp(p, n.typ)
     for i, ni in isons(n):
       arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
       let lit = cIntLiteral(i)
       arr.snippet = subscript(rdLoc(d), lit)
-      if hoisted.len > 0 and hoisted[i].k != locNone:
-        genAssignment(p, arr, hoisted[i], {})
-      else:
-        expr(p, ni, arr)
+      expr(p, ni, arr)
 
 proc genComplexConst(p: BProc, sym: PSym, d: var TLoc) =
   requestConstImpl(p, sym)
@@ -3603,9 +3615,10 @@ proc genConstHeader(m, q: BModule; p: BProc, sym: PSym) =
           getModuleDllPath(q, sym),
           '"' & sym.loc.snippet & '"')
   else:
+    # unmarked: a name at the artifact's top level would be a liveness root
     var headerDecl = newBuilder("")
     headerDecl.addDeclWithVisibility(Extern):
-      headerDecl.addVar(kind = Local, name = sym.loc.snippet,
+      headerDecl.addVar(kind = Local, name = stripCnifMarks(sym.loc.snippet),
         typ = constType(getTypeDesc(m, sym.loc.t, dkVar)))
     m.s[cfsData].add(extract(headerDecl))
     if sfExportc in sym.flags and p.module.g.generatedHeader != nil:
@@ -3623,14 +3636,17 @@ proc genConstDefinition(q: BModule; p: BProc; sym: PSym) =
     # Each `cg` process that demands this const emits its definition
     # (emit-everywhere). Always declare it first (the data analogue of a proc
     # prototype) so a TU whose copy the merge stage drops still has a valid
-    # declaration; wrap the definition as a droppable `'d'` unit the merge
-    # stage assigns to a single owner.
+    # declaration; wrap the definition as a droppable `'u'` unit the merge
+    # stage assigns to a single owner. It is no root (its uses are marked)
+    # unless C code may name it, or HCR registers it from the module's init
+    # under its `_const` name, which no marked use refers to.
     let cname = stripCnifMarks(actualConstName)
     var decl = newBuilder("")
     decl.addDeclWithVisibility(Extern):
-      decl.addVar(kind = Local, name = actualConstName, typ = td)
+      decl.addVar(kind = Local, name = cname, typ = td)
     q.s[cfsData].add(extract(decl))
-    q.s[cfsData].add(cnifDefDirective(cname, "d", icNifName(q, sym)))
+    q.s[cfsData].add(cnifDefDirective(cname,
+      if sfExportc in sym.flags or q.hcrOn: "d" else: "u", icNifName(q, sym)))
     q.s[cfsData].add(extract(data))
     q.s[cfsData].add(cnifEndDefs())
     q.icDataDefs.add (cname, icNifName(q, sym))

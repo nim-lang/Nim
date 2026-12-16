@@ -177,8 +177,8 @@ when orcGenerational:
     collId {.threadvar.}: int      # id of the current/last collection
     epochStart {.threadvar.}: int  # collId the current epoch began with
 
-  template stampColl(w: int): int = (-w -% 1) shr 8
-  template stampAge(w: int): int = (-w -% 1) and 255
+  template stampColl(w: SomeInteger): int = (-int(w) -% 1) shr 8
+  template stampAge(w: SomeInteger): int = (-int(w) -% 1) and 255
 
   template pruned(t: Cell): bool =
     ## Must evaluate identically in markGray, scanBlack and collectColor of
@@ -205,7 +205,7 @@ proc unregisterCycle(s: Cell) =
   # swap with the last element. O(1)
   let
     rootIdx = s.rootIdx
-    idx = rootIdx -% 1
+    idx = int(rootIdx -% 1)
     last = roots.len -% 1
   when false:
     if idx >= roots.len or idx < 0:
