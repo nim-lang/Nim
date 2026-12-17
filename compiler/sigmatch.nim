@@ -745,7 +745,7 @@ proc inconsistentVarTypes(f, a: PType): bool {.inline.} =
     (f.kind in {tyVar, tyLent, tySink} or a.kind in {tyVar, tyLent, tySink})) or
     isOutParam(f) != isOutParam(a)
 
-proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
+proc procParamTypeRel(c: var TCandidate; f, a: PType; matchTypedesc, inferTypedesc: bool): TTypeRelation =
   ## For example we have:
   ##   ```nim
   ##   proc myMap[T,S](sIn: seq[T], f: proc(x: T): S): seq[S] = ...
@@ -765,6 +765,21 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
   var
     f = f
     a = a
+
+  if matchTypedesc and f.kind == tyTypeDesc and a.kind == tyTypeDesc and
+      f.base.kind != tyNone and a.base.kind != tyNone and
+      not containsGenericType(f.base) and not containsGenericType(a.base):
+    # A typedesc remains a metatype after its subject has been resolved.
+    let relation = typeRel(c, f.base, a.base, {trDontBind, trNoCovariance})
+    if relation < isGeneric: return isNone
+    if inferTypedesc and tfImplicitTypeParam in a.flags:
+      let previous = lookup(c.bindings, a)
+      if previous == nil:
+        put(c, a, f)
+      elif previous.kind != tyTypeDesc or not sameType(previous.base, f.base):
+        return isNone
+      return isInferred
+    return relation
 
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
@@ -837,8 +852,12 @@ proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
     if f.flags * {tfIterator} != a.flags * {tfIterator}:
       return isNone
 
+    # Closure specialization also needs support for environment destruction.
+    let matchTypedesc = c.call == nil and not c.isNoCall and
+      f.callConv == a.callConv and f.callConv != ccClosure
+    let inferTypedesc = a.owner != nil and a.owner.isGenericRoutineStrict
     template checkParam(f, a) =
-      result = minRel(result, procParamTypeRel(c, f, a))
+      result = minRel(result, procParamTypeRel(c, f, a, matchTypedesc, inferTypedesc))
       if result == isNone: return
 
     # Note: We have to do unification for the parameters before the
