@@ -149,7 +149,7 @@ proc importSymbol(c: PContext, n: PNode, fromMod: PSym; importSet: var IntSet) =
       var e = initModuleIter(it, c.graph, fromMod, s.name)
       while e != nil:
         if e.name.id != s.name.id: internalError(c.config, n.info, "importSymbol: 3")
-        if s.kind in ExportableSymKinds:
+        if e.kind in ExportableSymKinds:
           rawImportSymbol(c, e, fromMod, importSet)
         e = nextModuleIter(it, c.graph)
     else:

@@ -1932,7 +1932,7 @@ func find*(a: SkipTable, s, sub: string, start: Natural = 0, last = -1): int {.
   ## * `initSkipTable func<#initSkipTable,string>`_
   ## * `initSkipTable func<#initSkipTable,SkipTable,string>`_
   let
-    last = if last < 0: s.high else: last
+    last = if last < 0: s.high else: min(last, s.high)
     subLast = sub.len - 1
 
   if subLast == -1:
@@ -1973,7 +1973,7 @@ func find*(s: string, sub: char, start: Natural = 0, last = -1): int {.rtl,
   ## * `rfind func<#rfind,string,char,Natural,int>`_
   ## * `replace func<#replace,string,char,char>`_
   result = -1
-  let last = if last < 0: s.high else: last
+  let last = if last < 0: s.high else: min(last, s.high)
 
   template findImpl =
     for i in int(start)..last:
@@ -2006,7 +2006,7 @@ func find*(s: string, chars: set[char], start: Natural = 0, last = -1): int {.
   ## * `rfind func<#rfind,string,set[char],Natural,int>`_
   ## * `multiReplace func<#multiReplace,string,varargs[]>`_
   result = -1
-  let last = if last < 0: s.high else: last
+  let last = if last < 0: s.high else: min(last, s.high)
   for i in int(start)..last:
     if s[i] in chars:
       return i
@@ -2069,7 +2069,7 @@ func rfind*(s: string, sub: char, start: Natural = 0, last = -1): int {.rtl,
   ##
   ## See also:
   ## * `find func<#find,string,char,Natural,int>`_
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   for i in countdown(last, start):
     if sub == s[i]: return i
   return -1
@@ -2087,7 +2087,7 @@ func rfind*(s: string, chars: set[char], start: Natural = 0, last = -1): int {.
   ##
   ## See also:
   ## * `find func<#find,string,set[char],Natural,int>`_
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   for i in countdown(last, start):
     if s[i] in chars: return i
   return -1
@@ -2106,11 +2106,11 @@ func rfind*(s, sub: string, start: Natural = 0, last = -1): int {.rtl,
   ## See also:
   ## * `find func<#find,string,string,Natural,int>`_
   if sub.len == 0:
-    let rightIndex: Natural = if last < 0: s.len else: last
+    let rightIndex: Natural = if last < 0: s.len else: min(last, s.len)
     return max(start, rightIndex)
   if sub.len > s.len - start:
     return -1
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   result = 0
   for i in countdown(last - sub.len + 1, start):
     for j in 0..sub.len-1:
@@ -2743,6 +2743,9 @@ func formatEng*(f: BiggestFloat,
   ##
   ## `decimalSep` is used as the decimal separator.
   ##
+  ## NaN and the infinities are written as `$` writes them (`"nan"`,
+  ## `"inf"`, `"-inf"`), followed by the unit as above.
+  ##
   ## See also:
   ## * `strformat module<strformat.html>`_ for string interpolation and formatting
   var
@@ -2767,7 +2770,13 @@ func formatEng*(f: BiggestFloat,
   absolute = abs(f)
   significand = f
 
-  if absolute == 0.0:
+  if f != f or absolute == Inf:
+    # NaN and the infinities have no exponent: log10 would make the
+    # significand NaN and the exponent a value no int can hold. They are
+    # written as `$` writes them.
+    exponent = 0
+    result = if f != f: "nan" elif f > 0.0: "inf" else: "-inf"
+  elif absolute == 0.0:
     # Simple case: just format it and force the exponent to 0
     exponent = 0
     result = significand.formatBiggestFloat(ffDecimal, precision,

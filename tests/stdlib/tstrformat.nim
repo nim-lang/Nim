@@ -436,6 +436,13 @@ proc main() =
     check &"{16:#X}", "0x10"
     check &"{16:^#7X}", " 0x10  "
     check &"{16:^+#7X}", " +0x10 "
+    # centering when the number is at least as wide as the field
+    check &"{12345:^}", "12345"
+    check &"{12345:^4}", "12345"
+    check &"{12345:*^5}", "12345"
+    check &"{-1:^1}", "-1"
+    check &"{16:^#X}", "0x10"
+    check &"{16'u8:^1}", "16"
 
     # Hex tests
     check &"{0:x}", "0"
@@ -588,6 +595,15 @@ proc main() =
       doAssert fmt"{flt} {str}" == "0.0 str"
 
     noraises()
+
+  block: # the uppercase float types must not uppercase the fill character
+    doAssert &"{2.5:x>10.1F}" == "xxxxxxx2.5"
+    doAssert &"{2.5:x>10.1f}" == "xxxxxxx2.5"
+    doAssert &"{1.5:a>16E}" == "aaaa1.500000E+00"
+    doAssert &"{1.5:a>16e}" == "aaaa1.500000e+00"
+    doAssert &"{1.5:a^16G}" == "aaaaaa1.5aaaaaaa"
+    doAssert &"{1.5:a<16G}" == "1.5aaaaaaaaaaaaa"
+    doAssert &"{-2.5:z>9.1E}" == "z-2.5E+00"
 
   block:
     doAssert not compiles(fmt"{formatting errors detected at compile time")

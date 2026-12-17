@@ -386,6 +386,14 @@ proc fileError(msg: string) =
 when not defined(ssl):
   type SslContext = ref object
 var defaultSslContext {.threadvar.}: SslContext
+when defined(ssl):
+  proc cleanupDefaultSslContext() {.gcsafe, raises: [].} =
+    try:
+      if defaultSslContext != nil:
+        destroyContext(defaultSslContext)
+    except SslError:
+      discard
+    defaultSslContext = nil
 
 proc getDefaultSSL(): SslContext =
   result = defaultSslContext
@@ -393,6 +401,8 @@ proc getDefaultSSL(): SslContext =
     if result == nil:
       defaultSslContext = newContext(verifyMode = CVerifyPeer)
       result = defaultSslContext
+      when compileOption("threads"):
+        onThreadDestruction(cleanupDefaultSslContext)
       doAssert result != nil, "failure to initialize the SSL context"
 
 proc newProxy*(url: Uri): Proxy =

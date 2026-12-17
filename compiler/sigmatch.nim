@@ -170,6 +170,12 @@ proc matchGenericParam(m: var TCandidate, formal: PType, n: PNode) =
       arg.n = evaluated
   elif formalBase.kind == tyTypeDesc:
     discard # if arg is not tyTypeDesc, typeRel will report the mismatch
+  elif n.kind != nkType and arg.kind notin {tyTypeDesc, tyStatic,
+      tyGenericParam, tyFromExpr, tyError, tyNone}:
+    # a value is not a type: `proc p[T](x: T)` does not accept `p[12]` (#13906)
+    m.state = csNoMatch
+    m.firstMismatch.kind = kGenericParamTypeMismatch
+    return
   else:
     arg = arg.skipTypes({tyTypeDesc})
   let tm = typeRel(m, formal, arg)
@@ -1938,6 +1944,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       result = isNone
       let oldInheritancePenalty = c.inheritancePenalty
       var minInheritance = maxInheritancePenalty
+      var intLitBranch: PType = nil
       var bestBranch: PType = nil
       for branch in f.kids:
         c.inheritancePenalty = -1
@@ -1945,17 +1952,28 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         if x >= result:
           if  c.inheritancePenalty > -1:
             minInheritance = min(minInheritance, c.inheritancePenalty)
+          if x > result or bestBranch == nil or not aOrig.isEmptyContainer:
+            # `[]` and `@[]` take the type of the first branch they match
+            bestBranch = branch
           result = x
-          bestBranch = branch
+          # an int literal must bind to the branch that accepted it, not to
+          # its base type, else the constraint is circumvented (#1214)
+          if x == isFromIntLit and intLitBranch == nil:
+            intLitBranch = branch
       c.inheritancePenalty = oldInheritancePenalty
       if result >= isIntConv:
         if minInheritance < maxInheritancePenalty:
           inc c.inheritancePenalty, minInheritance + ord(c.inheritancePenalty < 0)
+        let fromIntLit = result == isFromIntLit and intLitBranch != nil
         if result > isGeneric: result = isGeneric
         if aOrig.isEmptyContainer and bestBranch != nil and
             not bestBranch.isMetaType:
           # `{}` or `[]` take the type of the branch they match (#6207)
           if doBind: put(c, f, bestBranch)
+          return result
+        if fromIntLit:
+          # bug #1214: bind the literal to the branch that accepted it
+          if doBind: put(c, f, intLitBranch)
           return result
         bindingRet result
       else:
@@ -2073,7 +2091,15 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         if f.len > 0 and f[0].kind != tyNone:
           result = typeRel(c, f[0], a, flags + {trDontBind, trBindGenericParam})
           if doBindGP and result notin {isNone, isGeneric}:
-            let concrete = concreteType(c, a, f)
+            # `proc p[T: uint](x: T); p(0)`: the argument only matches the
+            # concrete constraint via a conversion, so `T` is the constraint
+            # and not the type of the argument (bug #25194):
+            let concrete =
+              if result in {isConvertible, isIntConv, isFromIntLit} and
+                  not f[0].isMetaType and not containsGenericType(f[0]):
+                f[0]
+              else:
+                concreteType(c, a, f)
             if concrete == nil: return isNone
             put(c, f, concrete)
           if result in {isEqual, isSubtype}:
@@ -2101,7 +2127,22 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           if concrete == nil:
             return isNone
         if doBindGP:
-          put(c, f, concrete)
+          if a.isIntLit and f.len > 0 and f[0].kind == tyOr:
+            # bug #1214: bind the literal to the branch that accepted it; an
+            # exact match (e.g. `int` in `SomeInteger`) binds the base type
+            var litBranch: PType = nil
+            let oldPenalty = c.inheritancePenalty
+            for branch in f[0].kids:
+              let rel = typeRel(c, branch, a, flags + {trDontBind})
+              if rel == isEqual:
+                litBranch = nil
+                break
+              if rel == isFromIntLit and litBranch == nil:
+                litBranch = branch
+            c.inheritancePenalty = oldPenalty
+            put(c, f, if litBranch != nil: litBranch else: concrete)
+          else:
+            put(c, f, concrete)
       elif result > isGeneric:
         result = isGeneric
     elif a.kind == tyEmpty:
@@ -2287,20 +2328,37 @@ proc getInstantiatedType(c: PContext, arg: PNode, m: TCandidate,
                          f: PType): PType =
   result = lookup(m.bindings, f)
   if result == nil:
-    result = generateTypeInstance(c, m.bindings, arg, f)
+    result = generateTypeInstance(c, m.bindings, arg, f, probing = true)
   if result == nil:
-    internalError(c.graph.config, arg.info, "getInstantiatedType")
     result = errorType(c)
+
+proc resolveNilArg(c: PContext, m: TCandidate, arg: PNode): bool =
+  ## types a `nil` argument whose generic type `implicitConv` left open, now
+  ## that every argument has been matched. `nil` itself cannot bind `T` in
+  ## `ptr T`, so the candidate fails if no other argument did (#23534).
+  result = true
+  if arg.kind in {nkHiddenStdConv, nkHiddenSubConv} and arg[1].kind == nkNilLit and
+      containsGenericType(arg.typ):
+    let t = getInstantiatedType(c, arg[1], m, arg.typ)
+    if t.kind == tyError: result = false
+    else: arg.typ = t
 
 proc implicitConv(kind: TNodeKind, f: PType, arg: PNode, m: TCandidate,
                   c: PContext): PNode =
-  result = newNodeI(kind, arg.info)
   if containsGenericType(f):
-    if not m.matchedErrorType:
-      result.typ = getInstantiatedType(c, arg, m, f).skipTypes({tySink})
-    else:
-      result.typ = errorType(c)
+    if m.matchedErrorType:
+      return nil
+    var t = getInstantiatedType(c, arg, m, f).skipTypes({tySink})
+    if arg.kind == nkNilLit and (t.kind == tyError or containsGenericType(t)):
+      # `nil` does not bind `T` in `ptr T`; keep the callee's `T` so that
+      # `matches` can type it once a later argument has bound it (#23534)
+      t = f.skipTypes({tySink})
+    elif t.kind == tyError:
+      return nil
+    result = newNodeI(kind, arg.info)
+    result.typ = t
   else:
+    result = newNodeI(kind, arg.info)
     result.typ = f.skipTypes({tySink})
   # keep varness, but don't wrap lent types with var
   if arg.typ != nil and arg.typ.kind == tyVar:
@@ -2395,7 +2453,7 @@ proc convertLiteral(kind: TNodeKind, c: PContext, m: TCandidate; n: PNode, newTy
   return implicitConv(kind, newType, n, m, c)
 
 proc isLValue(c: PContext; n: PNode, isOutParam = false): bool {.inline.} =
-  let aa = isAssignable(nil, n)
+  let aa = isAssignable(nil, n, forVar = true)
   case aa
   of arLValue, arLocalLValue, arStrange:
     result = true
@@ -2758,6 +2816,8 @@ proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
         (arg.typ.isIntLit and not m.isNoCall):
       result = arg.copyTree
       result.typ = getInstantiatedType(c, arg, m, f).skipTypes({tySink})
+      if result.typ.kind == tyError:
+        result = nil
     else:
       result = arg
   of isBothMetaConvertible:
@@ -3188,9 +3248,11 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
           n[a] = prepareOperand(c, n[a], newlyTyped)
           if newlyTyped: m.newlyTypedOperands.add(a)
           if skipTypes(n[a].typ, abstractVar-{tyTypeDesc}).kind==tyString:
-            m.call.add implicitConv(nkHiddenStdConv,
+            let cvt = implicitConv(nkHiddenStdConv,
                   getSysType(c.graph, n[a].info, tyCstring),
                   copyTree(n[a]), m, c)
+            if cvt == nil: noMatch()
+            m.call.add cvt
           else:
             m.call.add copyTree(n[a])
         elif formal != nil and formal.typ.kind == tyVarargs:
@@ -3253,7 +3315,9 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
           if formal.typ.isVarargsTyped and m.calleeSym.kind in {skTemplate, skMacro}:
             if container.isNil:
               container = newNodeIT(nkBracket, n[a].info, arrayConstr(c, n.info))
-              setSon(m.call, formal.position + 1, implicitConv(nkHiddenStdConv, formal.typ, container, m, c))
+              let cvt = implicitConv(nkHiddenStdConv, formal.typ, container, m, c)
+              if cvt == nil: noMatch()
+              setSon(m.call, formal.position + 1, cvt)
             else:
               incrIndexType(container.typ)
             container.add n[a]
@@ -3304,8 +3368,15 @@ proc partialMatch*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   var marker = initIntSet()
   matchesAux(c, n, nOrig, m, marker)
 
+proc isCatchAllSubscript(m: TCandidate): bool =
+  ## the `[]`/`[]=` magics of `system` that accept every container: their
+  ## first parameter is a plain generic parameter. Precise ones like
+  ## `[]`(s: seq[T]; i: int) are matched normally (bug #26839).
+  result = m.magic in {mArrGet, mArrPut} and
+    (m.callee.len <= 1 or m.callee.firstParamType.kind == tyGenericParam)
+
 proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
-  if m.magic in {mArrGet, mArrPut}:
+  if isCatchAllSubscript(m):
     m.state = csMatch
     m.call = n
     # Note the following doesn't work as it would produce ambiguities.
@@ -3335,8 +3406,11 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
             # it into a call (#9996)
             setSon(m.call, formal.position + 1, container)
           else:
-            setSon(m.call, formal.position + 1,
-                   implicitConv(nkHiddenStdConv, formal.typ, container, m, c))
+            let conv = implicitConv(nkHiddenStdConv, formal.typ, container, m, c)
+            if conv == nil:
+              m.state = csNoMatch
+              break
+            setSon(m.call, formal.position + 1, conv)
         else:
           # no default value
           m.state = csNoMatch
@@ -3359,15 +3433,33 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         var defaultValue = copyTree(formal.ast)
         if defaultValue.kind == nkNilLit:
           defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
+          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
+            m.state = csNoMatch
+            break
         # proc foo(x: T = 0.0)
         # foo()
         if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {}:
           let existing = lookup(m.bindings, formal.typ)
           if existing == nil or existing.kind == tyTypeDesc:
             # see bug #11600:
-            put(m, formal.typ, defaultValue.typ)
+            if defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
+              # `@[]` for `seq[string] | seq[bool]` takes the type of the
+              # branch it matches (#13944):
+              let arg = paramTypesMatch(m, formal.typ, defaultValue.typ,
+                                        defaultValue, defaultValue)
+              if arg != nil: defaultValue = arg
+              else: put(m, formal.typ, defaultValue.typ)
+            else:
+              put(m, formal.typ, defaultValue.typ)
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
+    else:
+      let arg = m.call[formal.position + 1]
+      if arg != nil and not resolveNilArg(c, m, arg):
+        m.state = csNoMatch
+        m.firstMismatch.arg = formal.position + 1
+        m.firstMismatch.formal = formal
+        break
 
   # forget all inferred types if the overload matching failed
   if m.state == csNoMatch:

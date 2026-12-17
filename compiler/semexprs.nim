@@ -476,6 +476,10 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
   else: discard
 
   maybeLiftType(targetType, c, n[0].info)
+  if targetType.skipTypes({tyAlias, tyGenericInst}).kind == tyVar:
+    # `type V = var T; V(x)` converts to `T`: a conversion that keeps the
+    # l-value is mutable if `x` is (#14482)
+    targetType = targetType.skipTypes({tyAlias, tyGenericInst}).elementType
 
   if targetType.kind in {tySink, tyLent} or isOwnedSym(c, n[0]):
     let baseType = semTypeNode(c, n[1], nil).skipTypes({tyTypeDesc})
@@ -542,7 +546,10 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
       elif op.kind in {nkPar, nkTupleConstr} and targetType.kind == tyTuple:
         op = fitNode(c, targetType, op, result.info)
     of convNotNeedeed:
-      if efNoSem2Check notin flags and not inferredTarget:
+      # `opExpected != nil` means the operand is a sum type constructor that
+      # was resolved using the conversion's own target type, so the type
+      # equality was produced by the conversion and it is not pointless:
+      if efNoSem2Check notin flags and (opExpected == nil or not inferredTarget):
         message(c.config, n.info, hintConvFromXtoItselfNotNeeded, result.typ.typeToString)
     of convNotLegal:
       result = fitNode(c, result.typ, result[1], result.info)
@@ -1036,7 +1043,9 @@ proc evalAtCompileTime(c: PContext, n: PNode): PNode =
     var call = newNodeIT(nkCall, n.info, n.typ)
     call.add(n[0])
     for i in 1..<n.len:
-      let a = getConstExpr(c.module, n[i], c.idgen, c.graph)
+      var a = getConstExpr(c.module, n[i], c.idgen, c.graph)
+      if a == nil and n[i].typ != nil and n[i].typ.kind == tyTypeDesc:
+        a = n[i]
       if a == nil: return n
       call.add(a)
 
@@ -1074,6 +1083,10 @@ proc semStaticExpr(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   if result.isNil:
     localError(c.config, n.info, errCannotInterpretNodeX % renderTree(n))
     result = c.graph.emptyNode
+  elif c.config.errorCounter != oldErrorCount:
+    # the evaluation failed (e.g. an unhandled exception inside `compiles`):
+    # the VM returns an untyped empty node then
+    result = errorNode(c, n)
   else:
     var producedClosure = false
     result = fixupTypeAfterEval(c, result, a, producedClosure)
@@ -1949,9 +1962,36 @@ proc propertyWriteAccess(c: PContext, n, nOrig, a: PNode): PNode =
     #fixAbstractType(c, result)
     #analyseIfAddressTakenInCall(c, result)
 
+proc takeImplicitAddr(c: PContext, n: PNode; isLent: bool): PNode
+
+proc takeBranchesAddr(c: PContext, n: PNode; ptrType: PType): PNode =
+  ## `lent` of an `if`/`case` expression: the address is taken of every
+  ## branch, so the construct produces a pointer. Taking the address of the
+  ## construct itself would view a temporary that holds a copy of the selected
+  ## branch, and that temporary is destroyed before the view is used
+  ## (bug #26789). `isAssignable` has checked that every branch is lentable.
+  proc leaf(c: PContext; it: PNode; ptrType: PType): PNode =
+    case it.kind
+    of nkStmtListExpr, nkStmtList:
+      result = it
+      it[^1] = leaf(c, it[^1], ptrType)
+      it.typ = ptrType
+    of nkIfExpr, nkIfStmt, nkCaseStmt:
+      result = takeBranchesAddr(c, it, ptrType)
+    else:
+      result = takeImplicitAddr(c, it, true)
+  result = n
+  for i in (if n.kind == nkCaseStmt: 1 else: 0) ..< n.len:
+    n[i][^1] = leaf(c, n[i][^1], ptrType)
+  result.typ = ptrType
+
 proc takeImplicitAddr(c: PContext, n: PNode; isLent: bool): PNode =
   # See RFC #7373, calls returning 'var T' are assumed to
   # return a view into the first argument (if there is one):
+  if isLent and n.kind in {nkIfExpr, nkIfStmt, nkCaseStmt} and
+      n.typ != nil and n.typ.kind notin {tyVar, tyLent} and
+      isAssignable(c, n) == arLentValue:
+    return takeBranchesAddr(c, n, makePtrType(c, n.typ))
   let root = exprRoot(n)
   if root != nil and root.owner == c.p.owner:
     template url: string = "var_t_return.html".createDocLink
@@ -2171,6 +2211,11 @@ proc semAsgn(c: PContext, n: PNode; mode=asgnNormal): PNode =
       a = semExprWithType(c, a, {efLValue})
   else:
     a = semExprWithType(c, a, {efLValue})
+  if a.kind in {nkBracketExpr, nkDotExpr, nkCheckedFieldExpr} and
+      a.typ != nil and a.typ.kind == tyVar:
+    # a `var T` field of a tuple like `(var int, var int)` is assigned
+    # through (#14552):
+    a = newDeref(a)
   n[0] = a
   # a = b # both are vars, means: a[] = b[]
   # a = b # b no 'var T' means: a = addr(b)
@@ -2182,12 +2227,14 @@ proc semAsgn(c: PContext, n: PNode; mode=asgnNormal): PNode =
                        strictDefs in c.features and isLocalSym(root)
   if le == nil:
     localError(c.config, a.info, "expression has no type")
+    n[1].typ = errorType(c)
   elif (skipTypes(le, {tyGenericInst, tyAlias, tySink}).kind notin {tyVar} and
         assignable in {arNone, arLentValue, arAddressableConst} and not useStrictDefLet
         ) or (skipTypes(le, abstractVar).kind in {tyOpenArray, tyVarargs} and views notin c.features):
     # Direct assignment to a discriminant is allowed!
     localError(c.config, a.info, errXCannotBeAssignedTo %
                renderTree(a, {renderNoComments}))
+    n[1].typ = errorType(c)
   else:
     let lhs = n[0]
     let rhs = semExprWithType(c, n[1], {efTypeAllowed}, le)
@@ -2560,6 +2607,15 @@ proc semQuoteAst(c: PContext, n: PNode): PNode =
      newTreeI(nkCall, n.info, quotes))
   result = semExpandToAst(c, result)
 
+proc clearCompilesInstantiationCache(c: PContext) =
+  for instPair in c.generics.items:
+    let symInsts = addr c.graph.procInstCache[instPair.genericSym.itemId]
+    for i, symInst in symInsts[]:
+      if symInst == instPair.inst:
+        assert symInst.compilesId == c.compilesContextId
+        delete(symInsts[], i)
+        break
+
 proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   # watch out, hacks ahead:
   when defined(nimsuggest):
@@ -2581,6 +2637,7 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   openScope(c)
   let oldOwnerLen = c.graph.owners.len
   let oldGenerics = c.generics
+  #let oldCache = c.graph.procInstCache
   let oldErrorOutputs = c.config.m.errorOutputs
   if efExplain notin flags: c.config.m.errorOutputs = {}
   let oldContextLen = msgs.getInfoContextLen(c.config)
@@ -2600,8 +2657,10 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   except ERecoverableError:
     result = nil
   # undo symbol table changes (as far as it's possible):
+  clearCompilesInstantiationCache(c)
   c.compilesContextId = oldCompilesId
   c.generics = oldGenerics
+  #c.graph.procInstCache = oldCache
   c.inGenericContext = oldInGenericContext
   c.inUnrolledContext = oldInUnrolledContext
   c.inGenericInst = oldInGenericInst
@@ -2670,6 +2729,7 @@ proc semSizeof(c: PContext, n: PNode): PNode =
     #restoreOldStyleType(n[1])
   n.typ = getSysType(c.graph, n.info, tyInt)
   result = foldSizeOf(c.config, n, n)
+  if result == n: checkSizeOfType(c, n)
 
 proc semMagic(c: PContext, n: PNode, s: PSym, flags: TExprFlags; expectedType: PType = nil): PNode =
   # this is a hotspot in the compiler!
@@ -2853,8 +2913,17 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
       checkSonsLen(it, 2, c.config)
       if whenNimvm:
         if semCheck:
+          # The nimvm branch only exists for VM compilation, its declarations
+          # must not be visible to code compiled for both targets. The else
+          # branch (if any) keeps sharing the enclosing scope like a regular
+          # `when` statement does. At module level the branch keeps sharing
+          # the module scope: libraries declare (exported) `{.compileTime.}`
+          # state there for their macros, see nimterop's `gStateCT`.
+          let scoped = not isTopLevel(c)
+          if scoped: openScope(c)
           it[1] = semNimvmBranch(c, it[1], flags)
-          typ = commonType(c, typ, it[1])
+          typ = commonType(c, typ, it[1].typ)
+          if scoped: closeScope(c)
         result = n # when nimvm is not elimited until codegen
       elif c.inGenericContext > 0:
         let e = semExprWithType(c, it[0])
@@ -3045,6 +3114,14 @@ proc checkPar(c: PContext; n: PNode): TParKind =
           localError(c.config, n[i].info, errNamedExprNotAllowed)
           return paNone
 
+proc checkTupleElemType(c: PContext; n: PNode) =
+  ## an `openArray` cannot be stored in a tuple unless views are enabled
+  ## (#13766)
+  if n.typ != nil and views notin c.features and
+      n.typ.skipTypes(abstractInst-{tyTypeDesc}).kind in {tyOpenArray, tyVarargs}:
+    localError(c.config, n.info, "invalid type: '" & typeToString(n.typ) &
+      "' in this context: tuple")
+
 proc semTupleFieldsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode =
   result = newNodeI(nkTupleConstr, n.info)
   var expected: PType = nil
@@ -3065,6 +3142,7 @@ proc semTupleFieldsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedType
     # can check if field name matches expected type here
     let expectedElemType = if expected != nil: expected[i] else: nil
     n[i][1] = semExprWithType(c, n[i][1], {}, expectedElemType)
+    checkTupleElemType(c, n[i][1])
     if n[i][1].typ != nil and n[i][1].typ.kind == tyFromExpr:
       isGeneric = true
     elif expectedElemType != nil and
@@ -3128,6 +3206,7 @@ proc semTuplePositionsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedT
       # ignore matching error, full tuple will be matched later which may call converter, see #24609
       if conversion != nil:
         n[i] = conversion
+    checkTupleElemType(c, n[i])
     addSonSkipIntLit(typ, n[i].typ.skipTypes({tySink}), c.idgen)
   if isGeneric:
     for i in 0..<result.len:
@@ -3632,7 +3711,7 @@ proc semExpr(c: PContext, n: PNode, flags: TExprFlags = {}, expectedType: PType 
     let mode = if nfDotField in n.flags: {} else: {checkUndeclared}
     c.isAmbiguous = false
     var s = qualifiedLookUp(c, n[0], mode)
-    if s != nil and s.kind in routineKinds and s.typ == nil and s.ast == nil:
+    if s != nil and s.kind in routineKinds and s.typ == nil and s.ast == nil and s.magic == mNone:
       # a gensym'ed routine that was never declared, bug #15097
       localError(c.config, n[0].info, "attempting to call undeclared routine: '" & s.name.s & "'")
       return errorNode(c, n)

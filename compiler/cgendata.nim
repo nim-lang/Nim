@@ -127,6 +127,7 @@ type
 
   BModuleList* = ref object of RootObj
     mainModProcs*, mainModInit*, otherModsInit*, mainDatInit*: Builder
+    dynLibExternalNames*: Table[ItemId, Rope] # import names shared across C modules
     icExtensionLoaders*: array['0'..'9', seq[string]]
     mapping*: Rope             # the generated mapping file (if requested)
     mods*: seq[BModule]     # list of all compiled modules
@@ -173,6 +174,7 @@ type
     cfilename*: AbsoluteFile  # filename of the module (including path,
                               # without extension)
     tmpBase*: Rope            # base for temp identifier generation
+    dynLibHandles*: seq[tuple[lib: PLib, name: Rope]]
     typeCache*: TypeCache     # cache the generated types
     typeABICache*: HashSet[SigHash] # cache for ABI checks; reusing typeCache
                               # would be ideal but for some reason enums
@@ -195,6 +197,8 @@ type
     initProc*: BProc          # code for init procedure
     preInitProc*: BProc       # code executed before the init proc
     hcrCreateTypeInfosProc*: Builder # type info globals are in here when HCR=on
+    hcrGlobalLayouts*: seq[tuple[name, size, typeKey: Snippet]]
+      # the globals whose type a reload compares before it runs any init
     inHcrInitGuard*: bool     # We are currently within a HCR reloading guard.
     hcrInitGuard*: IfBuilder
     typeStack*: TTypeSeq      # used for type generation
@@ -220,6 +224,15 @@ type
                               # recorded in the cnif artifact so a later run
                               # can reuse the TU and re-demand definitions
                               # that cached TUs still reference
+    icCgsymRoots*: seq[string] # per-module backend: the routines `cgsym`
+                              # demanded by NAME. Their C text names them
+                              # verbatim, out of reach of the cnif marks, so
+                              # they become liveness roots of the module.
+    icProcUses*: seq[string]  # the same for the proc being generated:
+                              # invisible uses of its definition
+    icProcDepth*: int         # nesting of procs (and RTTI inits) being built
+    rttiInitDepth*: int       # nesting of V1 RTTI init procs being built
+    rttiInitCalls*: Builder   # their DatInit calls, flushed by the outermost
     hasTopLevelEmit*: bool    # a top-level `{.emit.}` wrote user C text into
                               # a file section: `emit` must not split the
                               # module, its text may define anything

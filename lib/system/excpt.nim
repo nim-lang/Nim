@@ -14,6 +14,9 @@ import std/private/miscdollars
 import stacktraces
 
 const noStacktraceAvailable = "No stack traceback available\n"
+const cppExceptions = defined(cpp) and compileOption("exceptions", "cpp") and
+  not defined(noCppExceptions)
+  ## Nim exceptions are C++ exceptions; not so for `nim cpp --exceptions:setjmp`
 
 var
   errorMessageWriter*: (proc(msg: string) {.tags: [WriteIOEffect], gcsafe,
@@ -158,6 +161,31 @@ proc pushCurrentException(e: sink(ref Exception)) {.compilerRtl, inl.} =
 proc popCurrentException {.compilerRtl, inl.} =
   currException = currException.up
   #showErrorMessage2 "B"
+
+proc nimCurrentExceptionRaw(): pointer {.compilerRtl, inl.} =
+  result = cast[pointer](currException)
+
+proc nimCatchException(prev: pointer) {.compilerRtl, inl.} =
+  # setjmp based exceptions: `prev` is the current exception from when the
+  # `try` statement was entered. An exception that escaped from an `except` or
+  # `finally` section leaves the exception that section handled on the chain;
+  # drop it (bug #26583).
+  if currException != nil:
+    currException.up = cast[ref Exception](prev)
+
+proc nimLeaveExcept(handled: pointer; foreign: bool) {.compilerRtl.} =
+  # An exception escapes from the `except` section that handled `handled`;
+  # drop `handled` from the chain unless it is re-raised (bug #26583).
+  # `foreign` means the escaping exception is not a Nim exception.
+  if cast[pointer](currException) == handled:
+    if foreign: currException = currException.up
+  else:
+    var it {.cursor.} = currException
+    while it != nil:
+      if cast[pointer](it.up) == handled:
+        it.up = it.up.up
+        break
+      it = it.up
 
 proc closureIterSetExc(e: ref Exception) {.compilerRtl, inl.} =
   currException = e
@@ -459,7 +487,7 @@ proc reportUnhandledError(e: ref Exception) {.nodestroy, gcsafe.} =
 
 when not gotoBasedExceptions:
   proc nimLeaveFinally() {.compilerRtl.} =
-    when defined(cpp) and not defined(noCppExceptions) and not gotoBasedExceptions:
+    when cppExceptions:
       {.emit: "throw;".}
     else:
       if excHandler != nil:
@@ -493,9 +521,13 @@ proc raiseExceptionAux(e: sink(ref Exception)) {.nodestroy.} =
     if not localRaiseHook(e): return
   if globalRaiseHook != nil:
     if not globalRaiseHook(e): return
-  when defined(cpp) and not defined(noCppExceptions) and not gotoBasedExceptions:
+  when cppExceptions:
     if e != currException:
       pushCurrentException(e)
+    else:
+      when defined(gcDestructors):
+        # the reference `e` owns is not consumed by the exception chain
+        GC_unref(e)
     {.emit: "throw `e`;".}
   elif quirkyExceptions or gotoBasedExceptions:
     pushCurrentException(e)
@@ -610,10 +642,9 @@ proc nimFrame(s: PFrame) {.compilerRtl, inl, raises: [].} =
 
 {.pop.}
 
-when defined(cpp) and appType != "lib" and not gotoBasedExceptions and
+when cppExceptions and appType != "lib" and
     not defined(js) and not defined(nimscript) and
-    hostOS != "standalone" and hostOS != "any" and not defined(noCppExceptions) and
-    not quirkyExceptions:
+    hostOS != "standalone" and hostOS != "any":
 
   type
     StdException {.importcpp: "std::exception", header: "<exception>".} = object
