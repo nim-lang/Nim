@@ -1567,13 +1567,29 @@ proc liftParamType(c: PContext, procKind: TSymKind, genericParams: PNode,
       result = addImplicitGeneric(c, typ, paramTypId, info, genericParams, paramName)
     else:
       result = nil
+      var liftedType = paramType
       for i in 0..<paramType.len:
         if paramType[i] == paramType:
           globalError(c.config, info, errIllegalRecursionInTypeX % typeToString(paramType))
-        var lifted = recurse(paramType[i])
+        let lifted = recurse(paramType[i])
         if lifted != nil:
-          paramType[i] = lifted
-          result = paramType
+          if result == nil and paramType.kind == tyProc:
+            # A signature can be shared by several routine declarations.
+            # Their lifted implicit parameters belong to different scopes.
+            liftedType = copyType(paramType, c.idgen, paramType.owner)
+            liftedType.n = copyNode(paramType.n)
+            liftedType.n.sons = paramType.n.sons
+          if paramType.kind == tyProc and i > 0:
+            # Proc parameter types live on the formal symbols, which
+            # copyType still shares with the original proc signature.
+            let original = paramType.n[i]
+            let copied = copySym(original.sym, c.idgen)
+            copied.ast = original.sym.ast
+            copied.typ = lifted
+            liftedType.n[i] = newSymNode(copied, original.info)
+          else:
+            liftedType[i] = lifted
+          result = liftedType
 
   of tyGenericBody:
     result = newTypeS(tyGenericInvocation, c)
