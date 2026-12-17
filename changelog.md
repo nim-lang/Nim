@@ -3,6 +3,13 @@
 
 ## Changes affecting backward compatibility
 
+- With the C and C++ backends, a conversion from a float type to a signed
+  integer type is now range checked under `--rangeChecks:on`: a value whose
+  truncation does not fit the target type, NaN and the infinities raise a
+  `RangeDefect` instead of producing an undefined result. Previously
+  `int8(300.0)` silently wrapped to 44 and `int(1e19)` depended on the CPU.
+  Unsigned conversions remain unchecked.
+
 - Solaris and illumos are now separate targets (`--os:solaris` and
   `--os:illumos`). Both define `sunos`, `posix`, and `unix`; illumos no longer
   defines `solaris`. Use `defined(sunos)` for code shared by both systems.
@@ -405,6 +412,18 @@ parameter and result types, not just their source-level shape. Use
   whole module, so the compiler now rejects them inside a routine with an error
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
+- The new warning `TupleTypePragma` reports the pragmas `packed`, `bycopy`,
+  `byref`, `union`, `importc`, `importcpp`, `importobjc`, `importjs`, `header`
+  and `nodecl` on a tuple type. Tuple types are structural, so such a pragma
+  applies to only some of the equal tuple types, which then disagree on the
+  representation. Use an object type instead. The warning will become an
+  error in the future.
+- A proc with `.forbids` now warns (`Effect`) when its body has an effect that
+  is a parent of a forbidden one, such as `RootEffect` from a call through a
+  proc variable or a method under `{.forbids: [MyEffect].}`: the call may have
+  the forbidden effect. It is a warning so that such code keeps compiling;
+  assigning that proc to a proc type with the same `.forbids` was already an
+  error.
 
 ## Tool changes
 
