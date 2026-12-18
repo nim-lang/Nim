@@ -100,6 +100,11 @@ type                          # please make sure we have under 32 options
     gloptNone, optForceFullMake,
     optWasNimscript,          # redundant with `cmdNimscript`, could be removed
     optListCmd, optCompileOnly, optNoLinking,
+    optStaticCompile,         # internal: set when the `staticCompile`
+                             # experimental feature is enabled; joins the
+                             # `{.compile.}` objects into a static archive
+                             # and links the archive instead of the objects,
+                             # so the linker can drop unreferenced members
     optCDebug,                # turn on debugging information
     optGenDynLib,             # generate a dynamic library
     optGenStaticLib,          # generate a static library
@@ -299,6 +304,11 @@ type
     ownedRefs
       ## `owned ref T` / `owned proc` as a statically checked unique
       ## ownership annotation on top of ARC/ORC/YRC (RFC #575).
+    staticCompile
+      ## Join the objects of the `{.compile.}` files into a static archive
+      ## and link the archive instead of the individual objects, so the
+      ## linker only pulls in the members that are actually referenced
+      ## (Unix targets only).
 
   LegacyFeature* = enum
     allowSemcheckedAstModification,

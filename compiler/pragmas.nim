@@ -432,6 +432,10 @@ proc processExperimental(c: PContext; n: PNode) =
       try:
         let feature = parseEnum[Feature](n[1].strVal)
         c.features.incl feature
+        if feature == staticCompile:
+          # the link step (extccomp) runs without a PContext, so propagate
+          # the module-level feature to the global options, like `optMixedMode`
+          incl c.config.globalOptions, optStaticCompile
         if feature == codeReordering:
           if not isTopLevel(c):
               localError(c.config, n.info,
