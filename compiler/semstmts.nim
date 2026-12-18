@@ -2300,6 +2300,13 @@ proc semProcAnnotation(c: PContext, prc: PNode;
 
       return result
 
+proc markIfCheckFailed(c: PContext; s: PSym; errorsBefore: int) =
+  ## A routine whose check fails inside `compiles` keeps a body that is not
+  ## valid code, but IC still writes it as the owner of its types and hooks.
+  ## `sfError` keeps the backend from emitting it.
+  if c.compilesContextId > 0 and c.config.errorCounter != errorsBefore:
+    incl(s, sfError)
+
 proc semInferredLambda(c: PContext, pt: LayeredIdTable, n: PNode): PNode =
   ## used for resolving 'auto' in lambdas based on their callsite
   var n = n
@@ -2307,6 +2314,8 @@ proc semInferredLambda(c: PContext, pt: LayeredIdTable, n: PNode): PNode =
   let s = original #copySym(original, false)
   #incl(s.flags, sfFromGeneric)
   #s.owner() = original
+  let errorsBefore = c.config.errorCounter
+  defer: markIfCheckFailed(c, s, errorsBefore)
 
   n = replaceTypesInBody(c, pt, n, original)
   result = n
@@ -2895,6 +2904,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
         return
 
   assert s.kind in skProcKinds
+  let errorsBefore = c.config.errorCounter
+  defer: markIfCheckFailed(c, s, errorsBefore)
 
   s.ast = n
   s.options = c.config.options
