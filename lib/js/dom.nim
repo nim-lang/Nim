@@ -1557,9 +1557,9 @@ proc compareDocumentPosition*(n: Node, otherNode:Node): int
 proc lookupPrefix*(n: Node): cstring
 proc lookupNamespaceURI*(n: Node): cstring
 proc isDefaultNamespace*(n: Node): bool
-proc contains*(n: Node): bool
-proc isEqualNode*(n: Node): bool
-proc isSameNode*(n: Node): bool
+proc contains*(n, otherNode: Node): bool
+proc isEqualNode*(n, otherNode: Node): bool
+proc isSameNode*(n, otherNode: Node): bool
 
 since (1, 3):
   proc getRootNode*(n: Node,options: RootNodeOptions): Node

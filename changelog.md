@@ -3,6 +3,9 @@
 
 ## Changes affecting backward compatibility
 
+- `std/dom` now requires the node to compare against when calling
+  `Node.contains`, `Node.isEqualNode`, or `Node.isSameNode` (bug #25487).
+
 - With the C and C++ backends, a conversion from a float type to a signed
   integer type is now range checked under `--rangeChecks:on`: a value whose
   truncation does not fit the target type, NaN and the infinities raise a
