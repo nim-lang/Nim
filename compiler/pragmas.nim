@@ -801,7 +801,26 @@ proc pragmaGuard(c: PContext; it: PNode; kind: TSymKind): PSym =
   else:
     result = qualifiedLookUp(c, n, {checkUndeclared})
 
-proc semCustomPragma(c: PContext, n: PNode, sym: PSym): PNode =
+proc pushedMacroPragmaError(c: PContext, n, callee: PNode): bool =
+  ## Explains why a pushed pragma naming a template or macro is invalid.
+  var s: PSym = nil
+  case callee.kind
+  of nkSym: s = callee.sym
+  of nkIdent, nkAccQuoted:
+    var amb = false
+    s = searchInScopes(c, considerQuotedIdent(c, callee), amb)
+  of nkDotExpr:
+    s = qualifiedLookUp(c, callee, {})
+  else: discard
+  result = s != nil and s.kind in {skTemplate, skMacro}
+  if result:
+    localError(c.config, n.info, "invalid pragma: " &
+      renderTree(n, {renderNoComments}) & "; '" & s.name.s & "' is a " &
+      (if s.kind == skMacro: "macro" else: "template") &
+      " and macro or template pragmas cannot be pushed")
+
+proc semCustomPragma(c: PContext, n: PNode, sym: PSym;
+                     comesFromPush = false): PNode =
   var callNode: PNode
 
   case n.kind
@@ -814,7 +833,8 @@ proc semCustomPragma(c: PContext, n: PNode, sym: PSym): PNode =
   of nkPragmaCallKinds - {nkExprColonExpr}:
     callNode = n
   else:
-    invalidPragma(c, n)
+    if not (comesFromPush and pushedMacroPragmaError(c, n, n)):
+      invalidPragma(c, n)
     return n
 
   trySuggestPragmas(c, callNode[0])
@@ -822,7 +842,8 @@ proc semCustomPragma(c: PContext, n: PNode, sym: PSym): PNode =
   let r = c.semOverloadedCall(c, callNode, n, {skTemplate}, {efNoUndeclared})
   if r.isNil or r.len == 0 or r[0].kind != nkSym or
       sfCustomPragma notin r[0].sym.flags:
-    invalidPragma(c, n)
+    if not (comesFromPush and pushedMacroPragmaError(c, n, callNode[0])):
+      invalidPragma(c, n)
     return n
 
   # we have a valid custom pragma
@@ -879,7 +900,7 @@ proc singlePragma(c: PContext, sym: PSym, n: PNode, i: var int,
     else: discard
     return
   elif key.kind notin nkIdentKinds:
-    n[i] = semCustomPragma(c, it, sym)
+    n[i] = semCustomPragma(c, it, sym, comesFromPush)
     return
   let ident = considerQuotedIdent(c, key)
   var userPragma = strTableGet(c.userPragmas, ident)
@@ -1353,7 +1374,7 @@ proc singlePragma(c: PContext, sym: PSym, n: PNode, i: var int,
         "; if it is meant for the routine, put its proc return type in parentheses")
     else:
       # semCustomPragma gives appropriate error for invalid pragmas
-      n[i] = semCustomPragma(c, it, sym)
+      n[i] = semCustomPragma(c, it, sym, comesFromPush)
 
 proc overwriteLineInfo(n: PNode; info: TLineInfo) =
   n.info = info
