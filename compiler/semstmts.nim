@@ -1008,6 +1008,13 @@ proc semVarOrLet(c: PContext, n: PNode, symkind: TSymKind): PNode =
           message(c.config, v.info, hintGlobalVar)
         if {sfGlobal, sfPure} <= v.flags:
           globalVarInitCheck(c, def)
+        if sfGlobal in v.flags and sfCompileTime notin v.flags and
+            v.owner.kind in {skProc, skFunc, skConverter, skMethod} and
+            v.owner.typ != nil and v.owner.typ.callConv == ccInline:
+          # bug #26976: an `.inline` proc is emitted in every module calling
+          # it, its `.global` variables must exist once though, so it is
+          # generated like a `.nimcall` proc ('inline' is only a hint)
+          v.owner.typ.callConv = ccNimCall
         suggestSym(c.graph, v.info, v, c.graph.usageSym)
 
 proc semConst(c: PContext, n: PNode): PNode =

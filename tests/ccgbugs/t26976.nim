@@ -6,6 +6,7 @@ discard """
 # bug #26976: `.global` in an `.inline` proc used from two modules
 # was defined in both C files ("multiple definition" at link time)
 
+import std/enumutils
 import ./m26976a, ./m26976b
 
 bump()
@@ -20,3 +21,6 @@ inc started()[]
 doAssert started()[] == 104
 doAssert initCalls == 1
 doAssert history()[] == @[1, 2]
+# the same for `std/enumutils.symbolRank`, an `.inline` proc with a `.global`
+doAssert rankB(blue) == 2
+doAssert symbolRank(green) == 1

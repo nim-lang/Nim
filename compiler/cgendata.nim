@@ -151,8 +151,6 @@ type
                             # nimtvDeps is VERY hard to cache because it's
                             # not a list of IDs nor can it be made to be one.
     mangledPrcs*: HashSet[string]
-    inlineGlobalInits*: Table[int, int] # `.global` of an `.inline` proc -> module
-                                        # that initializes it, see bug #26976
 
     icEmitted*: IntSet
       ## Under `--icBackendStage:cg`: the positions of the modules THIS process
