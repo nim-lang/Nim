@@ -193,18 +193,16 @@ proc seedsOnlyExportcRoutines*(conf: ConfigRef): bool =
   ## entry points there and leaves everything else to demand.
   conf.target.targetOS == osStandalone and conf.selectedGC == gcNone
 
-proc isSeedableRoutine(s: PSym; modPos: int; exportcOnly: bool): bool =
-  ## The structural half shared by `ownsRuntimeRoutine` and `homeEmitsInstance`:
-  ## a used or exported, concrete runtime routine with a body, serialized by the
-  ## module at `modPos`.
-  s.itemId.module == modPos and
+proc isConcreteRoutine*(s: PSym): bool =
+  ## A concrete runtime routine with a body: a proc, func, converter, method or
+  ## closure iterator that the backend can generate on its own, whether or not
+  ## anything uses it. Shared by `isSeedableRoutine` and the routine walk of
+  ## `nim check` (`pipelines.checkLowering`), so that both agree on what a
+  ## routine the backend generates is.
   (s.kind in {skProc, skFunc, skConverter, skMethod} or
    (s.kind == skIterator and s.typ != nil and s.typ.callConv == ccClosure)) and
-  s.skipGenericOwner != nil and s.skipGenericOwner.kind == skModule and
   s.magic == mNone and
   sfDispatcher notin s.flags and
-  (if exportcOnly: {sfExportc, sfCompilerProc} * s.flags == {sfExportc}
-   else: {sfUsed, sfExported} * s.flags != {}) and
   {sfForward, sfImportc, sfCompileTime, sfError} * s.flags == {} and
   s.typ != nil and not signatureHasMetaType(s.typ) and
   s.ast != nil and s.ast.safeLen > bodyPos and
@@ -218,6 +216,16 @@ proc isSeedableRoutine(s: PSym; modPos: int; exportcOnly: bool): bool =
   # the importing tool (ncli) builds with `-u:metrics`; the body is then a bare
   # `nkEmpty`, but `state_transition_epoch` still calls it. Forward declarations
   # (the other empty-body case) carry `sfForward` and are excluded above.
+
+proc isSeedableRoutine(s: PSym; modPos: int; exportcOnly: bool): bool =
+  ## The structural half shared by `ownsRuntimeRoutine` and `homeEmitsInstance`:
+  ## a used or exported, concrete runtime routine with a body, serialized by the
+  ## module at `modPos`.
+  s.itemId.module == modPos and
+  s.skipGenericOwner != nil and s.skipGenericOwner.kind == skModule and
+  (if exportcOnly: {sfExportc, sfCompilerProc} * s.flags == {sfExportc}
+   else: {sfUsed, sfExported} * s.flags != {}) and
+  isConcreteRoutine(s)
 
 proc ownsRuntimeRoutine*(s: PSym; modPos: int; exportcOnly = false): bool =
   ## A used or exported, concrete, non-generic runtime routine with a body,

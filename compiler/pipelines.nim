@@ -19,6 +19,7 @@ when not defined(leanCompiler):
 
 import std/[syncio, objectdollar, assertions, tables, strutils, strtabs, sets, intsets]
 import renderer
+import transf, injectdestructors, astalgo
 import ic/replayer
 
 proc setPipeLinePass*(graph: ModuleGraph; pass: PipelinePass) =
@@ -419,6 +420,74 @@ proc openCycleMember(graph: ModuleGraph; fileIdx: FileIndex; fromModule: PSym): 
   result.notes = graph.config.notes
   result.warningAsErrors = graph.config.warningAsErrors
 
+proc lowerRoutineForCheck(graph: ModuleGraph; idgen: IdGenerator; s: PSym)
+
+proc lowerReferencedForCheck(graph: ModuleGraph; idgen: IdGenerator; n: PNode) =
+  ## The backends generate a routine when the lowered code of another one refers
+  ## to it, and only then. Follow the references the same way, across modules
+  ## (`nifbackend.setNestedClosureBodies` does it for nested routines in the
+  ## per-module IC backend). A definition is not a reference: its routine is
+  ## lowered when something refers to it.
+  if n == nil: return
+  case n.kind
+  of nkProcDef, nkFuncDef, nkMethodDef, nkConverterDef, nkIteratorDef,
+      nkTemplateDef, nkMacroDef:
+    discard "not a reference"
+  of nkSym:
+    let s = n.sym
+    if s != nil and s.kind in routineKinds:
+      if sfDispatcher in s.flags:
+        # a call of a method: the dispatcher refers to every method of its group
+        for entry in graph.methods:
+          if entry.dispatcher == s:
+            for m in entry.methods:
+              if m != nil: lowerRoutineForCheck(graph, idgen, m)
+      else:
+        lowerRoutineForCheck(graph, idgen, s)
+  else:
+    for i in 0..<n.safeLen:
+      lowerReferencedForCheck(graph, idgen, n[i])
+
+proc lowerRoutineForCheck(graph: ModuleGraph; idgen: IdGenerator; s: PSym) =
+  ## What `cgen.genProcLvl3` and `jsgen.genProc` do with a routine before they
+  ## emit it: lambda lifting, `transf` and, when sempass2 asked for it, the
+  ## destructor injection. Only their errors matter: the lowered body is kept
+  ## to find the routines it refers to. The routines of the standard library are
+  ## left alone, as is a routine that was lowered already, by whichever module
+  ## got to it first.
+  if not isConcreteRoutine(s) or belongsToStdlib(graph, getModule(s)) or
+      graph.checkLowered.containsOrIncl(s.id):
+    return
+  var body = transformBody(graph, idgen, s, {})
+  if sfInjectDestructors in s.flags:
+    body = injectDestructorCalls(graph, idgen, s, body)
+  lowerReferencedForCheck(graph, idgen, body)
+
+proc semErrors(graph: ModuleGraph): int =
+  ## Errors reported so far, those of `checkLowering` excluded.
+  graph.config.errorCounter - graph.checkLoweringErrors
+
+proc checkLowering(graph: ModuleGraph; idgen: IdGenerator; module: PSym; n: PNode) =
+  ## `nim c` reports some errors only when it lowers a routine for the backend:
+  ## lambda lifting rejects an illegal capture, `injectDestructorCalls` an
+  ## unavailable `=copy`. `nim check` lowers the routines that `nim c` would
+  ## generate, starting from the top level of `module`, so that it reports them
+  ## as well; a routine that nothing refers to is left alone, as in `nim c`.
+  ## `nim c` runs no backend after a type error, and the AST that type checking
+  ## leaves behind is not fit for lowering: nothing is lowered once a type error
+  ## was reported. nimsuggest also runs as `cmdCheck`, but it goes on after an
+  ## error without counting it, on code that is being edited, and it runs often:
+  ## it does not lower.
+  if graph.config.cmd != cmdCheck or graph.config.ideActive or
+      semErrors(graph) != 0 or belongsToStdlib(graph, module):
+    return
+  let errorsBefore = graph.config.errorCounter
+  var top = transformStmt(graph, idgen, module, n)
+  if sfInjectDestructors in module.flags:
+    top = injectDestructorCalls(graph, idgen, module, top)
+  lowerReferencedForCheck(graph, idgen, top)
+  inc graph.checkLoweringErrors, graph.config.errorCounter - errorsBefore
+
 proc semCycleGroup(graph: ModuleGraph; root: var CycleMember): PNode =
   ## `root` contains `import m {.cyclic.}` statements: it and the modules that
   ## are reachable via such imports form a cycle group. Every module of the
@@ -510,6 +579,8 @@ proc semCycleGroup(graph: ModuleGraph; root: var CycleMember): PNode =
       let top = processPipeline(graph, semNode, m.bModule)
       if top != nil and m.topLevelStmts != nil:
         m.topLevelStmts.add top
+      if graph.pipelinePass == SemPass:
+        checkLowering(graph, m.idgen, m.module, semNode)
       finishPipelineModule(graph, m.module, m.idgen, m.ctx, m.bModule, m.topLevelStmts)
 
   root = move members[0]
@@ -585,6 +656,8 @@ proc processPipelineModuleImpl(graph: ModuleGraph; module: PSym; idgen: IdGenera
       let top = processPipeline(graph, semNode, bModule)
       if top != nil and topLevelStmts != nil:
         topLevelStmts.add top
+      if graph.pipelinePass == SemPass:
+        checkLowering(graph, idgen, module, semNode)
 
     closeParser(p)
     if s.kind != llsStdIn: break
