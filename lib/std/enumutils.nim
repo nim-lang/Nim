@@ -70,10 +70,7 @@ macro genEnumCaseStmt*(typ: typedesc, argSym: typed, default: typed,
     if fNum >= userMin and fNum <= userMax:
       fStr = normalizer(fStr)
       if fStr notin foundFields:
-        let field =
-          if isRange: newCall(typ, newDotExpr(enumTyp, ident fVal))
-          else: newDotExpr(typ, ident fVal)
-        result.add nnkOfBranch.newTree(newLit fStr, field)
+        result.add nnkOfBranch.newTree(newLit fStr, newDotExpr(enumTyp, ident fVal))
         foundFields.add fStr
       else:
         error("Ambiguous enums cannot be parsed, field " & $fStr &
