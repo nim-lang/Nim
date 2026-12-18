@@ -2465,13 +2465,21 @@ proc allGenericParamsBound(m: TCandidate; routine: PSym): bool =
         lookup(m.bindings, params[i].typ) == nil:
       return false
 
+proc isGenericConverterResult(c: PContext, dest: PType): bool =
+  # Several converters can return the same large object graph. Cache only
+  # the check on the declared type, before applying this match's bindings.
+  if dest == nil: return false
+  c.genericConverterResults.withValue(dest.itemId, cached):
+    return cached[]
+  result = containsGenericType(dest)
+  c.genericConverterResults[dest.itemId] = result
+
 proc userConvMatch(c: PContext, m: var TCandidate, f, a: PType,
                    arg: PNode): PNode =
   result = nil
   var convMatch = default(TCandidate)
   for i in 0..<c.converters.len:
-    var src = c.converters[i].typ.firstParamType
-    var dest = c.converters[i].typ.returnType
+    let src = c.converters[i].typ.firstParamType
     # for generic type converters we need to check 'src <- a' before
     # 'f <- dest' in order to not break the unification:
     # see tests/tgenericconverter:
@@ -2492,7 +2500,8 @@ proc userConvMatch(c: PContext, m: var TCandidate, f, a: PType,
     if src.kind in {tyVar, tyLent} and not isLValue(c, arg):
       continue
 
-    let destIsGeneric = containsGenericType(dest)
+    var dest = c.converters[i].typ.returnType
+    let destIsGeneric = c.isGenericConverterResult(dest)
     if destIsGeneric:
       # a generic param that only occurs in the result type cannot be
       # inferred from the argument; this converter cannot apply (#2869)
