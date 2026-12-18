@@ -29,6 +29,7 @@ type
 
   MismatchInfo* = object
     kind*: MismatchKind # reason for mismatch
+    noMatchingStaticProc*: bool
     arg*: int           # position of provided arguments that mismatches
     formal*: PSym       # parameter that mismatches against provided argument
                         # its position can differ from `arg` because of varargs
@@ -2871,14 +2872,13 @@ proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
           result = userConvMatch(c, m, base(f), a, arg)
           if result != nil: m.baseTypeMatch = true
 
-proc staticAwareTypeRel(m: var TCandidate, f: PType, arg: var PNode): TTypeRelation =
+proc staticAwareTypeRel(m: var TCandidate, f: PType, arg: PNode): TTypeRelation =
   if f.kind == tyStatic and f.base.kind == tyProc:
-    # The ast of the type does not point to the symbol.
-    # Without this we will never resolve a `static proc` with overloads
-    let copiedNode = copyNode(arg)
-    copiedNode.typ = copyType(copiedNode.typ, m.c.idgen, copiedNode.typ.owner)
-    copiedNode.typ.n = arg
-    arg = copiedNode
+    # Store the symbol in a temporary static value. Keep the proc signature
+    # and the original symbol choice intact for final matching and diagnostics.
+    let value = newTypeS(tyStatic, m.c, arg.typ)
+    value.n = arg
+    return typeRel(m, f, value)
   typeRel(m, f, arg.typ)
 
 
@@ -2963,6 +2963,9 @@ proc paramTypesMatch*(m: var TCandidate, f, a: PType,
                 y = z           # z is as good as x
 
       if x.state == csEmpty:
+        m.firstMismatch.noMatchingStaticProc =
+          m.isNoCall and m.callee.kind == tyGenericBody and
+          f.kind == tyStatic and f.base.kind == tyProc
         result = nil
       elif y.state == csMatch and cmpCandidates(x, y, isFormal=false) == 0:
         if x.state != csMatch:
