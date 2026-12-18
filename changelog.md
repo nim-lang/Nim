@@ -156,6 +156,10 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
+  keep the bit pattern. It complements `bitops.reverseBits` and is what
+  `endians` only offered through pointer arguments.
+
 - On Windows, `osproc.startProcess` now raises `OSError` when `command` is a
   `.bat` or `.cmd` file and an argument contains a character that `cmd.exe`
   would interpret (``& | < > ^ % ! "`` or a line break). Previously such
