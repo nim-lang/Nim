@@ -2461,7 +2461,7 @@ proc allGenericParamsBound(m: TCandidate; routine: PSym): bool =
   let params = routine.ast[genericParamsPos]
   result = true
   for i in 0..<params.len:
-    if params[i].kind == nkSym and params[i].typ.kind == tyGenericParam and
+    if params[i].kind == nkSym and params[i].typ.kind in {tyGenericParam, tyStatic} and
         lookup(m.bindings, params[i].typ) == nil:
       return false
 
