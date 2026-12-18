@@ -789,8 +789,16 @@ proc pVarTopLevel(v: PNode; c: var Con; s: var Scope; res: PNode) =
     # every round of the loop declares the one location again and the backend
     # resets it there, so the previous value is destroyed first:
     res.add c.genDestroy(v)
-    res.add newTree(nkVarSection, newTree(nkIdentDefs, v, newNodeI(nkEmpty, v.info),
-                                          newNodeI(nkEmpty, v.info)))
+    if c.graph.vmInjecting:
+      # The VM needs the global's slot before generating the destructor call.
+      var outer = addr s
+      while outer.parent != nil:
+        outer = outer.parent
+      outer.vars.add v.sym
+      res.add newTree(nkFastAsgn, v, genDefaultCall(v.typ, c, v.info))
+    else:
+      res.add newTree(nkVarSection, newTree(nkIdentDefs, v, newNodeI(nkEmpty, v.info),
+                                            newNodeI(nkEmpty, v.info)))
   else:
     # move the variable declaration to the top of the frame:
     s.vars.add v.sym
