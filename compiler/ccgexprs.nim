@@ -2698,6 +2698,14 @@ proc genSomeCast(p: BProc, e: PNode, d: var TLoc) =
       let val = rdCharLoc(a)
       # (* (destType*) (&val))
       putIntoDest(p, d, e, cDeref(cCast(ptrType(destTyp), wrapPar(cAddr(val)))), a.storage)
+    elif etyp.kind in {tyChar, tyEnum, tyUInt..tyUInt64} and
+        srcTyp.kind in {tyFloat..tyFloat128}:
+      # a direct C cast is undefined behaviour if the value does not fit the
+      # destination type, so go through a 64 bit integer (bug #18540)
+      let destTyp = getTypeDesc(p.module, e.typ)
+      let val = rdLoc(a)
+      # (destTyp) nimFloatToUInt64(val)
+      putIntoDest(p, d, e, cCast(destTyp, cCall("nimFloatToUInt64", val)), a.storage)
     elif etyp.kind == tyBool and srcTyp.kind in IntegralTypes:
       putIntoDest(p, d, e, cOp(NotEqual, rdCharLoc(a), cIntValue(0)), a.storage)
     elif etyp.kind == tyProc and srcTyp.kind == tyProc and sameBackendType(etyp, srcTyp):
