@@ -106,6 +106,28 @@ type
     debugInfo*: string # debug info to give more context
     retries*: int # number of retry attempts after the test fails
 
+proc cmdTarget*(cmd: string): set[TTarget] =
+  ## The backend that a spec's `cmd` hardcodes, as in `nim cpp $file`. Empty if
+  ## `cmd` does not determine it: it uses `$target`, selects the backend via a
+  ## switch, or does not invoke a compile command of Nim.
+  result = {}
+  if "$target" in cmd: return
+  var args = ""
+  for prefix in [compilerPrefix & " ", "$nim "]:
+    if cmd.startsWith(prefix):
+      args = cmd[prefix.len .. ^1]
+      break
+  var command = ""
+  for arg in args.splitWhitespace:
+    if arg.startsWith("--backend") or arg.startsWith("-b:"): return
+    if command.len == 0 and not arg.startsWith("-"): command = arg
+  case command.normalize
+  of "c", "cc", "compile", "compiletoc": result = {targetC}
+  of "cpp", "compiletocpp": result = {targetCpp}
+  of "objc", "compiletooc": result = {targetObjC}
+  of "js", "compiletojs": result = {targetJS}
+  else: discard
+
 proc getCmd*(s: TSpec): string =
   if s.cmd.len == 0:
     result = compilerPrefix & " $target --hints:on -d:testing --nimblePath:build/deps/pkgs2 $options $file"
