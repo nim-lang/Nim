@@ -3409,10 +3409,22 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
           m.call.flags.incl nfDefaultRefsParam
         var defaultValue = copyTree(formal.ast)
         if defaultValue.kind == nkNilLit:
+          let nilLit = defaultValue
           defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
           if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
-            m.state = csNoMatch
-            break
+            if formal.typ.kind in tyTypeClasses and tfImplicitTypeParam in formal.typ.flags and
+                cmpTypes(c, formal.typ, getSysType(c.graph, nilLit.info, tyNil)) != isNone:
+              # `x: T | typeof(nil) = nil`: nothing binds the type class,
+              # keep it as the type of the `nil` (#27024)
+              defaultValue = newNodeIT(nkHiddenStdConv, nilLit.info, formal.typ)
+              defaultValue.add c.graph.emptyNode
+              defaultValue.add nilLit
+            else:
+              m.state = csNoMatch
+              m.firstMismatch.kind = kUnknown
+              m.firstMismatch.arg = formal.position + 1
+              m.firstMismatch.formal = formal
+              break
         # proc foo(x: T = 0.0)
         # foo()
         if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {}:
