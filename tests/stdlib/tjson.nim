@@ -764,3 +764,87 @@ block: # `%[]` is an empty JArray, not an empty JObject (#4399)
 block: # `%*{:}` is an empty JObject from an empty table constructor
   doAssert (%*{:}).kind == JObject
   doAssert $(%*{:}) == "{}"
+
+when not defined(js):
+  proc parseEvents(input: string; raw = false): seq[string] =
+    var parser: JsonParser
+    parser.open(newStringStream(input), "events", rawStringLiterals = raw)
+    defer: parser.close()
+    while true:
+      parser.next()
+      case parser.kind
+      of jsonEof: break
+      of jsonError:
+        result.add "error"
+        break
+      of jsonString: result.add "s:" & parser.str
+      of jsonInt: result.add "i:" & $parser.getInt
+      of jsonFloat: result.add "f:" & formatFloat(parser.getFloat, ffDecimal, 6)
+      of jsonTrue, jsonFalse, jsonNull, jsonObjectStart, jsonObjectEnd,
+          jsonArrayStart, jsonArrayEnd:
+        result.add $parser.kind
+
+  block: # parser events expose values and preserve document structure
+    doAssert parseEvents("""{"a":[1, -2, 1.5e-2, true, false, null], "b":{"c":"word"}}""") ==
+      @["jsonObjectStart", "s:a", "jsonArrayStart", "i:1", "i:-2", "f:0.015000",
+        "jsonTrue", "jsonFalse", "jsonNull", "jsonArrayEnd", "s:b",
+        "jsonObjectStart", "s:c", "s:word", "jsonObjectEnd", "jsonObjectEnd"]
+
+  block: # parser decodes escaped characters and unicode
+    doAssert parseEvents("""["before\nafter", "\"quoted\"", "\\", "\b\f\n\r\t", "\u0000", "\uD801\uDC37"]""") ==
+      @["jsonArrayStart", "s:before\nafter", "s:\"quoted\"", "s:\\",
+        "s:\b\f\n\r\t", "s:\0", "s:" & "𐐷", "jsonArrayEnd"]
+
+  block: # raw string literals retain their source spelling
+    doAssert parseEvents("""["ab", "a\"bc", "\u0041"]""", raw = true) ==
+      @["jsonArrayStart", "s:\"ab\"", "s:\"a\\\"bc\"",
+        "s:\"\\u0041\"", "jsonArrayEnd"]
+    doAssert parseEvents("\"\\u0041bad\"", raw = true) == @["s:\"\\u0041bad\""]
+
+  block: # signed exponents retain their numeric values
+    doAssert parseEvents("[1e-2, -2E+1]") ==
+      @["jsonArrayStart", "f:0.010000", "f:-20.000000", "jsonArrayEnd"]
+
+  block: # malformed tokens and invalid unicode escapes report parser errors
+    for input in ["@", "tru", "\"\\uZZZZ\"", "\"\\uD800\\u0041\""]:
+      doAssert "error" in parseEvents(input), input
+    # a high surrogate followed by text that is not a \u escape
+    doAssert "error" in parseEvents("\"\\uD800audc00\"")
+
+    var parser: JsonParser
+    parser.open(newStringStream("@"), "events.json")
+    defer: parser.close()
+    parser.next()
+    doAssert parser.kind == jsonError
+    doAssert "events.json" in parser.errorMsg, parser.errorMsg
+
+  block: # parser handles comments and nested containers
+    doAssert parseEvents("//\n1") == @["i:1"]
+    doAssert parseEvents("/**/ 1") == @["i:1"]
+    doAssert parseEvents("/*/ x */ 1") == @["i:1"]
+    doAssert parseEvents("[[1],[2]]") ==
+      @["jsonArrayStart", "jsonArrayStart", "i:1", "jsonArrayEnd",
+        "jsonArrayStart", "i:2", "jsonArrayEnd", "jsonArrayEnd"]
+    doAssert parseEvents("[{\"a\":1},{}]") ==
+      @["jsonArrayStart", "jsonObjectStart", "s:a", "i:1", "jsonObjectEnd",
+        "jsonObjectStart", "jsonObjectEnd", "jsonArrayEnd"]
+
+  when compileOption("assertions"):
+    block: # parser value accessors require a matching event kind
+      # errorMsg needs jsonError, str a string or number, getInt jsonInt, getFloat jsonFloat
+      var validParser: JsonParser
+      validParser.open(newStringStream("1"), "events")
+      defer: validParser.close()
+      validParser.next()
+      doAssertRaises(AssertionDefect): discard validParser.errorMsg
+
+      var parser: JsonParser
+      parser.open(newStringStream("[1, \"x\"]"), "events")
+      defer: parser.close()
+      parser.next()
+      doAssertRaises(AssertionDefect): discard parser.str
+      parser.next()
+      parser.next()
+      doAssertRaises(AssertionDefect): discard parser.getInt
+      parser.next()
+      doAssertRaises(AssertionDefect): discard parser.getFloat
