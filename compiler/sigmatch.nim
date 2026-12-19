@@ -1049,6 +1049,32 @@ proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
         return inferStaticParam(c, lhs[2], rhs - lhs[1].intVal)
       elif lhs[2].kind == nkIntLit:
         return inferStaticParam(c, lhs[1], rhs - lhs[2].intVal)
+      elif lhs[0].sym.magic == mAddI and c.c.matchedConcept == nil and
+          lhs[1].kind == nkSym and lhs[2].kind == nkSym and
+          lhs[1].typ != nil and lhs[2].typ != nil and
+          lhs[1].typ.kind == tyStatic and lhs[2].typ.kind == tyStatic and
+          lhs[1].typ.bindingId == lhs[2].typ.bindingId and
+          lhs[1].typ.elementType.kind == tyInt and
+          lhs[2].typ.elementType.kind == tyInt:
+        # N + N has the unique integer solution N = rhs div 2, if exact.
+        if rhs mod 2 != 0:
+          return false
+        let v = rhs div 2
+        let typ = lhs[1].typ
+        if toInt128(v) < firstOrd(c.c.config, typ.elementType) or
+            toInt128(v) > lastOrd(c.c.config, typ.elementType):
+          return false
+        let bound = lookup(c.bindings, typ)
+        if bound != nil:
+          return bound.kind == tyStatic and bound.n != nil and
+              bound.n.kind == nkIntLit and bound.n.intVal == v
+        for operand in [lhs[1], lhs[2]]:
+          if operand.typ.n != nil and
+              (operand.typ.n.kind != nkIntLit or operand.typ.n.intVal != v):
+            return false
+        if typ.n != nil or lhs[2].typ.n != nil:
+          return true
+        return inferStaticParam(c, lhs[1], v)
 
     of mDec, mSubI, mSubU, mPred:
       if lhs[1].kind == nkIntLit:
