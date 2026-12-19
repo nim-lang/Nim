@@ -226,6 +226,42 @@ block: # bug #23894
   let m = succ v
   doAssert s == m
 
+# bug #23361
+
+# bug #23361: memory allocated and freed with allocShared inside short-lived
+# threads was never returned under arc/orc, so the resident set grew without bound.
+when defined(linux):
+  import std/strutils
+
+proc residentKiB(): int =
+  # Linux only; other targets skip the check (the loop still has to finish).
+  when defined(linux):
+    let f = readFile("/proc/self/statm").splitWhitespace()
+    result = parseInt(f[1]) * 4
+  else:
+    result = 0
+
+var thr: array[2, Thread[tuple[a, b: int]]]
+
+proc threadFunc(interval: tuple[a, b: int]) {.thread.} =
+  for i in interval.a..interval.b:
+    let memory = allocShared(2048 * 4)
+    zeroMem(memory, 2048 * 4) # touch the block
+    deallocShared(memory)
+
+proc rounds(n: int) =
+  for _ in 0..<n:
+    for i in 0..high(thr):
+      createThread(thr[i], threadFunc, (i * 10, i * 10 + 5))
+    joinThreads(thr)
+
+rounds(200) # warm up allocator pools
+let before = residentKiB()
+rounds(4000)
+let grown = residentKiB() - before
+# Each leaked thread heap costs at least one page; 8000 threads leak far more than 32 MiB.
+doAssert grown < 32 * 1024, "resident set grew by " & $grown & " KiB"
+
 block: # bug #24103
 
   # bug #24103: the destructor of an object was not run when it was reassigned
