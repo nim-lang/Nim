@@ -256,6 +256,40 @@ comment:
 `Documentation comments`:idx: are comments that start with two `##`.
 Documentation comments are tokens; they are only allowed at certain places in
 the input file as they belong to the syntax tree.
+The exact positions are given by the `COMMENT` terminal of the
+[grammar](#syntax-grammar); [indentation](#lexical-analysis-indentation)
+explains its notation. Commonly used positions are:
+
+* on a line of its own, as a statement, at the indentation of the
+  surrounding statements
+* at the end of a line that ends a statement
+* after the `=` of a routine or as the first line of its body
+* after the `:` that opens the body of a control flow statement or of one of
+  its branches
+* in `const`, `let`, `var` and `type` sections: after the keyword, after a
+  definition, or on a line of its own before a definition
+* in `object`, `tuple` and `enum` types: after a field, or on a line of its
+  own before a field
+* after the opening bracket of a list, such as a parameter or argument list,
+  or after a comma that separates its items
+
+Each of the following uses of `##` is an error:
+
+  ```nim
+  echo(1,
+       ## a line of its own between two arguments
+       2)
+
+  proc p(a: int,
+         b: int ## the closing parenthesis is on the next line
+        ) = discard
+
+  if true:
+    discard
+  ## not indented: this ends the `if`, so the `else` has no `if`
+  else:
+    discard
+  ```
 
 
 Multiline comments
