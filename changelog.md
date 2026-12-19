@@ -432,6 +432,13 @@ parameter and result types, not just their source-level shape. Use
   assigning that proc to a proc type with the same `.forbids` was already an
   error.
 
+- A name declared inside the operand of `sizeof` or `alignof`, like `k` in
+  `sizeof((let k = 1; k))`, can be used after the operand. Before, a use that
+  needed its value failed in the C compiler or with an internal error. The
+  backend now declares the name with the default value of its type; the
+  initializer does not run. The same holds for a name declared in the left
+  operand of `is` or in a `when` condition.
+
 ## Tool changes
 
 - Added `--raw` flag when generating JSON docs to not render markup.

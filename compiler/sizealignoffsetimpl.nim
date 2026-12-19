@@ -487,13 +487,47 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
     typ.align = szUnknownSize
     typ.paddingAtEnd = szUnknownSize
 
+const operandScopes = declarativeDefs + nkLambdaKinds + {nkMacroDef, nkTemplateDef,
+  nkTypeSection, nkConstSection, nkBlockStmt, nkBlockExpr, nkNone..nkNilLit}
+
+proc declaresNames*(n: PNode): bool =
+  ## Returns true if the operand 'n' of 'sizeof' or 'alignof' declares a 'let'
+  ## or 'var' that stays visible after the operand, like '(let k = 1; k)'.
+  ## The call is then kept for the backend, see 'operandDeclarations' (#19287).
+  result = false
+  if n == nil or n.kind in operandScopes: return
+  if n.kind in {nkLetSection, nkVarSection}: return true
+  for it in n:
+    if declaresNames(it): return true
+
+proc operandDeclarations*(n: PNode; decls: var seq[PNode]) =
+  ## Adds to 'decls' a 'let'/'var' section for each name that the operand 'n' of
+  ## 'sizeof' or 'alignof' declares. The sections have no type and no value:
+  ## the operand is never evaluated, but its names stay visible after it, so the
+  ## backend declares them with the default value of their type (#19287).
+  if n == nil or n.kind in operandScopes: return
+  case n.kind
+  of nkLetSection, nkVarSection:
+    let section = newNodeI(n.kind, n.info)
+    for it in n:
+      if it.kind in {nkIdentDefs, nkVarTuple}:
+        # a lifted closure variable is a field access, not a symbol
+        for i in 0..<it.len-2:
+          if it[i].kind in {nkSym, nkDotExpr}:
+            section.add newTree(nkIdentDefs, it[i], newNodeI(nkEmpty, it.info),
+                                newNodeI(nkEmpty, it.info))
+        operandDeclarations(it[^1], decls)
+    if section.len > 0: decls.add section
+  else:
+    for it in n: operandDeclarations(it, decls)
+
 template foldSizeOf*(conf: ConfigRef; n: PNode; fallback: PNode): PNode =
   let config = conf
   let node = n
   let typ = node[1].typ
   computeSizeAlign(config, typ)
   let size = typ.size
-  if size >= 0:
+  if size >= 0 and not declaresNames(node[1]):
     let res = newIntNode(nkIntLit, size)
     res.info = node.info
     res.typ = node.typ
@@ -507,7 +541,7 @@ template foldAlignOf*(conf: ConfigRef; n: PNode; fallback: PNode): PNode =
   let typ = node[1].typ
   computeSizeAlign(config, typ)
   let align = typ.align
-  if align >= 0:
+  if align >= 0 and not declaresNames(node[1]):
     let res = newIntNode(nkIntLit, align)
     res.info = node.info
     res.typ = node.typ

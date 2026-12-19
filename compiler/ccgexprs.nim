@@ -3049,6 +3049,15 @@ proc genEnumToStr(p: BProc, e: PNode, d: var TLoc) =
   n[0] = newSymNode(toStrProc)
   expr(p, n, d)
 
+proc genOperandDecls(p: BProc, operand: PNode) =
+  ## 'sizeof' and 'alignof' do not evaluate their operand, but a name that the
+  ## operand declares stays visible after it, like 'k' in
+  ## 'sizeof((let k = 1; k))' (#19287). Declare it with the default value of its
+  ## type; the initializer does not run.
+  var decls: seq[PNode] = @[]
+  operandDeclarations(operand, decls)
+  for d in decls: genVarStmt(p, d)
+
 proc genMagicExpr(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
   case op
   of mAsgn:
@@ -3163,9 +3172,11 @@ proc genMagicExpr(p: BProc, e: PNode, d: var TLoc, op: TMagic) =
       genNewSeq(p, e)
   of mNewSeqOfCap: genNewSeqOfCap(p, e, d)
   of mSizeOf:
+    genOperandDecls(p, e.secondSon)
     let t = e.secondSon.typ.skipTypes({tyTypeDesc})
     putIntoDest(p, d, e, cCast(NimInt, cSizeof(getTypeDesc(p.module, t, dkVar))))
   of mAlignOf:
+    genOperandDecls(p, e.secondSon)
     let t = e.secondSon.typ.skipTypes({tyTypeDesc})
     putIntoDest(p, d, e, cCast(NimInt, cAlignof(getTypeDesc(p.module, t, dkVar))))
   of mOffsetOf:
