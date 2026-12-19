@@ -96,3 +96,48 @@ block: # bug #14714
     caught = err.msg
     waitFor test() # crashed when called from within the `except` block
   doAssert caught == "Not implemented"
+
+# bug #13512
+
+# bug #13512: an upload larger than maxBody was never answered with 413 and the
+# client's send blocked for good. Here the client really sends the whole 20 MiB
+# (against a 10 MiB limit); both the upload and the answer are time-bounded.
+import std/[asyncdispatch, asyncnet, asynchttpserver, assertions, strutils]
+
+const
+  limit = 10 * 1024 * 1024
+  announced = 2 * limit
+
+proc main() {.async.} =
+  let server = newAsyncHttpServer(maxBody = limit)
+  var handled = false
+  proc handler(request: Request) {.async, gcsafe.} =
+    handled = true
+    await request.respond(Http200, "ok")
+
+  server.listen(Port(0), address = "127.0.0.1")
+  defer: server.close()
+  let client = newAsyncSocket()
+  defer: client.close()
+  let accepted = server.acceptRequest(handler)
+  doAssert await client.connect("127.0.0.1", server.getPort()).withTimeout(2000)
+  await client.send("POST / HTTP/1.1\r\nHost: localhost\r\n" &
+    "Content-Type: multipart/form-data; boundary=xyz\r\n" &
+    "Content-Length: " & $announced & "\r\nConnection: close\r\n\r\n")
+  proc upload() {.async.} =
+    let block64k = repeat('a', 64 * 1024)
+    var sent = 0
+    while sent < announced:
+      await client.send(block64k)
+      sent += block64k.len
+  let uploading = upload()
+  doAssert await uploading.withTimeout(15000), "upload still blocked after 15 s"
+  await uploading
+  let status = client.recvLine()
+  doAssert await status.withTimeout(2000), "no answer within 2 s"
+  let line = await status
+  doAssert line.startsWith("HTTP/1.1 413"), "expected 413, got " & line
+  doAssert await accepted.withTimeout(2000)
+  doAssert not handled
+
+waitFor main()
