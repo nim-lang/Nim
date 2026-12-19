@@ -483,7 +483,7 @@ proc getDaysInMonth*(month: Month, year: int): int =
 
 proc assertValidDate(monthday: MonthdayRange, month: Month, year: int)
     {.inline.} =
-  assert monthday <= getDaysInMonth(month, year),
+  doAssert monthday <= getDaysInMonth(month, year),
     $year & "-" & intToStr(ord(month), 2) & "-" & $monthday &
       " is not a valid date"
 
@@ -1054,7 +1054,7 @@ proc low*(typ: typedesc[Time]): Time =
 #
 
 template assertDateTimeInitialized(dt: DateTime) =
-  assert dt.monthdayZero != 0, "Uninitialized datetime"
+  doAssert dt.monthdayZero != 0, "Uninitialized datetime"
 
 proc nanosecond*(dt: DateTime): NanosecondRange {.inline.} =
   ## The number of nanoseconds after the second,

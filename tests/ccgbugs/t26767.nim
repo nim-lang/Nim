@@ -10,6 +10,7 @@ discard """
 1 7 1
 2 7
 7 1
+42
 '''
 """
 
@@ -23,6 +24,8 @@ discard """
 # (`G[int]`) or a field name for a read, a local whose address was taken for
 # a part of what a parameter points to, and a `seq[byte]` for a buffer that
 # can hold a `B`. Under ARC/ORC a parameter was not read after `=destroy`.
+# `r[] = f(x)` with a fresh `r = new G` and `x: var byte` must not copy the
+# call result through a stack temporary either.
 # `--reportLargeStackObjects` turns any such temporary into a compile error.
 
 type
@@ -135,3 +138,14 @@ block: # bugs #26915, #26916, #26917
   echo b.l.y, " ", b.data[0]
   f3(a[], b[])
   echo b.data[0], " ", b.s[0]
+
+block: # a call result assigned to a fresh `ref` needs no stack temporary,
+       # even when the call reads a `var` parameter
+  type G = array[1 shl 24, byte]
+  func f(x: byte): G = result[0] = x + 1
+  proc c(x: var byte) =
+    let r = new G
+    r[] = f(x)
+    echo r[0]
+  var b: byte = 41
+  c(b)

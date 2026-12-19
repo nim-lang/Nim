@@ -476,6 +476,10 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
   else: discard
 
   maybeLiftType(targetType, c, n[0].info)
+  if targetType.skipTypes({tyAlias, tyGenericInst}).kind == tyVar:
+    # `type V = var T; V(x)` converts to `T`: a conversion that keeps the
+    # l-value is mutable if `x` is (#14482)
+    targetType = targetType.skipTypes({tyAlias, tyGenericInst}).elementType
 
   if targetType.kind in {tySink, tyLent} or isOwnedSym(c, n[0]):
     let baseType = semTypeNode(c, n[1], nil).skipTypes({tyTypeDesc})
@@ -2214,6 +2218,11 @@ proc semAsgn(c: PContext, n: PNode; mode=asgnNormal): PNode =
       a = semExprWithType(c, a, {efLValue})
   else:
     a = semExprWithType(c, a, {efLValue})
+  if a.kind in {nkBracketExpr, nkDotExpr, nkCheckedFieldExpr} and
+      a.typ != nil and a.typ.kind == tyVar:
+    # a `var T` field of a tuple like `(var int, var int)` is assigned
+    # through (#14552):
+    a = newDeref(a)
   n[0] = a
   # a = b # both are vars, means: a[] = b[]
   # a = b # b no 'var T' means: a = addr(b)
@@ -2225,12 +2234,14 @@ proc semAsgn(c: PContext, n: PNode; mode=asgnNormal): PNode =
                        strictDefs in c.features and isLocalSym(root)
   if le == nil:
     localError(c.config, a.info, "expression has no type")
+    n[1].typ = errorType(c)
   elif (skipTypes(le, {tyGenericInst, tyAlias, tySink}).kind notin {tyVar} and
         assignable in {arNone, arLentValue, arAddressableConst} and not useStrictDefLet
         ) or (skipTypes(le, abstractVar).kind in {tyOpenArray, tyVarargs} and views notin c.features):
     # Direct assignment to a discriminant is allowed!
     localError(c.config, a.info, errXCannotBeAssignedTo %
                renderTree(a, {renderNoComments}))
+    n[1].typ = errorType(c)
   else:
     let lhs = n[0]
     let rhs = semExprWithType(c, n[1], {efTypeAllowed}, le)
@@ -2603,6 +2614,15 @@ proc semQuoteAst(c: PContext, n: PNode): PNode =
      newTreeI(nkCall, n.info, quotes))
   result = semExpandToAst(c, result)
 
+proc clearCompilesInstantiationCache(c: PContext) =
+  for instPair in c.generics.items:
+    let symInsts = addr c.graph.procInstCache[instPair.genericSym.itemId]
+    for i, symInst in symInsts[]:
+      if symInst == instPair.inst:
+        assert symInst.compilesId == c.compilesContextId
+        delete(symInsts[], i)
+        break
+
 proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   # watch out, hacks ahead:
   when defined(nimsuggest):
@@ -2624,6 +2644,7 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   openScope(c)
   let oldOwnerLen = c.graph.owners.len
   let oldGenerics = c.generics
+  #let oldCache = c.graph.procInstCache
   let oldErrorOutputs = c.config.m.errorOutputs
   if efExplain notin flags: c.config.m.errorOutputs = {}
   let oldContextLen = msgs.getInfoContextLen(c.config)
@@ -2643,8 +2664,10 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   except ERecoverableError:
     result = nil
   # undo symbol table changes (as far as it's possible):
+  clearCompilesInstantiationCache(c)
   c.compilesContextId = oldCompilesId
   c.generics = oldGenerics
+  #c.graph.procInstCache = oldCache
   c.inGenericContext = oldInGenericContext
   c.inUnrolledContext = oldInUnrolledContext
   c.inGenericInst = oldInGenericInst
@@ -2900,7 +2923,16 @@ proc semWhenImpl(c: PContext, n: PNode, semCheck: bool;
       checkSonsLen(it, 2, c.config)
       if whenNimvm:
         if semCheck:
+          # The nimvm branch only exists for VM compilation, its declarations
+          # must not be visible to code compiled for both targets. The else
+          # branch (if any) keeps sharing the enclosing scope like a regular
+          # `when` statement does. At module level the branch keeps sharing
+          # the module scope: libraries declare (exported) `{.compileTime.}`
+          # state there for their macros, see nimterop's `gStateCT`.
+          let scoped = not isTopLevel(c)
+          if scoped: openScope(c)
           it[1] = semNimvmBranch(c, it[1], flags)
+          if scoped: closeScope(c)
           typ = commonType(c, typ, it[1].typ)
         result = n # when nimvm is not elimited until codegen
       elif c.inGenericContext > 0:
@@ -3087,6 +3119,14 @@ proc checkPar(c: PContext; n: PNode): TParKind =
           localError(c.config, n[i].info, errNamedExprNotAllowed)
           return paNone
 
+proc checkTupleElemType(c: PContext; n: PNode) =
+  ## an `openArray` cannot be stored in a tuple unless views are enabled
+  ## (#13766)
+  if n.typ != nil and views notin c.features and
+      n.typ.skipTypes(abstractInst-{tyTypeDesc}).kind in {tyOpenArray, tyVarargs}:
+    localError(c.config, n.info, "invalid type: '" & typeToString(n.typ) &
+      "' in this context: tuple")
+
 proc semTupleFieldsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode =
   result = newNodeI(nkTupleConstr, n.info)
   var expected: PType = nil
@@ -3107,6 +3147,7 @@ proc semTupleFieldsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedType
     # can check if field name matches expected type here
     let expectedElemType = if expected != nil: expected[i] else: nil
     n[i][1] = semExprWithType(c, n[i][1], {}, expectedElemType)
+    checkTupleElemType(c, n[i][1])
     if n[i][1].typ != nil and n[i][1].typ.kind == tyFromExpr:
       isGeneric = true
     elif expectedElemType != nil and
@@ -3170,6 +3211,7 @@ proc semTuplePositionsConstr(c: PContext, n: PNode, flags: TExprFlags; expectedT
       # ignore matching error, full tuple will be matched later which may call converter, see #24609
       if conversion != nil:
         n[i] = conversion
+    checkTupleElemType(c, n[i])
     addSonSkipIntLit(typ, n[i].typ.skipTypes({tySink}), c.idgen)
   if isGeneric:
     for i in 0..<result.len:

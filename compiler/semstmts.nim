@@ -346,6 +346,8 @@ proc semIf(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil):
 
 proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   var check = initIntSet()
+  var caught: seq[PType] = @[] # the Nim exception types of the earlier except branches
+  var pending: seq[PType] = @[] # those of the branch being checked
   template semExceptBranchType(typeNode: PNode): bool =
     # returns true if exception type is imported type
     let typ = semTypeNode(c, typeNode, nil).toObject()
@@ -359,6 +361,15 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
     if containsOrIncl(check, typ.id):
       localError(c.config, typeNode.info, errExceptionAlreadyHandled)
+    elif not isImported and typ.kind == tyObject:
+      # a branch never runs for a subtype of a type an earlier branch catches (#26812)
+      for prev in caught:
+        if inheritanceDiff(typ, prev) < 0:
+          message(c.config, typeNode.info, warnUnreachableExcept,
+            "'" & typeToString(typ) & "' is a subtype of '" &
+            typeToString(prev) & "', which an earlier branch catches")
+          break
+      pending.add typ
     typeNode = newNodeIT(nkType, typeNode.info, typ)
     isImported
 
@@ -377,6 +388,8 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
   for i in 1..last:
     let a = n[i]
+    caught.add pending
+    pending.setLen(0)
     checkMinSonsLen(a, 1, c.config)
     openScope(c)
     if a.kind == nkExceptBranch:
@@ -2060,6 +2073,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
     # compute the type's size and check for illegal recursions:
     if a[0].kind == nkPragmaExpr:
       let pragmas = a[0][1]
+      let isTuple = s.typ != nil and s.typ.skipTypes({tyGenericBody}).kind == tyTuple
       for i in 0 ..< pragmas.len:
         if pragmas[i].kind == nkExprColonExpr and
             pragmas[i][0].kind == nkIdent and
@@ -2068,6 +2082,14 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
             # EventType* {.size: sizeof(uint32).} = enum
             # AtomicFlag* {.importc: "atomic_flag", header: "<stdatomic.h>", size: 1.} = object
             localError(c.config, pragmas[i].info, "size pragma only allowed for enum types and imported types")
+        elif isTuple:
+          # tuple types are structural: a pragma that changes how the type is
+          # laid out, passed or declared would apply to only some of the equal
+          # types. `final` and `pure` are not listed: they change neither.
+          let k = whichPragma(pragmas[i])
+          if k in {wPacked, wByCopy, wByRef, wUnion, wImportc, wImportCpp,
+                   wImportObjC, wImportJs, wHeader, wNodecl}:
+            message(c.config, pragmas[i].info, warnTupleTypePragma, $k)
 
     if a[1].kind == nkEmpty and s.typ != nil and
         s.typ.kind in {tyOr, tyAnd, tyNot} and typeClassContains(s.typ, s.typ):
@@ -2462,12 +2484,16 @@ proc semOverride(c: PContext, s: PSym, n: PNode) =
       s.ast[pragmasPos].add newTree(nkExprColonExpr,
           newIdentNode(c.cache.getIdent("raises"),  s.info), newNodeI(nkBracket, s.info))
   of "deepcopy", "=deepcopy":
-    if s.typ.len == 2 and
-        s.typ.firstParamType.skipTypes(abstractInst).kind in {tyRef, tyPtr} and
+    # `SomeObj[T]` for `SomeObj[T] = ref object` is a `ref` too (#14573):
+    var pt = if s.typ.len == 2: s.typ.firstParamType.skipTypes(abstractInst) else: nil
+    if pt != nil and pt.kind == tyGenericInvocation and
+        pt.genericHead.kind == tyGenericBody:
+      pt = pt.genericHead.typeBodyImpl.skipTypes(abstractInst)
+    if pt != nil and pt.kind in {tyRef, tyPtr} and
         sameType(s.typ.firstParamType, s.typ.returnType):
       # Note: we store the deepCopy in the base of the pointer to mitigate
       # the problem that pointers are structural types:
-      var t = s.typ.firstParamType.skipTypes(abstractInst).elementType.skipTypes(abstractInst)
+      var t = pt.elementType.skipTypes(abstractInst)
       while true:
         if t.kind == tyGenericBody: t = t.typeBodyImpl
         elif t.kind == tyGenericInvocation: t = t.genericHead
@@ -2926,7 +2952,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     incl(s.typ, tfNoSideEffect)
 
   var (proto, comesFromShadowScope) =
-      if isAnon: (nil, false)
+      # a gensym'ed routine is not in a scope, a routine of the same name
+      # that is found there is not its forward declaration (#13973):
+      if isAnon or sfGenSym in s.flags: (nil, false)
       else: searchForProc(c, declarationScope, s)
   if proto == nil and sfForward in s.flags and n[bodyPos].kind != nkEmpty:
     ## In cases such as a macro generating a proc with a gensymmed name we

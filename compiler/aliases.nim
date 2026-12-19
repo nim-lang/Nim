@@ -24,6 +24,9 @@ type
   PartFlag* = enum
     pfStructural    ## use structural prefix-chain detection and tree-walk
     pfBidirectional ## also check reverse direction per field in nkObjConstr
+    pfReads         ## `a` is an expression that is evaluated while `b` is
+                    ## written: decide by the locations `a` reads (see
+                    ## `readMayAlias`) instead of the type of `a`
 
 proc isCompileTimeOnlyNode*(n: PNode): bool {.inline.} =
   ## `typeof` and typedesc/static values describe types at compile time; they
@@ -308,6 +311,16 @@ proc readMayAlias(n: PNode; t: PType; freshLocals = false): bool =
     for it in sons(n):
       if readMayAlias(it, t, freshLocals): return true
 
+proc rootMayOverlap(a: PNode; t: PType): bool =
+  ## `a` lies inside its value root, so `a` can only overlap a location of
+  ## type `t` if its root can: one of the two types has to contain the other
+  ## (bug #26869: in `b[] = B(data: a.data)` the field `a.data` has a type that
+  ## is part of `B`, but `a: A` cannot overlap a `B`).
+  let r = valueRoot(a)
+  if r == a or r.typ == nil: return true
+  let rt = r.typ.skipTypes(abstractInst + {tyVar, tyLent})
+  result = isPartOf(rt, t) != arNo or isPartOf(t, rt) != arNo
+
 proc isParamRooted(n: PNode): bool =
   ## `n` is a pointer that a parameter of the current routine holds: what it
   ## points to is older than every local of the current routine.
@@ -451,7 +464,21 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
       if nfFreshDeref in b.flags:
         # nothing but `b[0]` points to the object
         result = isPartOf(a, b[0], flags)
-      elif readMayAlias(a, b.typ, freshLocals = isParamRooted(b[0])):
+      elif pfReads in flags:
+        # `a` is evaluated while `b[]` is written (the reverse check of an
+        # object constructor, bug #26687): any location that `a` reads counts
+        if readMayAlias(a, b.typ, freshLocals = isParamRooted(b[0])):
+          result = isPartOf(a, b[0], flags)
+          if result == arNo: result = arMaybe
+      elif a.kind == nkSym and a.sym.kind == skTemp and sfGlobal notin a.sym.flags:
+        # a compiler introduced temporary is a local whose address is not
+        # taken, it cannot live behind a pointer
+        discard
+      elif isPartOf(a.typ, b.typ) != arNo and rootMayOverlap(a, b.typ):
+        # `a` can only be a part of `b[]` if its type can be a part of
+        # `b[]`'s type. `readMayAlias` must not be used here: its type check
+        # is symmetric, so `r[] = f(x)` with `x: var byte` would lose NRVO and
+        # copy a huge call result through a stack temporary.
         result = isPartOf(a, b[0], flags)
         if result == arNo: result = arMaybe
 
@@ -485,7 +512,7 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
           result = res
           if res == arYes: break
         if pfBidirectional in flags:
-          let res2 = isPartOf(b[i][1], a, {pfStructural})
+          let res2 = isPartOf(b[i][1], a, {pfStructural, pfReads})
           if res2 != arNo:
             result = res2
             if res2 == arYes: break

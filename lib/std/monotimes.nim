@@ -62,7 +62,7 @@ when defined(js):
       `result` = time[0] + time[1] / 1000000000;
       """.}
     else:
-      proc jsNow(): float {.importjs: "window.performance.now()".}
+      proc jsNow(): float {.importjs: "globalThis.performance.now()".}
       result = jsNow() / 1000
 
   # Workaround for #6752.
@@ -90,7 +90,7 @@ proc getMonoTime*(): MonoTime {.tags: [TimeEffect].} =
   ## Returns the current `MonoTime` timestamp.
   ##
   ## When compiled with the JS backend and executed in a browser,
-  ## this proc calls `window.performance.now()`.
+  ## this proc calls `globalThis.performance.now()`.
   ## See [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
   ## for more information.
   when defined(js):

@@ -440,6 +440,19 @@ template main() =
       doAssert "abcd".rfind("bc", start=1, last=last) == -1
       doAssert "abcd".rfind("bc", start=2, last=last) == -1
 
+    block: # `last` beyond `s.high` is clamped like `find` (#26541), no IndexDefect
+      let s = "ABC0DEF1111GHGH"
+      doAssert s.len == 15
+      doAssert s.rfind("ZZ", 0, s.len) == -1
+      doAssert s.rfind("ZZ", 0, s.len + 5) == -1
+      doAssert s.rfind('Z', 0, s.len) == -1
+      doAssert s.rfind({'Z'}, 0, s.len) == -1
+      doAssert s.rfind('\0', 0, s.len) == -1
+      doAssert s.rfind("GH", 0, s.len + 5) == 13
+      doAssert s.rfind("HGH", 0, s.len + 5) == 12
+      doAssert s.rfind("", 0, s.len + 5) == s.len
+      doAssert s.rfind('A', 0, -2) == -1
+
   block: # trimZeros
     var x = "1200"
     x.trimZeros()

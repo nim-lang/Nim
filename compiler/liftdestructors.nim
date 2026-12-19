@@ -548,6 +548,11 @@ proc considerUserDefinedOp(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
         op = instantiateGeneric(c, op, t, t.typeInst)
         setAttachedOp(c.g, c.idgen.module, t, attachedWasMoved, op)
 
+      if sfError in op.flags:
+        # like `=copy` and `=sink`: an aggregate cannot be moved if a
+        # field cannot be reset after the move
+        ensureMutable c.fn
+        incl c.fn.flagsImpl, sfError
       #markUsed(c.g.config, c.info, op, c.g.usageSym)
       onUse(c.info, op)
       body.add genWasMovedCall(c, op, x)
@@ -624,6 +629,13 @@ proc setLenSeqCall(c: var TLiftCtx; t: PType; x, y: PNode; noinit = false): PNod
   lenCall.typ = getSysType(c.g, x.info, tyInt)
   let name = if noinit: "setLenUninit" else: "setLen"
   let magic = if noinit: mSetLengthSeqUninit else: mSetLengthSeq
+  if c.c == nil:
+    # Without a sem context `setLen[T]` cannot be instantiated, and
+    # `instantiateGeneric`'s fallback would return the type's attached hook
+    # instead: the very `=copy`/`=dup` being built, which then calls itself
+    # (#26928). Such a hook must be lifted by sem.
+    globalError(c.g.config, c.info, "internal error: cannot instantiate '" &
+      name & "' for " & typeToString(t) & " without a sem context")
   var op = getSysMagic(c.g, x.info, name, magic)
   op = instantiateGeneric(c, op, t, t)
   result = newTree(nkCall, newSymNode(op, x.info), x, lenCall)
@@ -1129,6 +1141,9 @@ proc closureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     of attachedDeepCopy: assert(false, "cannot happen")
     of attachedTrace: discard
     of attachedWasMoved: body.add genBuiltin(c, mWasMoved, "wasMoved", x)
+  else:
+    # the GC manages the environment, as for a `ref`
+    defaultOp(c, t, body, x, y)
 
 proc ownedClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   let xx = genBuiltin(c, mAccessEnv, "accessEnv", x)
@@ -1401,6 +1416,19 @@ proc genTypeFieldCopy(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   yy.typ = xx.typ
   body.add newAsgnStmt(xx, yy)
 
+proc genObjAsgnCheck(c: var TLiftCtx; t: PType; body, y: PNode) =
+  # bug #7002: like refc's `genericAssign`, reject a source whose dynamic type
+  # is a subtype of `t`. Done first, before the destination is modified; the
+  # `return` hands the error to the caller under `--exceptions:goto`.
+  let src = genBuiltin(c, mAccessTypeField, "accessTypeField", y)
+  src.typ = getSysType(c.g, c.info, tyPointer)
+  let dest = genBuiltin(c, mGetTypeInfoV2, "getTypeInfoV2", newNodeIT(nkType, c.info, t))
+  dest.typ = src.typ
+  body.add genIf(c, callCodegenProc(c.g, "isObjAsgnSlicing", c.info, src, dest),
+    newTree(nkStmtList, callCodegenProc(c.g, "raiseObjectAssignmentError", c.info),
+      newTreeI(nkReturnStmt, c.info, newNodeI(nkEmpty, c.info))))
+  c.canRaise = true
+
 proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
               info: TLineInfo; idgen: IdGenerator): PSym =
   if typ.kind == tyDistinct:
@@ -1462,6 +1490,10 @@ proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
     of tyString:
       fillStrOp(a, typ, result.ast[bodyPos], d, src)
     else:
+      if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDup} and
+          not isObjLackingTypeField(skipped) and
+          optTinyRtti in g.config.globalOptions and optObjCheck in g.config.options:
+        genObjAsgnCheck(a, skipped, result.ast[bodyPos], src)
       fillBody(a, typ, result.ast[bodyPos], d, src)
       if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup} and not isObjLackingTypeField(skipped):
         # bug #19205: Do not forget to also copy the hidden type field:
