@@ -156,6 +156,10 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
+  keep the bit pattern. It complements `bitops.reverseBits` and is what
+  `endians` only offered through pointer arguments.
+
 - On Windows, `osproc.startProcess` now raises `OSError` when `command` is a
   `.bat` or `.cmd` file and an argument contains a character that `cmd.exe`
   would interpret (``& | < > ^ % ! "`` or a line break). Previously such
@@ -358,10 +362,15 @@ parameter and result types, not just their source-level shape. Use
   of stack space, via the new warning `LargeStackObject`. Combined with
   `--warningAsError:LargeStackObject` it turns an accidental stack copy of a
   huge object into a compile error.
+- The error for a missing lifetime hook (`=copy`, `=sink`, `=dup`, `=wasMoved`) that
+  is marked `{.error.}` now ends with the text of `{.error: "msg".}` when there
+  is one, like the error for a routine does.
 
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
-  reload now stops the program with a message naming the global.
+  reload is now refused before any module is re-initialized:
+  `performCodeReload` raises `CodeReloadRefusedError` naming the global, and
+  the program goes on with the old code.
 
 - Hot code reloading does the same for a `{.threadvar.}` whose type changed:
   the slot kept for a thread was read with the new layout.
@@ -410,6 +419,12 @@ parameter and result types, not just their source-level shape. Use
   whole module, so the compiler now rejects them inside a routine with an error
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
+- The new warning `TupleTypePragma` reports the pragmas `packed`, `bycopy`,
+  `byref`, `union`, `importc`, `importcpp`, `importobjc`, `importjs`, `header`
+  and `nodecl` on a tuple type. Tuple types are structural, so such a pragma
+  applies to only some of the equal tuple types, which then disagree on the
+  representation. Use an object type instead. The warning will become an
+  error in the future.
 - A proc with `.forbids` now warns (`Effect`) when its body has an effect that
   is a parent of a forbidden one, such as `RootEffect` from a call through a
   proc variable or a method under `{.forbids: [MyEffect].}`: the call may have

@@ -2163,7 +2163,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
             if r == nil: r = f.n
-            if not exprStructuralEquivalent(r, aOrig.n, ignoreIntLitWidth = true) and
+            if not staticValueEquivalent(r, aOrig.n) and
                 not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
                   inferStaticParam(c, r, aOrig.n.intVal)):
               result = isNone
@@ -2206,7 +2206,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       if aOrig.kind == tyStatic:
         result = typeRel(c, prev.last, a, flags)
         if result != isNone and prev.n != nil:
-          if not exprStructuralEquivalent(prev.n, aOrig.n, ignoreIntLitWidth = true):
+          if not staticValueEquivalent(prev.n, aOrig.n):
             result = isNone
       else: result = isNone
     else:
@@ -2283,8 +2283,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     of tyStatic:
       result = typeRel(c, reevaluated.base, a, flags)
       if result != isNone and reevaluated.n != nil:
-        if not exprStructuralEquivalent(aOrig.n, reevaluated.n,
-                                        ignoreIntLitWidth = true):
+        if not staticValueEquivalent(aOrig.n, reevaluated.n):
           result = isNone
     else:
       # bug #14136: other types are just like 'tyStatic' here:
@@ -2325,13 +2324,28 @@ proc getInstantiatedType(c: PContext, arg: PNode, m: TCandidate,
   if result == nil:
     result = errorType(c)
 
+proc resolveNilArg(c: PContext, m: TCandidate, arg: PNode): bool =
+  ## types a `nil` argument whose generic type `implicitConv` left open, now
+  ## that every argument has been matched. `nil` itself cannot bind `T` in
+  ## `ptr T`, so the candidate fails if no other argument did (#23534).
+  result = true
+  if arg.kind in {nkHiddenStdConv, nkHiddenSubConv} and arg[1].kind == nkNilLit and
+      containsGenericType(arg.typ):
+    let t = getInstantiatedType(c, arg[1], m, arg.typ)
+    if t.kind == tyError: result = false
+    else: arg.typ = t
+
 proc implicitConv(kind: TNodeKind, f: PType, arg: PNode, m: TCandidate,
                   c: PContext): PNode =
   if containsGenericType(f):
     if m.matchedErrorType:
       return nil
-    let t = getInstantiatedType(c, arg, m, f).skipTypes({tySink})
-    if t.kind == tyError:
+    var t = getInstantiatedType(c, arg, m, f).skipTypes({tySink})
+    if arg.kind == nkNilLit and (t.kind == tyError or containsGenericType(t)):
+      # `nil` does not bind `T` in `ptr T`; keep the callee's `T` so that
+      # `matches` can type it once a later argument has bound it (#23534)
+      t = f.skipTypes({tySink})
+    elif t.kind == tyError:
       return nil
     result = newNodeI(kind, arg.info)
     result.typ = t
@@ -3396,7 +3410,7 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         var defaultValue = copyTree(formal.ast)
         if defaultValue.kind == nkNilLit:
           defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
-          if defaultValue == nil:
+          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
             m.state = csNoMatch
             break
         # proc foo(x: T = 0.0)
@@ -3416,6 +3430,13 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
               put(m, formal.typ, defaultValue.typ)
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
+    else:
+      let arg = m.call[formal.position + 1]
+      if arg != nil and not resolveNilArg(c, m, arg):
+        m.state = csNoMatch
+        m.firstMismatch.arg = formal.position + 1
+        m.firstMismatch.formal = formal
+        break
 
   # forget all inferred types if the overload matching failed
   if m.state == csNoMatch:

@@ -14,6 +14,9 @@ import std/private/miscdollars
 import stacktraces
 
 const noStacktraceAvailable = "No stack traceback available\n"
+const cppExceptions = defined(cpp) and compileOption("exceptions", "cpp") and
+  not defined(noCppExceptions)
+  ## Nim exceptions are C++ exceptions; not so for `nim cpp --exceptions:setjmp`
 
 var
   errorMessageWriter*: (proc(msg: string) {.tags: [WriteIOEffect], gcsafe,
@@ -496,7 +499,7 @@ proc reportUnhandledError(e: ref Exception) {.nodestroy, gcsafe.} =
 
 when not gotoBasedExceptions:
   proc nimLeaveFinally() {.compilerRtl.} =
-    when defined(cpp) and not defined(noCppExceptions) and not gotoBasedExceptions:
+    when cppExceptions:
       {.emit: "throw;".}
     else:
       if excHandler != nil:
@@ -530,7 +533,7 @@ proc raiseExceptionAux(e: sink(ref Exception)) {.nodestroy.} =
     if not localRaiseHook(e): return
   if globalRaiseHook != nil:
     if not globalRaiseHook(e): return
-  when defined(cpp) and not defined(noCppExceptions) and not gotoBasedExceptions:
+  when cppExceptions:
     if e != currException:
       pushCurrentException(e)
     else:
@@ -651,10 +654,9 @@ proc nimFrame(s: PFrame) {.compilerRtl, inl, raises: [].} =
 
 {.pop.}
 
-when defined(cpp) and appType != "lib" and not gotoBasedExceptions and
+when cppExceptions and appType != "lib" and
     not defined(js) and not defined(nimscript) and
-    hostOS != "standalone" and hostOS != "any" and not defined(noCppExceptions) and
-    not quirkyExceptions:
+    hostOS != "standalone" and hostOS != "any":
 
   type
     StdException {.importcpp: "std::exception", header: "<exception>".} = object

@@ -2907,10 +2907,13 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
           # The nimvm branch only exists for VM compilation, its declarations
           # must not be visible to code compiled for both targets. The else
           # branch (if any) keeps sharing the enclosing scope like a regular
-          # `when` statement does.
-          openScope(c)
+          # `when` statement does. At module level the branch keeps sharing
+          # the module scope: libraries declare (exported) `{.compileTime.}`
+          # state there for their macros, see nimterop's `gStateCT`.
+          let scoped = not isTopLevel(c)
+          if scoped: openScope(c)
           it[1] = semNimvmBranch(c, it[1], flags)
-          closeScope(c)
+          if scoped: closeScope(c)
           typ = commonType(c, typ, it[1].typ)
         result = n # when nimvm is not elimited until codegen
       elif c.inGenericContext > 0:

@@ -106,7 +106,7 @@ when defined(js):
         dest[i] = src[i]
 
   else:
-    proc getRandomValues(p: Uint8Array) {.importjs: "window.crypto.getRandomValues(#)".}
+    proc getRandomValues(p: Uint8Array) {.importjs: "globalThis.crypto.getRandomValues(#)".}
       # The requested length of `p` must not be more than 65536.
 
     proc assign(dest: var openArray[byte], src: Uint8Array, base: int, size: int) =
