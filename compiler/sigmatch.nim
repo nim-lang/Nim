@@ -2181,6 +2181,16 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
         else:
           result = isGeneric
         if result != isNone:
+          # A concrete static integer supplies its value, not merely its
+          # integer type. A range constraint can be checked at match time.
+          if result == isIntConv and f.n == nil and f.base.kind == tyRange and
+              f.base.base.kind == tyInt and a.kind == tyInt and
+              aOrig.n != nil and aOrig.n.kind == nkIntLit and
+              f.base.n != nil and f.base.n.len == 2 and
+              f.base.n[0].kind == nkIntLit and f.base.n[1].kind == nkIntLit and
+              aOrig.n.intVal >= f.base.n[0].intVal and
+              aOrig.n.intVal <= f.base.n[1].intVal:
+            result = isGeneric
           if f.base.kind notin {tyNone, tyGenericParam} and
               aOrig.kind == tyStatic and aOrig.n != nil and aOrig.n.typ != nil and
               aOrig.n.typ.isEmptyContainer:
