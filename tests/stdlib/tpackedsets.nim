@@ -4,6 +4,7 @@ discard """
 
 import std/packedsets
 import std/sets
+import std/random
 
 import sequtils
 import algorithm
@@ -263,3 +264,154 @@ block legacyMainModuleTests:
 
   var intDistinct = initPackedSet[Id]()
   genericTests(Id, intDistinct)
+
+
+block packedSetModel:
+  # helpers shared by the blocks below, a HashSet is the model of a PackedSet
+  proc same(p: PackedSet[int], h: HashSet[int]): bool =
+    var got: seq[int]
+    for x in p.items: got.add x
+    got.sort
+    var want: seq[int]
+    for x in h: want.add x
+    want.sort
+    got == want
+
+  proc mk(keys: openArray[int]): (PackedSet[int], HashSet[int]) =
+    var p = initPackedSet[int]()
+    var h = initHashSet[int]()
+    for k in keys:
+      p.incl k
+      h.incl k
+    (p, h)
+
+  block isNilTracksEmptiness:
+    doAssert initPackedSet[int]().isNil
+    var a = initPackedSet[int]()
+    a.incl 2
+    doAssert not a.isNil
+    a.excl 2
+    doAssert a.isNil
+    for i in 0 .. 100: a.incl i
+    doAssert not a.isNil
+    a.clear
+    doAssert a.isNil
+    doAssert a.len == 0
+    a.incl 1000000
+    doAssert a.len == 1
+    doAssert 1000000 in a
+    doAssert 5 notin a
+    var b = initPackedSet[int]()
+    for i in 0 .. 10: b.incl i
+    b.clear
+    doAssert b.isNil
+    doAssert b.len == 0
+
+  block sizesAroundTheRepresentationChange:
+    for n in [0, 1, 2, 34, 36, 300]:
+      for stride in [1, 512, 100003]:
+        for start in [0, -3000000]:
+          var keys: seq[int]
+          for i in 0 ..< n: keys.add start + i * stride
+          let (p, h) = mk(keys)
+          doAssert p.len == n
+          doAssert same(p, h)
+          for k in keys:
+            doAssert k in p
+            doAssert (k + 1 in p) == (k + 1 in h)
+          # a copy is independent of the original
+          var c = p
+          c.incl start - 999999
+          doAssert start - 999999 notin p
+          doAssert p.len == n
+          doAssert c.len == n + 1
+          doAssert same(p, h)
+          let c2 = p
+          doAssert c2 == p
+          doAssert same(c2, h)
+          doAssert c2.len == n
+          # removing every key leaves an empty set
+          var q = p
+          for k in keys: q.excl k
+          doAssert q.len == 0
+          for x in q.items: doAssert false, "an emptied set must not yield items"
+
+  block randomOperationsAgainstHashSet:
+    var rng = initRand(2024)
+    for round in 0 ..< 60:
+      var p = initPackedSet[int]()
+      var h = initHashSet[int]()
+      let span = [40, 100, 1000, 100000, 10000000][round mod 5]
+      for s in 0 ..< rng.rand(10 .. 400):
+        let k = rng.rand(-span .. span)
+        case rng.rand(0 .. 4)
+        of 0, 1:
+          p.incl k
+          h.incl k
+        of 2:
+          p.excl k
+          h.excl k
+        of 3:
+          doAssert p.containsOrIncl(k) == (k in h)
+          h.incl k
+        else:
+          doAssert p.missingOrExcl(k) == (k notin h)
+          h.excl k
+        doAssert (k in p) == (k in h)
+      doAssert same(p, h)
+      doAssert p.len == h.len
+      doAssert p.card == h.len
+
+  block setAlgebraAgainstHashSet:
+    var rng = initRand(2024)
+    for round in 0 ..< 80:
+      let span = [20, 60, 200, 5000][round mod 4]
+      var ka, kb: seq[int]
+      for i in 0 ..< rng.rand(0 .. 80): ka.add rng.rand(0 .. span)
+      for i in 0 ..< rng.rand(0 .. 80): kb.add rng.rand(0 .. span)
+      let (a, ha) = mk(ka)
+      let (b, hb) = mk(kb)
+      doAssert same(a + b, ha + hb)
+      doAssert same(union(a, b), ha + hb)
+      doAssert same(a * b, ha * hb)
+      doAssert same(a - b, ha - hb)
+      doAssert same(symmetricDifference(a, b), ha -+- hb)
+      doAssert disjoint(a, b) == ((ha * hb).len == 0)
+      doAssert (a <= b) == (ha <= hb)
+      doAssert (a < b) == (ha < hb)
+      doAssert (a == b) == (ha == hb)
+      doAssert (b <= a) == (hb <= ha)
+      doAssert (b < a) == (hb < ha)
+      var c = a
+      c.incl b
+      doAssert same(c, ha + hb)
+      var d = a
+      d.excl b
+      doAssert same(d, ha - hb)
+
+  block setsOfDifferentRepresentationCompareEqual:
+    var big = initPackedSet[int]()
+    for i in 0 .. 99: big.incl i
+    for i in 3 .. 99: big.excl i
+    let small = [0, 1, 2].toPackedSet
+    doAssert big == small
+    doAssert small == big
+    doAssert big.len == 3
+    doAssert not (big < small)
+    doAssert not (small < big)
+    doAssert small < [0, 1, 2, 3].toPackedSet
+
+  block emptySetStringification:
+    doAssert $(initPackedSet[int]()) == "{}"
+
+  block keysThatCollideInTheHashTable:
+    # trunk indexes (key shr 9) that are all even, so every first probe lands on an even slot
+    var s = initPackedSet[int]()
+    for t in 0 ..< 400: s.incl (2 * t) * 512
+    for t in 0 ..< 400: doAssert (2 * t) * 512 in s
+    doAssert s.len == 400
+    for t in 0 ..< 50: s.incl (2 * t + 1) * 512
+    for t in 0 ..< 400: doAssert (2 * t) * 512 in s
+    for t in 0 ..< 50: doAssert (2 * t + 1) * 512 in s
+    doAssert s.len == 450
+    doAssert 7 * 512 + 3 notin s
