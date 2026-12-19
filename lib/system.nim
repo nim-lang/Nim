@@ -1389,6 +1389,17 @@ proc `/`*(x, y: int): float {.inline, noSideEffect.} =
   ## * `mod <system.html#mod,int,int>`_
   result = toFloat(x) / toFloat(y)
 
+proc `/`*(x, y: int64): float {.inline, noSideEffect.} =
+  ## Division of 64-bit integers that results in a float.
+  ##
+  ## `int` is as wide as the target's pointer, so on targets where it is
+  ## narrower than 64 bits (e.g. the JS backend) an `int64` cannot be
+  ## implicitly converted to the `int` overload above.
+  ##   ```nim
+  ##   echo 7'i64 / 5'i64 # => 1.4
+  ##   ```
+  result = toBiggestFloat(x) / toBiggestFloat(y)
+
 {.push stackTrace: off.}
 
 when defined(js):
