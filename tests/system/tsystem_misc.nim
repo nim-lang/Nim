@@ -225,3 +225,42 @@ block: # bug #23894
   let s = v + 1 # 9223372036854775808
   let m = succ v
   doAssert s == m
+
+block: # bug #24103
+
+  # bug #24103: the destructor of an object was not run when it was reassigned
+  # after a try/except, so every iteration leaked 10 MB of shared memory.
+  type MyObj = object
+    data: pointer
+    size: int
+
+  proc initMyObj(size: int): MyObj =
+    doAssert size > 0
+    result.data = allocShared0(size)
+    result.size = size
+    zeroMem(result.data, size) # touch every page
+
+  proc `=destroy`(x: MyObj) =
+    if not x.data.isNil:
+      deallocShared(x.data)
+
+  proc `=wasMoved`(x: var MyObj) =
+    x.data = nil
+    x.size = 0
+
+  proc `=copy`(x: var MyObj, y: MyObj) {.error.}
+
+  proc main() =
+    let baseline = getOccupiedMem()
+    for _ in 0..<5:
+      var obj: MyObj
+      try:
+        obj = initMyObj(10_000_000)
+      except CatchableError:
+        doAssert false
+      obj = MyObj()
+      # a leak would add 10 MB per iteration; a correct run adds nothing
+      doAssert getOccupiedMem() - baseline < 1_000_000
+
+  main()
+  doAssert getOccupiedMem() < 1_000_000
