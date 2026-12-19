@@ -320,6 +320,7 @@ include jstypes
 
 proc gen(p: PProc, n: PNode, r: var TCompRes)
 proc genStmt(p: PProc, n: PNode)
+proc createVar(p: PProc, typ: PType, indirect: bool): Rope
 proc genProc(oldProc: PProc, prc: PSym): Rope
 proc genConstant(p: PProc, c: PSym)
 
@@ -1130,6 +1131,11 @@ proc genCaseJS(p: PProc, n: PNode, r: var TCompRes) =
     lineF(p, "}$n", [])
 
 proc genBlock(p: PProc, n: PNode, r: var TCompRes) =
+  if not isEmptyType(n.typ):
+    # a `break` out of the block leaves the temporary at its default value
+    r.kind = resVal
+    r.res = getTemp(p)
+    lineF(p, "$1 = $2;$n", [r.res, createVar(p, n.typ, false)])
   inc(p.unique)
   let idx = p.blocks.len
   if n[0].kind != nkEmpty:
@@ -1143,7 +1149,12 @@ proc genBlock(p: PProc, n: PNode, r: var TCompRes) =
   lineF(p, "Label$1: {$n", [labl.rope])
   setLen(p.blocks, idx + 1)
   p.blocks[idx].id = - p.unique # negative because it isn't used yet
-  gen(p, n[1], r)
+  # the whole body, including its trailing expression, is evaluated inside
+  # the label scope so that a `break` skips all of it (#22239); a value is
+  # moved into a temporary there, like genIf does
+  var body = default(TCompRes)
+  gen(p, n[1], body)
+  moveInto(p, body, r)
   setLen(p.blocks, idx)
   lineF(p, "};$n", [labl.rope])
 
@@ -1983,7 +1994,6 @@ proc putToSeq(s: string, indirect: bool): Rope =
   result = rope(s)
   if indirect: result = "[$1]" % [result]
 
-proc createVar(p: PProc, typ: PType, indirect: bool): Rope
 proc createRecordVarAux(p: PProc, rec: PNode, excludedFieldIDs: IntSet, output: var Rope) =
   case rec.kind
   of nkRecList:
