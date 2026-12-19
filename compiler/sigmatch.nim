@@ -13,7 +13,7 @@
 import
   ast, astalgo, semdata, types, msgs, renderer, lookups, semtypinst,
   magicsys, idents, lexer, options, parampatterns, trees,
-  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable
+  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable, semfold
 
 import std/[intsets, strutils, tables]
 
@@ -1023,6 +1023,52 @@ proc tryResolvingStaticExpr(c: var TCandidate, n: PNode,
     return nil
   result = c.c.semExpr(c.c, instantiated)
 
+proc boundStaticInt(c: var TCandidate, n: PNode): PNode =
+  result = nil
+  if n.kind == nkIntLit:
+    return n
+  if n.kind == nkSym and n.typ != nil and n.typ.kind == tyStatic and
+      n.typ.elementType.kind == tyInt:
+    let bound = lookup(c.bindings, n.typ)
+    if bound != nil and bound.n != nil and bound.n.kind == nkIntLit:
+      return bound.n
+    if n.typ.n != nil and n.typ.n.kind == nkIntLit:
+      return n.typ.n
+
+proc foldBoundStaticInt(c: var TCandidate, n: PNode): tuple[complete: bool, value: PNode] =
+  # Check a fully determined integer expression without choosing an inverse.
+  result = (false, nil)
+  let literal = boundStaticInt(c, n)
+  if literal != nil:
+    return (true, literal)
+  if n.kind notin nkCallKinds or n.len < 2 or n[0].kind != nkSym or
+      n.typ == nil:
+    return
+  let typ = n.typ.skipTypes({tyStatic})
+  if typ.kind != tyInt:
+    return
+  let magic = n[0].sym.magic
+  case magic
+  of mAddI, mSubI, mMulI, mDivI, mShlI, mShrI, mAshrI, mSucc, mPred:
+    if n.len != 3: return
+  of mUnaryMinusI, mUnaryPlusI:
+    if n.len != 2: return
+  else:
+    return
+  let a = foldBoundStaticInt(c, n[1])
+  if not a.complete: return
+  var b: tuple[complete: bool, value: PNode] = (true, nil)
+  if n.len == 3:
+    b = foldBoundStaticInt(c, n[2])
+    if not b.complete: return
+  result.complete = true
+  if a.value == nil or (n.len == 3 and b.value == nil):
+    return
+  let call = copyNode(n)
+  call.typ = typ
+  discard getSize(c.c.config, typ)
+  result.value = evalOp(magic, call, a.value, b.value, nil, c.c.idgen, c.c.graph)
+
 proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   # This is a simple integer arithimetic equation solver,
   # capable of deriving the value of a static parameter in
@@ -1042,6 +1088,11 @@ proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   #   inferred. The result will be bound to the original static type
   #   in the TCandidate.
   #
+  let known = foldBoundStaticInt(c, lhs)
+  if known.complete:
+    return known.value != nil and known.value.kind == nkIntLit and
+        known.value.intVal == rhs
+
   if lhs.kind in nkCallKinds and lhs[0].kind == nkSym:
     case lhs[0].sym.magic
     of mAddI, mAddU, mInc, mSucc:
