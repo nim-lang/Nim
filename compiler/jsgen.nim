@@ -918,23 +918,30 @@ proc genTry(p: PProc, n: PNode, r: var TCompRes) =
   #
   #  ++excHandler;
   #  var tmpFramePtr = framePtr;
+  #  Temporary1 = lastJSError; Temporary2 = false;  // getTemp: one pair per try, a proc's trys share its scope
   #  try {
   #    stmts;
   #    --excHandler;
   #  } catch (EXCEPTION) {
-  #    var prevJSError = lastJSError; lastJSError = EXCEPTION;
+  #    lastJSError = EXCEPTION;
+  #    Temporary2 = true;
   #    framePtr = tmpFramePtr;
   #    --excHandler;
-  #    if (e.typ && e.typ == NTI433 || e.typ == NTI2321) {
-  #      stmts;
-  #    } else if (e.typ && e.typ == NTI32342) {
-  #      stmts;
-  #    } else {
-  #      stmts;
+  #    try {
+  #      if (e.typ && e.typ == NTI433 || e.typ == NTI2321) {
+  #        stmts;
+  #      } else if (e.typ && e.typ == NTI32342) {
+  #        stmts;
+  #      } else {
+  #        stmts;
+  #      }
+  #    } catch (EXCEPTION) {
+  #      Temporary2 = false;  // an exception leaves the except branch: it stays current
+  #      throw EXCEPTION;
   #    }
-  #    lastJSError = prevJSError;
   #  } finally {
   #    framePtr = tmpFramePtr;
+  #    if (Temporary2) lastJSError = Temporary1;  // every other way out of an except branch
   #    stmts;
   #  }
   genLineDir(p, n)
@@ -944,8 +951,12 @@ proc genTry(p: PProc, n: PNode, r: var TCompRes) =
   inc(p.unique)
   var i = 1
   var catchBranchesExist = n.len > 1 and n[i].kind == nkExceptBranch
+  var prevJSError, restoreJSError: Rope = ""
   if catchBranchesExist:
+    prevJSError = getTemp(p)
+    restoreJSError = getTemp(p)
     p.body.add("++excHandler;\L")
+    lineF(p, "$1 = lastJSError; $2 = false;$n", [prevJSError, restoreJSError])
   var tmpFramePtr = rope"F"
   lineF(p, "try {$n", [])
   var a: TCompRes = default(TCompRes)
@@ -953,10 +964,11 @@ proc genTry(p: PProc, n: PNode, r: var TCompRes) =
   moveInto(p, a, r)
   var generalCatchBranchExists = false
   if catchBranchesExist:
-    p.body.addf("--excHandler;$n} catch (EXCEPTION) {$n var prevJSError = lastJSError;$n" &
-        " lastJSError = EXCEPTION;$n --excHandler;$n", [])
+    p.body.addf("--excHandler;$n} catch (EXCEPTION) {$n" &
+        " lastJSError = EXCEPTION;$n $1 = true;$n --excHandler;$n", [restoreJSError])
     if hasFrameInfo(p):
       line(p, "framePtr = $1;$n" % [tmpFramePtr])
+    lineF(p, "try {$n", [])
   while i < n.len and n[i].kind == nkExceptBranch:
     if n[i].len == 1:
       # general except section:
@@ -1015,10 +1027,15 @@ proc genTry(p: PProc, n: PNode, r: var TCompRes) =
       line(p, "else {\L")
       line(p, "\treraiseException();\L")
       line(p, "}\L")
-    lineF(p, "lastJSError = prevJSError;$n")
+    # an exception that leaves the except branch (raise, reraise, a call) stays the current one
+    lineF(p, "} catch (EXCEPTION) {$n $1 = false;$n throw EXCEPTION;$n}$n", [restoreJSError])
   line(p, "} finally {\L")
   if hasFrameInfo(p):
     line(p, "framePtr = $1;$n" % [tmpFramePtr])
+  if catchBranchesExist:
+    # every other way out of an except branch (its end, return, break, continue) restores the
+    # exception that was current before the try, as the C backends do (blockLeaveActions)
+    lineF(p, "if ($1) lastJSError = $2;$n", [restoreJSError, prevJSError])
   if i < n.len and n[i].kind == nkFinally:
     genStmt(p, n[i][0])
   line(p, "}\L")

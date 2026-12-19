@@ -153,9 +153,21 @@ when not gotoBasedExceptions:
   proc popSafePoint {.compilerRtl, inl.} =
     excHandler = excHandler.prev
 
+proc unlinkCurrentException(e: ref Exception) {.noinline.} =
+  # An exception raised again while it is on the chain moves to the top;
+  # linking it above the current one where it is would make the chain a cycle.
+  var it {.cursor.} = currException
+  while it != nil:
+    if it.up == e:
+      it.up = e.up
+      break
+    it = it.up
+
 proc pushCurrentException(e: sink(ref Exception)) {.compilerRtl, inl.} =
-  e.up = currException
-  currException = e
+  if e != currException:
+    if currException != nil: unlinkCurrentException(e)
+    e.up = currException
+    currException = e
   #showErrorMessage2 "A"
 
 proc popCurrentException {.compilerRtl, inl.} =
