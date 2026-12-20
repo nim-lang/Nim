@@ -362,25 +362,48 @@ proc semDynamicBindSym(c: PContext, n: PNode): PNode =
   # cannot use this
   # vm.config.features.incl dynamicBindSym
 
-  proc bindSymWrapper(a: VmArgs) =
-    # capture PContext and currentScope
-    # param description:
-    #   0. ident, a string literal / computed string / or ident node
-    #   1. bindSym rule
-    #   2. info node
-    a.setResult opBindSym(c, scope, a.getNode(0), a.getInt(1).int, a.getNode(2))
-
-  let
-    # although we use VM callback here, it is not
-    # executed like 'normal' VM callback
-    idx = vm.registerCallback("bindSymImpl", bindSymWrapper)
-    # dummy node to carry idx information to VM
-    idxNode = newIntTypeNode(idx, c.graph.getSysType(TLineInfo(), tyInt))
+  # The lookup runs in the scope of the call. Only this process has it, but
+  # the AST of a routine also reaches the processes that load the module from
+  # NIF: it identifies the call by its module and its number in the module.
+  # A process that has no lookup for it uses the top-level scope of the module
+  # (`loadedBindSymScope`).
+  let sites = addr vm.bindSymSites.mgetOrPut(c.module.position, @[])
+  let site = sites[].len
+  sites[].add proc (name: PNode; rule: int; info: PNode): PNode =
+    opBindSym(c, scope, name, rule, info)
 
   result = copyNode(n)
   for x in n: result.add x
   result.add n # info node
-  result.add idxNode
+  result.add newTree(nkPar, newSymNode(c.module, n.info),
+                     newIntTypeNode(site, c.graph.getSysType(n.info, tyInt)))
+
+when not defined(nimKochBootstrap):
+  proc loadedBindSymScope*(graph: ModuleGraph; module: PSym): BindSymLookup =
+    ## A dynamic `bindSym` of a routine that this process loaded from NIF: the
+    ## scope of the call was not saved. Look up in the top-level scope of its
+    ## module instead: the module's own top-level symbols, then the symbols of
+    ## the modules it imports. Rebuilt from the NIF, the imports have no
+    ## `except` or `from` filters.
+    let c = newContext(graph, module)
+    c.moduleScope = openScope(c)
+    c.moduleScope.addSym(module)
+    c.topLevelScope = openScope(c)
+    for s in nifTopLevelSyms(graph, module):
+      strTableAdd(c.topLevelScope.symbols, s)
+    var imports = nifModuleImports(graph, module)
+    imports.add graph.systemModule
+    var seen = initIntSet()
+    seen.incl module.position
+    for m in imports:
+      # not `importAllSymbols`: this context must not record converters
+      if not seen.containsOrIncl(m.position):
+        c.imports.add ImportedModule(m: m, mode: importAll)
+    result = proc (name: PNode; rule: int; info: PNode): PNode =
+      # the types the lookup creates (of a symchoice) belong to the module
+      # that runs the macro
+      c.idgen = PCtx(graph.vm).idgen
+      opBindSym(c, c.topLevelScope, name, rule, info)
 
 proc semShallowCopy(c: PContext, n: PNode, flags: TExprFlags): PNode
 

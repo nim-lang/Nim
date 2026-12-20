@@ -795,6 +795,8 @@ proc importPipelineModule(graph: ModuleGraph; s: PSym, fileIdx: FileIndex): PSym
 proc connectPipelineCallbacks*(graph: ModuleGraph) =
   graph.includeFileCallback = modules.includeModule
   graph.importModuleCallback = importPipelineModule
+  when not defined(nimKochBootstrap):
+    graph.loadedBindSymCallback = loadedBindSymScope
 
 proc compilePipelineSystemModule*(graph: ModuleGraph) =
   if graph.systemModule == nil:

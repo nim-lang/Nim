@@ -4203,6 +4203,19 @@ proc loadImport(c: var DecodeContext; cur: var Cursor; deps: var seq[ModuleSuffi
     else:
       raiseAssert "expected StrLit but got " & $cur.kind
 
+proc moduleImports*(c: var DecodeContext; suffix: string): seq[ModuleSuffix] =
+  ## The modules that the module `suffix` imports: its `(import)` records,
+  ## which precede the `(implementation)` marker.
+  result = @[]
+  let module = moduleId(c, suffix)
+  var cur = beginRead(c.mods[module].buf)
+  if cur.kind == TagLit and tagIs(cur, toNifTag(nkStmtList)):
+    cur.peekInto:
+      while cur.hasMore:
+        if cur.kind == TagLit and tagIs(cur, "implementation"): break
+        elif cur.kind == TagLit and tagIs(cur, "import"): loadImport(c, cur, result)
+        else: skip cur
+
 proc loadInclude(c: var DecodeContext; cur: var Cursor; includes: var seq[string]) =
   ## Reads an `(include . . "path"...)` entry written by `trInclude`. The paths
   ## are resolved full paths (see semstmts.evalInclude under cmdM/optCompress).

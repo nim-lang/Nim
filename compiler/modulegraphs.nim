@@ -58,6 +58,9 @@ type
     Docgen2JsonPass
     Docgen2Pass
 
+  BindSymLookup* = proc (name: PNode; rule: int; info: PNode): PNode {.closure.}
+    ## a dynamic `bindSym`: the lookup of `name` in one scope
+
   ModuleGraph* {.acyclic.} = ref object
     ifaces*: seq[Iface]  ## indexed by int32 fileIdx
 
@@ -176,6 +179,10 @@ type
     symBodyHashes*: Table[int, SigHash] # symId to digest mapping
     importModuleCallback*: proc (graph: ModuleGraph; m: PSym, fileIdx: FileIndex): PSym {.nimcall.}
     includeFileCallback*: proc (graph: ModuleGraph; m: PSym, fileIdx: FileIndex): PNode {.nimcall.}
+    loadedBindSymCallback*: proc (graph: ModuleGraph; module: PSym): BindSymLookup {.nimcall.}
+      ## a dynamic `bindSym` of a routine of `module` that this process did
+      ## not sem check, because it loaded the routine from NIF: the lookup in
+      ## the top-level scope of `module`, which only the NIF can rebuild
     cacheSeqs*: Table[string, PNode] # state that is shared to support the 'macrocache' API; IC: implemented
     cacheCounters*: Table[string, BiggestInt] # IC: implemented
     cacheTables*: Table[string, BTree[string, PNode]] # IC: implemented
@@ -1481,6 +1488,33 @@ when not defined(nimKochBootstrap):
       # transitive deps (`pendingNifInit`). AFTER loadTransitiveHooks so the drain
       # applies deps before the dependent (macro-cache order).
       g.pendingNifInit.add (m, result.topLevel)
+
+  proc nifModuleSym(g: ModuleGraph; fileIdx: FileIndex): PSym =
+    ## The symbol of the NIF module `fileIdx`, with its interface tables. A
+    ## module this process did not import is not registered (as a re-exported
+    ## one), so loading it here has none of the effects of an import.
+    if fileIdx.int < g.ifaces.len and g.ifaces[fileIdx.int].module != nil:
+      result = g.ifaces[fileIdx.int].module
+    else:
+      result = materializeReexportedModule(g,
+        splitFile(toFullPath(g.config, fileIdx)).name,
+        cachedModuleSuffix(g.config, fileIdx))
+
+  iterator nifTopLevelSyms*(g: ModuleGraph; module: PSym): PSym =
+    ## The top-level symbols of the NIF module `module`, private ones included.
+    let pos = nifModuleSym(g, FileIndex module.position).position
+    prepareInterface(g, pos, hidden = true)
+    for s in g.ifaces[pos].interfHidden.data:
+      if s != nil: yield s
+
+  proc nifModuleImports*(g: ModuleGraph; module: PSym): seq[PSym] =
+    ## The modules that the NIF module `module` imports. Not `system`, which
+    ## is imported without an `import` statement.
+    result = @[]
+    for suffix in moduleImports(ast.program,
+                                cachedModuleSuffix(g.config, FileIndex module.position)):
+      var isKnownFile = false
+      result.add nifModuleSym(g, g.config.registerNifSuffix(string suffix, isKnownFile))
 
   proc isModuleFile(g: ModuleGraph; fileIdx: FileIndex): bool =
     let i = fileIdx.int32
