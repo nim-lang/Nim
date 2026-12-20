@@ -3551,15 +3551,14 @@ proc genMagic(c: PCtx; n: PNode; dest: var TDest; flags: TGenFlags = {}, m: TMag
   of mSizeOf, mAlignOf, mOffsetOf:
     # sem folds these unless the type's C layout is unknown; the VM's own
     # layout must not leak. sem keeps a 'sizeof' or 'alignof' whose operand
-    # declares a name (#19287); the layout of its type is known:
+    # declares a name (#19287); the layout of its type is known and the operand
+    # runs like any expression:
     let arg = n[1].typ.skipTypes({tyTypeDesc})
     if m != mOffsetOf and declaresNames(n[1]):
       computeSizeAlign(c.config, arg)
       let value = if m == mSizeOf: arg.size else: arg.align
       if value >= 0:
-        var decls: seq[PNode] = @[]
-        operandDeclarations(n[1], decls)
-        for d in decls: genVarSection(c, d)
+        c.gen(n[1])
         let lit = newIntNode(nkIntLit, value)
         lit.typ = n.typ
         lit.info = n.info

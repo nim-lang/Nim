@@ -435,9 +435,11 @@ parameter and result types, not just their source-level shape. Use
 - A name declared inside the operand of `sizeof` or `alignof`, like `k` in
   `sizeof((let k = 1; k))`, can be used after the operand. Before, a use that
   needed its value failed in the C compiler or with an internal error. The
-  backend now declares the name with the default value of its type; the
-  initializer does not run. The same holds for a name declared in the left
-  operand of `is` or in a `when` condition.
+  backend now generates the operand like any expression, so the name has the
+  value of its initializer and the initializer runs. A name declared in the
+  left operand of `is` or in a `when` condition is declared with the default
+  value of its type; sem decides these at compile time and the initializer does
+  not run.
 
 ## Tool changes
 

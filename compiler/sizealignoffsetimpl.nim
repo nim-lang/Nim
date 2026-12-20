@@ -493,7 +493,7 @@ const operandScopes = declarativeDefs + nkLambdaKinds + {nkMacroDef, nkTemplateD
 proc declaresNames*(n: PNode): bool =
   ## Returns true if the operand 'n' of 'sizeof' or 'alignof' declares a 'let'
   ## or 'var' that stays visible after the operand, like '(let k = 1; k)'.
-  ## The call is then kept for the backend, see 'operandDeclarations' (#19287).
+  ## The call is then kept for the backend, which runs the operand (#19287).
   result = false
   if n == nil or n.kind in operandScopes: return
   if n.kind in {nkLetSection, nkVarSection}: return true
@@ -502,9 +502,10 @@ proc declaresNames*(n: PNode): bool =
 
 proc operandDeclarations*(n: PNode; decls: var seq[PNode]) =
   ## Adds to 'decls' a 'let'/'var' section for each name that the operand 'n' of
-  ## 'sizeof' or 'alignof' declares. The sections have no type and no value:
-  ## the operand is never evaluated, but its names stay visible after it, so the
-  ## backend declares them with the default value of their type (#19287).
+  ## 'is' or the condition of 'when' declares. The sections have no type and no
+  ## value: sem decides these at compile time and never runs the operand, but
+  ## its names stay visible after it, so the backend declares them with the
+  ## default value of their type (#19287).
   if n == nil or n.kind in operandScopes: return
   case n.kind
   of nkLetSection, nkVarSection:

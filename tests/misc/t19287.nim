@@ -2,19 +2,19 @@ discard """
   matrix: "--mm:refc; --mm:orc"
   targets: "c js"
   output: '''
-sizeof: 0
-alignof: 0
-proc sizeof: 0
-proc alignof: 0
+sizeof: 1
+alignof: 2
+proc sizeof: 5
+proc alignof: 6
 template: 0
-generic: 0
-var: []
+generic: 1
+var: [x]
 var: [abc]
-macro: 0
-shared: 0
-shared: 0
-nested: 0 0
-initializer does not run: 0
+macro: 11
+shared: 12
+shared: 12
+nested: 1 1
+sizeof runs the initializer: 1
 const: 8 8
 is: true 0
 when: 0
@@ -37,11 +37,15 @@ generic when of T: other false
 '''
 """
 
-# Given a name declared inside the operand of sizeof or alignof, the left
-# operand of is or a when condition (#19287),
+# Given a name declared inside the operand of sizeof or alignof (#19287),
+# When the name is used after the operand,
+# Then the backend runs the operand like any expression: the name has the value
+# of its initializer.
+#
+# Given a name declared inside the left operand of is or a when condition,
 # When the name is used after the operand,
 # Then the backend declares it with the default value of its type, and the
-# initializer is not run.
+# initializer is not run: sem decides these at compile time.
 
 var calls = 0
 proc f(): int =
@@ -114,11 +118,12 @@ let sn = sizeof((let kn = (let kn2 = 1; kn2); kn))
 doAssert sn == sizeof(int)
 echo "nested: ", kn, " ", kn2
 
-# the initializer is not run: a declaration only has the default value
+# the operand runs, with its side effects
 block:
+  let before = calls
   let s = sizeof((let kk = f(); kk))
   doAssert s == sizeof(int)
-  echo "initializer does not run: ", calls
+  echo "sizeof runs the initializer: ", calls - before
 
 # compile time contexts still fold the call
 const cs = sizeof((let kc = 1'i64; kc))
@@ -161,11 +166,12 @@ when ((let ki = 1; ki) is int):
 
 # the initializer is not run by 'is' or 'when' either
 block:
+  let before = calls
   let c = (let kk = f(); kk) is int
   when (let kw = 5; kw == 5):
     echo "the value of the name: ", kw
   doAssert c
-  echo "initializer does not run for is and when: ", calls
+  echo "initializer does not run for is and when: ", calls - before
 
 # a condition that depends on the type parameter, decided when the generic is
 # instantiated
