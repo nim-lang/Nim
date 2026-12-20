@@ -465,7 +465,7 @@ type
 
 const
   SOMAXCONN* = 0x7fffffff
-  INVALID_SOCKET* = SocketHandle(not 0'u64)
+  INVALID_SOCKET* = SocketHandle(-1)
   SOL_SOCKET* = 0xffff
   SO_DEBUG* = 0x0001 ## turn on debugging info recording
   SO_ACCEPTCONN* = 0x0002 # socket has had listen()
