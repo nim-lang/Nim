@@ -2262,6 +2262,13 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
   of tyFromExpr:
     # fix the expression, so it contains the already instantiated types
     if f.n == nil or f.n.kind == nkEmpty: return isGeneric
+    if aOrig.kind == tyStatic and a.kind == tyBool and aOrig.n != nil and
+        f.n.getMagic == mNot and f.n.len == 2:
+      # Compare the evaluated Boolean value, not the metadata of its type.
+      let operand = prepareTypesInBody(c.c, c.bindings, f.n[1])
+      if operand.kind == nkIntLit and operand.typ != nil and operand.typ.kind == tyBool:
+        let value = newIntTypeNode(1 - operand.intVal, operand.typ)
+        return if staticValueEquivalent(value, aOrig.n): isGeneric else: isNone
     if c.c.inGenericContext > 0:
       # need to delay until instantiation
       # also prevent infinite recursion below
