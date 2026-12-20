@@ -13,7 +13,7 @@
 import
   ast, astalgo, semdata, types, msgs, renderer, lookups, semtypinst,
   magicsys, idents, lexer, options, parampatterns, trees,
-  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable
+  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable, semfold
 
 import std/[intsets, strutils, tables]
 
@@ -1006,6 +1006,29 @@ proc shouldSkipDistinct(m: TCandidate; rules: PNode, callIdent: PIdent): bool =
     for r in rules:
       if considerQuotedIdent(m.c, r) == callIdent: return false
     return true
+
+proc foldBoundStringExpr(c: TCandidate; n: PNode): PNode =
+  ## Fold only built-in string operations with concrete string operands.
+  if n.typ == nil: return nil
+  let typ = n.typ.skipTypes({tyStatic})
+  if n.kind in {nkStrLit..nkTripleStrLit} and typ.kind == tyString:
+    return n
+  let magic = n.getMagic
+  case magic
+  of mConStrStr:
+    if n.len != 3 or typ.kind != tyString: return nil
+  of mLengthStr:
+    if n.len != 2 or typ.kind != tyInt: return nil
+  else: return nil
+  let left = foldBoundStringExpr(c, n[1])
+  if left == nil or left.kind notin {nkStrLit..nkTripleStrLit}: return nil
+  var right: PNode = nil
+  if magic == mConStrStr:
+    right = foldBoundStringExpr(c, n[2])
+    if right == nil or right.kind notin {nkStrLit..nkTripleStrLit}: return nil
+  let call = copyNode(n)
+  call.typ = typ
+  result = evalOp(magic, call, left, right, nil, c.c.idgen, c.c.graph)
 
 proc tryResolvingStaticExpr(c: var TCandidate, n: PNode,
                             allowUnresolved = false,
@@ -2162,6 +2185,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           result = typeRel(c, f.base, a, flags)
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
+            if r == nil and f.n.getMagic in {mConStrStr, mLengthStr}:
+              r = foldBoundStringExpr(c, prepareTypesInBody(c.c, c.bindings, f.n))
             if r == nil: r = f.n
             if not staticValueEquivalent(r, aOrig.n) and
                 not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
