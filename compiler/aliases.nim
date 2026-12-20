@@ -53,7 +53,7 @@ proc isInertValue*(n: PNode): bool =
   else:
     result = n.isCompileTimeOnlyNode
 
-func sameLocation(a, b: PNode): bool =
+func sameLocation*(a, b: PNode): bool =
   template sameConstIndex(a, b: PNode): bool =
     a.kind in nkLiterals and b.kind in nkLiterals and a.intVal == b.intVal
   var a = a
