@@ -3018,6 +3018,9 @@ proc tryCreateTypeStub(c: var DecodeContext; name: string): PType =
     if not hasTypeOffset(c, modFi, name):
       return nil
     result = PType(itemId: id, bindingId: id, kind: TTypeKind(k), state: Partial)
+    # Keep the loaded name. When two types hash to the same name, the writer
+    # names the second by its counter; recomputing here would hash it again.
+    if not isBk: canonTypeIds[id] = itemVal
     # `loadType` re-resolves the buffer via `typeCursor`, so the cached entry is a
     # don't-care for types — store the primary one if any (else a 0-offset stub).
     c.types[name] = (result, c.mods[modFi].indexEntry(name))
