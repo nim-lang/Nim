@@ -564,17 +564,9 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   # type that references instantiation-site types — that is the IC parent->child
   # heap leak the write-barrier surfaces.
   result = newType(tyGenericInst, cl.c.idgen, cl.c.module, son = header.genericHead)
-  # `header` still has the arguments of the first pass: one that is not
-  # replaced yet (`seq[K]`) gave it `tfHasMeta` (whether it did depends on the
-  # argument's position and on where `header` was copied from `t`). That
-  # describes the invocation, not the instance. The instance gets the flags of
-  # its final arguments and of its body below, and it must not start with
-  # `header`'s: it is cached before its body is instantiated, and a body that
-  # refers back to it (`A[T]` with a field of type `B[T]` and `B[T]` with a
-  # field of type `A[T]`) would copy that `tfHasMeta` into the finished
-  # `B[...]` instance, and through it back into this one. A concrete instance
-  # that is a meta type "has no type" as a call's return type, and outer
-  # generic matching treats a concrete proc value of it as a meta type.
+  # `header` can have `tfHasMeta` from an argument not replaced yet (`seq[K]`).
+  # The instance is cached before its body is instantiated, and a type in the
+  # body that refers back to it would keep that flag (#27004).
   result.flags = header.flags - tfInstClearedFlags
   # be careful not to propagate unnecessary flags here (don't use rawAddSon)
   # ugh need another pass for deeply recursive generic types (e.g. PActor)
