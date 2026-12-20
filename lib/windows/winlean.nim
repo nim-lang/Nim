@@ -382,7 +382,7 @@ const
 proc wsaGetLastError*(): cint {.importc: "WSAGetLastError", dynlib: ws2dll, sideEffect.}
 
 type
-  SocketHandle* = distinct uint
+  SocketHandle* = distinct int
 
 type
   WSAData* {.importc: "WSADATA", header: "winsock2.h".} = object
