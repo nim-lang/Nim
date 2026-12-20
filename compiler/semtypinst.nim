@@ -558,20 +558,24 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
       return
   elif header == t:
     header = instCopyType(cl, t)
-  else:
-    # Only the Sealed copy above separates `header` from `t`. For a mutable
-    # `t` the arguments' flags are propagated into `t` and the clearing
-    # `instCopyType` above follows; do the same clearing here. Otherwise a
-    # concrete instance keeps `tfHasMeta` from its arguments, and outer generic
-    # matching then treats an already concrete proc value as a meta type.
-    header.excl tfInstClearedFlags
 
   # The instantiating module owns the instance (and announces it as an offer):
   # the generic body's module (`t.genericHead.owner`) has no business owning a
   # type that references instantiation-site types — that is the IC parent->child
   # heap leak the write-barrier surfaces.
   result = newType(tyGenericInst, cl.c.idgen, cl.c.module, son = header.genericHead)
-  result.flags = header.flags
+  # `header` still has the arguments of the first pass: one that is not
+  # replaced yet (`seq[K]`) gave it `tfHasMeta` (whether it did depends on the
+  # argument's position and on where `header` was copied from `t`). That
+  # describes the invocation, not the instance. The instance gets the flags of
+  # its final arguments and of its body below, and it must not start with
+  # `header`'s: it is cached before its body is instantiated, and a body that
+  # refers back to it (`A[T]` with a field of type `B[T]` and `B[T]` with a
+  # field of type `A[T]`) would copy that `tfHasMeta` into the finished
+  # `B[...]` instance, and through it back into this one. A concrete instance
+  # that is a meta type "has no type" as a call's return type, and outer
+  # generic matching treats a concrete proc value of it as a meta type.
+  result.flags = header.flags - tfInstClearedFlags
   # be careful not to propagate unnecessary flags here (don't use rawAddSon)
   # ugh need another pass for deeply recursive generic types (e.g. PActor)
   # we need to add the candidate here, before it's fully instantiated for
