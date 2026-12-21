@@ -1229,6 +1229,12 @@ proc getBody*(g: ModuleGraph; s: PSym): PNode {.inline.} =
     forceLazyBodyHook(result)
   assert result != nil
 
+proc nifModuleSuffix*(g: ModuleGraph; m: PSym): string =
+  ## How a NIF names the module `m` (`nifModuleBySuffix` reverses it). A module
+  ## symbol in a NIF loads with the position of the module that refers to it,
+  ## so a record that names another module uses this.
+  cachedModuleSuffix(g.config, FileIndex m.position)
+
 when not defined(nimKochBootstrap):
   proc registerLoadedHooks*(g: ModuleGraph; logOps: seq[LogEntry]) =
     let mainSuffix = getMainModuleSuffix(ast.program)
@@ -1502,7 +1508,8 @@ when not defined(nimKochBootstrap):
         cachedModuleSuffix(g.config, fileIdx))
 
   proc nifModuleBySuffix*(g: ModuleGraph; suffix: string): PSym =
-    ## The symbol of the NIF module `suffix`, with its interface tables.
+    ## The symbol of the NIF module `suffix` (see `nifModuleSuffix`), with its
+    ## interface tables.
     var isKnownFile = false
     result = nifModuleSym(g, g.config.registerNifSuffix(suffix, isKnownFile))
 

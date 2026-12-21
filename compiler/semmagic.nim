@@ -416,7 +416,7 @@ proc bindSymScopeRecord*(c: PContext): PNode =
         if inNames and not seen.containsOrIncl(s.name.id):
           names.add newStrNode(nkStrLit, s.name.s)
     imports.add newTree(nkBracket,
-      newStrNode(nkStrLit, cachedModuleSuffix(c.config, FileIndex im.m.position)),
+      newStrNode(nkStrLit, nifModuleSuffix(c.graph, im.m)),
       newIntNode(nkIntLit, ord(optImportHidden in im.m.options)),
       newIntNode(nkIntLit, ord(im.mode)), syms, names)
   result.add imports
