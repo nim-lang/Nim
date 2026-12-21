@@ -711,9 +711,10 @@ proc bindSymLookup(c: PCtx; module: PSym; info: TLineInfo): BindSymLookup =
   result = c.bindSymModules.getOrDefault(module.position)
   if result == nil:
     # not sem checked by this process: the module was loaded from NIF
-    if c.graph.loadedBindSymCallback == nil:
+    if c.graph.loadedBindSymCallback != nil:
+      result = c.graph.loadedBindSymCallback(c.graph, module)
+    if result == nil:
       globalError(c.config, info, "dynamic 'bindSym': no scope for module " & module.name.s)
-    result = c.graph.loadedBindSymCallback(c.graph, module)
     c.bindSymModules[module.position] = result
 
 proc newFrame(c: PCtx; prc: PSym; slots: int; comesFrom: int; next: PStackFrame): PStackFrame =

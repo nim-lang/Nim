@@ -183,7 +183,7 @@ type
     loadedBindSymCallback*: proc (graph: ModuleGraph; module: PSym): BindSymLookup {.nimcall.}
       ## the dynamic `bindSym` calls of a `module` that this process did not
       ## sem check, because it loaded the module's routines from NIF: their
-      ## scopes are rebuilt from the module's NIF
+      ## scopes are rebuilt from the module's NIF. Nil if it has none.
     cacheSeqs*: Table[string, PNode] # state that is shared to support the 'macrocache' API; IC: implemented
     cacheCounters*: Table[string, BiggestInt] # IC: implemented
     cacheTables*: Table[string, BTree[string, PNode]] # IC: implemented
@@ -1229,12 +1229,6 @@ proc getBody*(g: ModuleGraph; s: PSym): PNode {.inline.} =
     forceLazyBodyHook(result)
   assert result != nil
 
-proc nifModuleSuffix*(g: ModuleGraph; m: PSym): string =
-  ## How a NIF names the module `m` (`nifModuleBySuffix` reverses it). A module
-  ## symbol in a NIF loads with the position of the module that refers to it,
-  ## so a record that names another module uses this.
-  cachedModuleSuffix(g.config, FileIndex m.position)
-
 when not defined(nimKochBootstrap):
   proc registerLoadedHooks*(g: ModuleGraph; logOps: seq[LogEntry]) =
     let mainSuffix = getMainModuleSuffix(ast.program)
@@ -1335,7 +1329,9 @@ when not defined(nimKochBootstrap):
     ## symbol for it and make its interface tables available for qualified
     ## lookup (`someSym` reads `g.ifaces[position]`) — WITHOUT registering
     ## the module: `Iface.module` stays nil so a later direct import still
-    ## takes the full load path (replayStateChanges etc.).
+    ## takes the full load path (replayStateChanges etc.). Also for a module
+    ## that another module imports, for the lookups of its dynamic `bindSym`
+    ## calls (`nifBindSymScope`): they need the same tables.
     var isKnown = false
     let fIdx = g.config.registerNifSuffix(msuffix, isKnown)
     if fIdx.int >= g.ifaces.len: setLen(g.ifaces, fIdx.int + 1)
@@ -1496,31 +1492,17 @@ when not defined(nimKochBootstrap):
       # applies deps before the dependent (macro-cache order).
       g.pendingNifInit.add (m, result.topLevel)
 
-  proc nifModuleSym(g: ModuleGraph; fileIdx: FileIndex): PSym =
-    ## The symbol of the NIF module `fileIdx`, with its interface tables. A
-    ## module this process did not import is not registered (as a re-exported
-    ## one), so loading it here has none of the effects of an import.
-    if fileIdx.int < g.ifaces.len and g.ifaces[fileIdx.int].module != nil:
-      result = g.ifaces[fileIdx.int].module
-    else:
-      result = materializeReexportedModule(g,
-        splitFile(toFullPath(g.config, fileIdx)).name,
-        cachedModuleSuffix(g.config, fileIdx))
-
-  proc nifModuleBySuffix*(g: ModuleGraph; suffix: string): PSym =
-    ## The symbol of the NIF module `suffix` (see `nifModuleSuffix`), with its
-    ## interface tables.
-    var isKnownFile = false
-    result = nifModuleSym(g, g.config.registerNifSuffix(suffix, isKnownFile))
-
-  proc nifBindSymScope*(g: ModuleGraph; module: PSym): PNode =
-    ## The lookup scope of the dynamic `bindSym` calls of the NIF module
-    ## `module`: its `(bindsymscope)` record (`semmagic.bindSymScopeRecord`).
+  proc nifBindSymScope*(g: ModuleGraph; module: PSym): tuple[imports: seq[PSym]; scopes: PNode] =
+    ## The scopes of the dynamic `bindSym` calls of the NIF module `module`:
+    ## its `(bindsymscope)` record (`semmagic.bindSymScopeRecord`). A module
+    ## that `module` imports and this process does not is materialized, not
+    ## registered, so it has none of the effects of an import.
     if g.config.cmd == cmdM:
       # private to the module, outside its interface cookie
       g.icImplDeps.incl module.position
     result = loadBindSymScope(ast.program,
-                              cachedModuleSuffix(g.config, FileIndex module.position))
+                              cachedModuleSuffix(g.config, FileIndex module.position),
+                              moduleResolver(g))
 
   proc isModuleFile(g: ModuleGraph; fileIdx: FileIndex): bool =
     let i = fileIdx.int32

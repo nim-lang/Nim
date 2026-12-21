@@ -793,6 +793,14 @@ proc importPipelineModule(graph: ModuleGraph; s: PSym, fileIdx: FileIndex): PSym
     if graph.config.belongsToProjectPackage(s) or isDefined(graph.config, "booting"): graph.config.mainPackageNotes
     else: graph.config.foreignPackageNotes
 
+when not defined(nimKochBootstrap):
+  proc loadedBindSymScope(graph: ModuleGraph; module: PSym): BindSymLookup =
+    ## the dynamic `bindSym` calls of a `module` loaded from NIF, in the
+    ## scopes that its NIF records; nil if it has none
+    let record = nifBindSymScope(graph, module)
+    result = if record.scopes != nil: bindSymScopeFromRecord(graph, module, record)
+             else: nil
+
 proc connectPipelineCallbacks*(graph: ModuleGraph) =
   graph.includeFileCallback = modules.includeModule
   graph.importModuleCallback = importPipelineModule

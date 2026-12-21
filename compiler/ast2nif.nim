@@ -1399,10 +1399,11 @@ var modulesrcTag = registerTag("modulesrc")
 var expansionTag = registerTag("expansion")
 var interfaceTag = registerTag("interface")
 var hiddenInterfaceTag = registerTag("hiddeninterface")
-# `(bindsymscope <stmts>)` — the lookup scope of the module's dynamic `bindSym`
-# calls, for the processes that load a routine with such a call (see
-# `semmagic.bindSymScopeRecord`). Written last, after the hooks: the loader
-# stops at `(implementation)` and reads it only on demand (`loadBindSymScope`).
+# `(bindsymscope ("name" "suffix")* <stmts>)` — the scopes of the module's
+# dynamic `bindSym` calls, for the processes that load a routine with such a
+# call (see `semmagic.bindSymScopeRecord`): the modules it imports, then the
+# scopes. Written last, after the hooks: the loader stops at `(implementation)`
+# and reads it only on demand (`loadBindSymScope`).
 var bindSymScopeTag = registerTag("bindsymscope")
 # `(sig <symUse @src>)*` — signature occurrences (parameter names and the symbols
 # in their type expressions). A semchecked routine's params are dropped from the
@@ -2250,7 +2251,7 @@ proc writeNifModule*(config: ConfigRef; thisModule: int32; n: PNode;
                      moduleFlags: int32 = 0;
                      extraExports: seq[ItemId] = @[];
                      publicInterface: seq[PSym] = @[]; hiddenInterface: seq[PSym] = @[];
-                     bindSymScope: PNode = nil) =
+                     bindSymScope: tuple[imports: seq[PSym]; scopes: PNode] = (@[], nil)) =
   var w = Writer(infos: newLineInfoWriter(config), currentModule: thisModule)
   for id in extraExports: w.extraExports.incl id
   w.deps = newIcBuilder(64)
@@ -2419,9 +2420,14 @@ proc writeNifModule*(config: ConfigRef; thisModule: int32; n: PNode;
         if restoresWrittenState(config): w.writtenSyms.add s
         writeSymDef w, dest, s
 
-  if bindSymScope != nil:
+  if bindSymScope.scopes != nil:
     dest.addParLe bindSymScopeTag, NoLineInfo
-    writeNode(w, dest, bindSymScope)
+    for m in bindSymScope.imports:
+      # a module symbol would load with the position of the module that refers
+      # to it, so the module is named as `(reexpmod)` names one
+      dest.addStrLit m.name.s
+      dest.addStrLit cachedModuleSuffix(config, FileIndex m.positionImpl)
+    writeNode(w, dest, bindSymScope.scopes)
     dest.addParRi()
 
   dest.addParRi()
@@ -4040,9 +4046,11 @@ proc buildStoredInterface*(c: var DecodeContext; suffix: string; hidden: bool;
         tab = loadInterface(c, module, hidden, resolveModule)
       result = true
 
-proc loadBindSymScope*(c: var DecodeContext; suffix: string): PNode =
-  ## The `(bindsymscope)` record of the module `suffix`, or nil.
-  result = nil
+proc loadBindSymScope*(c: var DecodeContext; suffix: string;
+                       resolveModule: ModuleResolver): tuple[imports: seq[PSym]; scopes: PNode] =
+  ## The `(bindsymscope)` record of the module `suffix`: the modules it
+  ## imports and the scopes, nil if the module has none.
+  result = (@[], nil)
   let module = moduleId(c, suffix)
   if not c.mods.hasKey(module): return
   var cur = beginRead(c.mods[module].buf)
@@ -4052,7 +4060,13 @@ proc loadBindSymScope*(c: var DecodeContext; suffix: string): PNode =
         if cur.kind == TagLit and tagIs(cur, "bindsymscope"):
           var localSyms = initTable[string, PSym]()
           cur.into:
-            result = loadNode(c, cur, suffix, localSyms)
+            while cur.kind == StrLit:
+              let name = strVal(cur)
+              skip cur
+              expect cur, StrLit
+              result.imports.add resolveModule(name, strVal(cur))
+              skip cur
+            result.scopes = loadNode(c, cur, suffix, localSyms)
           break
         skip cur
 
