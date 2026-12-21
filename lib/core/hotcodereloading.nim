@@ -28,8 +28,8 @@ when defined(hotcodereloading):
 
   type
     CodeReloadRefusedError* = object of CatchableError
-      ## A reload would keep the memory of a global whose type the new code
-      ## changed. Nothing was reloaded: the program still runs the old code.
+      ## A reload would keep the memory of a global or a threadvar whose type
+      ## the new code changed. Nothing was reloaded: the program still runs the old code.
 
   when not defined(js):
     template performCodeReload* =

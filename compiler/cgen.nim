@@ -742,7 +742,7 @@ proc hcrLayoutKey(m: BModule, s: PSym, t: PType, name, size: Snippet): Snippet =
   ## refers to that module's pointer); `hcrRegisterGlobal` still compares it.
   result = makeCString($hashTypeLayout(t, m.config))
   if m.g.mods[s.itemId.module] == m:
-    m.hcrGlobalLayouts.add((name, size, result))
+    m.hcrGlobalLayouts.add((name, size, result, false))
 
 # ------------------------------ Manager of temporaries ------------------
 
@@ -1101,9 +1101,16 @@ proc useHcrThreadVar(m: BModule, s: PSym) =
   let typ = getTypeDesc(m, s.loc.t, dkVar)
   if lfIndirect notin s.loc.flags:
     backendEnsureMutable s
+    let name = makeCString(s.loc.snippet)
+    let typeKey = makeCString($hashTypeLayout(s.loc.t, m.config))
+    # Listed by the module that declares it, for `HcrGetGlobalLayouts`; with
+    # cyclic imports another module can be the first to use it.
+    let owner = m.g.mods[s.itemId.module]
+    if owner != nil:
+      owner.hcrGlobalLayouts.add((name,
+        cSizeof(getTypeDesc(owner, s.loc.t, dkVar)), typeKey, true))
     s.locImpl.snippet = cCast(ptrType(typ), cCall("hcrGetThreadVar",
-      getModuleDllPath(m, s), makeCString(s.loc.snippet), cSizeof(typ),
-      makeCString($hashTypeLayout(s.loc.t, m.config))))
+      getModuleDllPath(m, s), name, cSizeof(typ), typeKey))
     incl(s, lfIndirect)
 
 proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
@@ -3404,10 +3411,12 @@ proc genHcrGlobalLayouts(m: BModule) =
         b.addProcTypedParam(params, ccNimCall, "add", CVoid, cProcParams(
           (name: "", typ: ptrType(CChar)),
           (name: "", typ: NimInt),
-          (name: "", typ: ptrType(CChar))))
+          (name: "", typ: ptrType(CChar)),
+          (name: "", typ: NimBool)))
     b.finishProcHeaderWithBody():
       for g in m.hcrGlobalLayouts:
-        b.addCallStmt("add", g.name, cCast(NimInt, g.size), g.typeKey)
+        b.addCallStmt("add", g.name, cCast(NimInt, g.size), g.typeKey,
+          if g.isThreadVar: NimTrue else: NimFalse)
   m.s[cfsInitProc].add(extract(b))
 
 proc genModuleCode(m: BModule; cf: var Cfile): string =
