@@ -20,3 +20,11 @@ macro dottedObj*(name: untyped): untyped =
       `name`(plain: 1, `f1`: m, `f2`: s, `f3`: "lit", `f4`: 2.5)
 
 dottedObj(Conf)
+
+type
+  Quoted* = object
+    `a.b`*: int
+    `x.y`* {.cursor.}: ref int
+
+proc ab*(q: Quoted): int = q.`a.b`
+proc xy*(q: Quoted): int = q.`x.y`[]
