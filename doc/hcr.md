@@ -193,6 +193,23 @@ It's expected that most projects will implement the reloading with a suitable
 build-system triggered IPC notification mechanism, but a polling solution is
 also possible through the provided `hasAnyModuleChanged()`:idx: API.
 
+A changed initializer of an existing global variable has no effect on a reload,
+since the variable keeps its value. State that has to follow the new code, such
+as a configuration that is read once at startup, can be set again in an
+`afterCodeReload` handler; the version of the handler that runs is the one in the
+newly loaded code:
+
+  ```Nim
+  import std/hotcodereloading
+
+  proc loadConfig(): string = readFile("server.conf")
+
+  var config* = loadConfig()
+
+  afterCodeReload:
+    config = loadConfig()
+  ```
+
 In order to access `beforeCodeReload`, `afterCodeReload`, `hasModuleChanged`
 or `hasAnyModuleChanged` one must import the `hotcodereloading`:idx: module.
 
@@ -228,11 +245,29 @@ the execution of the program, the hot code reloading run-time will load
 only copies of these libraries in order to not interfere with any newly
 issued build commands.
 
-The main module of the program is considered non-reloadable. Please note
+The main module of the program is considered non-reloadable, since it is the
+running executable and not one of these libraries. Please note
 that procs from reloadable modules should not appear in the call stack of
 program while `performCodeReload` is being called. Thus, the main module
 is a suitable place for implementing a program loop capable of calling
-`performCodeReload`.
+`performCodeReload`. A program that runs for a long time, such as a server, keeps
+only that loop in the main module and everything that may change in the modules
+it imports:
+
+  ```nim
+  # server.nim: the main module, not reloadable
+  import std/[os, hotcodereloading]
+  import handlers
+
+  while true:
+    handleRequests()        # in handlers.nim, reloadable
+    if hasAnyModuleChanged():
+      try:
+        performCodeReload() # no proc of handlers.nim is on the call stack here
+      except CodeReloadRefusedError as e:
+        quit e.msg          # a type changed; start the new version instead
+    sleep(10)
+  ```
 
 Please note that reloading won't be possible when any of the type definitions
 in the program has been changed. When the type of a global or a thread-local
