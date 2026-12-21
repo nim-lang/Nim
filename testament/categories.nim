@@ -104,6 +104,9 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     testSpec r, makeTest("tests/dll/nimhcr_unhandled.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
     testSpec r, makeTest("tests/dll/nimhcr_compile.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
 
+    when defined(linux):
+      testSpec r, makeTest("tests/dll/nimhcr_rpath.nim", options & " --threads:off --forceBuild --hotCodeReloading:on", cat)
+
     # force build required - see the comments in the .nim file for more details
     var hcri = makeTest("tests/dll/nimhcr_integration.nim",
                                    options & " --threads:off --forceBuild --hotCodeReloading:on" & rpath, cat)

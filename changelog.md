@@ -375,6 +375,10 @@ parameter and result types, not just their source-level shape. Use
 - Hot code reloading does the same for a `{.threadvar.}` whose type changed:
   the slot kept for a thread was read with the new layout.
 
+- With `--hotCodeReloading:on`, a program on Linux finds the `nimhcr` and
+  `nimrtl` libraries next to it without `LD_LIBRARY_PATH`: the compiler links it
+  with an rpath of its own directory.
+
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.
 

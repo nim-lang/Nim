@@ -336,8 +336,11 @@ Finding the libraries at run-time
 
 The program loads `nimrtl`, `nimhcr` and the libraries of its modules when it
 starts. `could not load: libnimhcr.so` means the dynamic loader did not find
-them. The two run-time libraries are looked up by name, so their directory
-has to be on the loader's search path:
+them. The two run-time libraries are looked up by name. On Windows and Linux
+they are found when they are next to the executable: on Windows the loader
+searches its directory, and on Linux the compiler records it in the executable
+(as the rpath `$ORIGIN`), where it comes before `LD_LIBRARY_PATH`. Otherwise the
+directory of the libraries has to be on the loader's search path:
 
   ```console
   # Linux and the BSDs
@@ -347,10 +350,8 @@ has to be on the loader's search path:
   $ DYLD_LIBRARY_PATH=$PWD ./myprogram
   ```
 
-On Windows the directory of the executable is searched, so nothing is needed
-when the two DLLs are next to it. Instead of the environment variable, the
-directory can be recorded in the executable when it is linked, for example
-with `--passL:"-Wl,-rpath,\$ORIGIN"`:option: on Linux or
+Instead of the environment variable, the directory can be recorded in the
+executable when it is linked, for example with
 `--passL:-rpath --passL:@loader_path`:option: on macOS.
 
 `nimrtl` and `nimhcr` have to be compiled with the same memory management
