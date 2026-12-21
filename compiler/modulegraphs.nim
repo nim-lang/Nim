@@ -1501,15 +1501,10 @@ when not defined(nimKochBootstrap):
         splitFile(toFullPath(g.config, fileIdx)).name,
         cachedModuleSuffix(g.config, fileIdx))
 
-  proc nifImportedModule*(g: ModuleGraph; suffix: string; hidden: bool): PSym =
-    ## The module `suffix` as an import refers to it: its symbol, or with
-    ## `hidden` (`import m {.all.}`) a symbol for its private symbols too.
+  proc nifModuleBySuffix*(g: ModuleGraph; suffix: string): PSym =
+    ## The symbol of the NIF module `suffix`, with its interface tables.
     var isKnownFile = false
     result = nifModuleSym(g, g.config.registerNifSuffix(suffix, isKnownFile))
-    if hidden:
-      result = PSym(kindImpl: skModule, itemId: result.itemId, name: result.name,
-                    infoImpl: result.info, positionImpl: result.position,
-                    ownerFieldImpl: result.owner, optionsImpl: {optImportHidden})
 
   proc nifBindSymScope*(g: ModuleGraph; module: PSym): PNode =
     ## The lookup scope of the dynamic `bindSym` calls of the NIF module

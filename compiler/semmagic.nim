@@ -439,6 +439,9 @@ when not defined(nimKochBootstrap):
                    "dynamic 'bindSym': no scopes in the NIF of module " & module.name.s)
         result = nil
     let c = newContext(graph, module)
+    # the symbols the lookup creates (a symchoice's type, an `{.all.}` module
+    # alias) belong to the module that runs the macro
+    c.idgen = PCtx(graph.vm).idgen
     c.moduleScope = openScope(c)
     c.moduleScope.addSym(module)
     c.topLevelScope = openScope(c)
@@ -446,7 +449,12 @@ when not defined(nimKochBootstrap):
     for s in rec[1]: strTableAdd(c.pureEnumFields, s.sym)
     for it in rec[2]:
       # not `importAllSymbols` & co: this context must not record converters
-      let m = nifImportedModule(graph, it[0].strVal, it[1].intVal != 0)
+      var m = nifModuleBySuffix(graph, it[0].strVal)
+      if it[1].intVal != 0:
+        # `import m {.all.}`, as `importer.importModuleAs` makes it
+        m = createModuleAlias(m, c.idgen, m.name, m.info, graph.config.options)
+        ensureMutable m
+        m.optionsImpl.incl optImportHidden
       case ImportMode(it[2].intVal)
       of importAll:
         c.imports.add ImportedModule(m: m, mode: importAll)
@@ -469,8 +477,6 @@ when not defined(nimKochBootstrap):
         for s in scopes[i]: strTableAdd(scope.symbols, s.sym)
       sites.add scope
     result = proc (site: int; name: PNode; rule: int; info: PNode): PNode =
-      # the types the lookup creates (of a symchoice) belong to the module
-      # that runs the macro
       c.idgen = PCtx(graph.vm).idgen
       if site >= sites.len:
         localError(graph.config, info.info,

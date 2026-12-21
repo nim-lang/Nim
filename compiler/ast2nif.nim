@@ -4040,6 +4040,22 @@ proc buildStoredInterface*(c: var DecodeContext; suffix: string; hidden: bool;
         tab = loadInterface(c, module, hidden, resolveModule)
       result = true
 
+proc loadBindSymScope*(c: var DecodeContext; suffix: string): PNode =
+  ## The `(bindsymscope)` record of the module `suffix`, or nil.
+  result = nil
+  let module = moduleId(c, suffix)
+  if not c.mods.hasKey(module): return
+  var cur = beginRead(c.mods[module].buf)
+  if cur.kind == TagLit and tagIs(cur, toNifTag(nkStmtList)):
+    cur.peekInto:
+      while cur.hasMore:
+        if cur.kind == TagLit and tagIs(cur, "bindsymscope"):
+          var localSyms = initTable[string, PSym]()
+          cur.into:
+            result = loadNode(c, cur, suffix, localSyms)
+          break
+        skip cur
+
 proc moduleSymbolStubs*(c: var DecodeContext; module: FileIndex): seq[PSym] =
   ## Stubs for every non-type symbol serialized in `module`'s NIF index. The
   ## per-module backend uses this to emit the routines a module OWNS: procs are
@@ -4214,21 +4230,6 @@ proc loadImport(c: var DecodeContext; cur: var Cursor; deps: var seq[ModuleSuffi
       skip cur
     else:
       raiseAssert "expected StrLit but got " & $cur.kind
-
-proc loadBindSymScope*(c: var DecodeContext; suffix: string): PNode =
-  ## The `(bindsymscope)` record of the module `suffix`, or nil.
-  result = nil
-  let module = moduleId(c, suffix)
-  var cur = beginRead(c.mods[module].buf)
-  if cur.kind == TagLit and tagIs(cur, toNifTag(nkStmtList)):
-    cur.peekInto:
-      while cur.hasMore:
-        if cur.kind == TagLit and tagIs(cur, "bindsymscope"):
-          var localSyms = initTable[string, PSym]()
-          cur.into:
-            result = loadNode(c, cur, suffix, localSyms)
-          break
-        skip cur
 
 proc loadInclude(c: var DecodeContext; cur: var Cursor; includes: var seq[string]) =
   ## Reads an `(include . . "path"...)` entry written by `trInclude`. The paths
