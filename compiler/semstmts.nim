@@ -3183,6 +3183,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       incl(s, sfForward)
       incl(s, sfWasForwarded)
     elif sfBorrow in s.flags: semBorrow(c, n, s)
+    elif sfImportc in s.flags and raisesNothing(effectsOf(s.typ)):
+      incl(s, sfNeverRaises)
   sideEffectsCheck(c, s)
 
   if deferredScope != nil:

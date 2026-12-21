@@ -88,6 +88,8 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     if "boehm" notin options:
       # Boehm's GC has no setupForeignThreadGc
       testSpec r, makeTest("tests/dll/nimrtl_foreign_thread.nim", options & " --threads:on" & rpath, cat)
+      # Typed `except` across nimrtl requires V2 RTTI (ORC/ARC) and goto exceptions.
+      testSpec r, makeTest("tests/dll/nimrtl_rtl_exceptions.nim", options & rpath, cat)
   testSpec r, makeTest("tests/dll/nimhcr_unit.nim", options & " --threads:off" & rpath, cat)
   testSpec r, makeTest("tests/dll/visibility.nim", options & " --threads:off" & rpath, cat)
 
