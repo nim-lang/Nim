@@ -50,6 +50,10 @@ errors.
 
 - With `-d:nimPreviewAsmSemSymbol`, backticked symbols are type checked in the `asm/emit` statements.
 
+- `std/selectors`, which `std/asyncdispatch` imports on POSIX systems, is a
+  compile-time error with `--mm:refc --threads:on -d:threadsafe`. `asyncdispatch`
+  crashed at run time with these options.
+
 - The bare `except:` now panics on `Defect`. Use `except Exception:` or `except Defect:` to catch `Defect`. `--legacy:noPanicOnExcept` is provided for a transition period.
 
 - With `-d:nimPreviewCStringComparisons`, comparsions (`<`, `>`, `<=`, `>=`) between cstrings switch from reference semantics to value semantics like `==` and `!=`.
