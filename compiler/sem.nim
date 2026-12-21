@@ -21,6 +21,7 @@ import
   extccomp, layeredtable
 
 import vtables
+from typekeys import cachedModuleSuffix
 import icprof
 import std/[strtabs, math, tables, intsets, strutils, packedsets, hashes]
 

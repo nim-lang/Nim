@@ -1,5 +1,7 @@
 import std/macros
-import mdynbindsymdep
+from mdynbindsymdep import depProc, defCallTempl, Color
+import mdynbindsymdep2 {.all.} except over
+export depProc
 {.experimental: "dynamicBindSym".}
 
 proc helper(x: int): int = x * 2
@@ -25,6 +27,14 @@ macro viaProc*(name: static string; x: untyped): untyped =
   result = quote do:
     proc `p`(): int = `call`
     `p`()
+
+macro symOf*(name: static string): untyped =
+  result = bindSym(name)
+
+macro callLocal*(x: untyped): untyped =
+  result = newCall(bindSym("twice"), x)
+  # declared after the call, in its scope
+  template twice(a: int): int = a * 2
 
 defCallTempl()
 

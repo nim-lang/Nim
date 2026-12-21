@@ -298,7 +298,8 @@ proc finishPipelineModule(graph: ModuleGraph; module: PSym; idgen: IdGenerator;
                        expansions, moduleFlags,
                        reexportedLocalSyms(graph, module),
                        orderedInterface(graph, module),
-                       orderedInterface(graph, module, hidden = true))
+                       orderedInterface(graph, module, hidden = true),
+                       bindSymScopeRecord(ctx))
       # The module's REAL direct imports (incl. macro-generated) for `nim ic`'s
       # graph re-derivation; see ast2nif.writeSemDeps / semdata.addImportFileDep.
       var semDepPaths: seq[string] = @[]

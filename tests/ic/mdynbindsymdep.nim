@@ -1,5 +1,8 @@
 import std/macros
 
+type Color* {.pure.} = enum red, green
+
+proc over*(x: int): string = "dep " & $x   # `mdynbindsym` does not import it
 proc depProc*(x: int): int = x + 100
 
 template defCallTempl*() =

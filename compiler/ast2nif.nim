@@ -1399,6 +1399,11 @@ var modulesrcTag = registerTag("modulesrc")
 var expansionTag = registerTag("expansion")
 var interfaceTag = registerTag("interface")
 var hiddenInterfaceTag = registerTag("hiddeninterface")
+# `(bindsymscope <stmts>)` — the lookup scope of the module's dynamic `bindSym`
+# calls, for the processes that load a routine with such a call (see
+# `semmagic.bindSymScopeRecord`). Written last, after the hooks: the loader
+# stops at `(implementation)` and reads it only on demand (`loadBindSymScope`).
+var bindSymScopeTag = registerTag("bindsymscope")
 # `(sig <symUse @src>)*` — signature occurrences (parameter names and the symbols
 # in their type expressions). A semchecked routine's params are dropped from the
 # serialized AST (`skipParams`) and reconstructed from `s.typ`, which holds the
@@ -1483,6 +1488,7 @@ proc registerNifAstTags*() =
   expansionTag = registerTag("expansion")
   interfaceTag = registerTag("interface")
   hiddenInterfaceTag = registerTag("hiddeninterface")
+  bindSymScopeTag = registerTag("bindsymscope")
   sigTag = registerTag("sig")
 
 proc emitSigOccurrences(w: var Writer; n: PNode) =
@@ -2243,7 +2249,8 @@ proc writeNifModule*(config: ConfigRef; thisModule: int32; n: PNode;
                      expansions: seq[(PSym, TLineInfo)] = @[];
                      moduleFlags: int32 = 0;
                      extraExports: seq[ItemId] = @[];
-                     publicInterface: seq[PSym] = @[]; hiddenInterface: seq[PSym] = @[]) =
+                     publicInterface: seq[PSym] = @[]; hiddenInterface: seq[PSym] = @[];
+                     bindSymScope: PNode = nil) =
   var w = Writer(infos: newLineInfoWriter(config), currentModule: thisModule)
   for id in extraExports: w.extraExports.incl id
   w.deps = newIcBuilder(64)
@@ -2411,6 +2418,11 @@ proc writeNifModule*(config: ConfigRef; thisModule: int32; n: PNode;
         s.state = Sealed
         if restoresWrittenState(config): w.writtenSyms.add s
         writeSymDef w, dest, s
+
+  if bindSymScope != nil:
+    dest.addParLe bindSymScopeTag, NoLineInfo
+    writeNode(w, dest, bindSymScope)
+    dest.addParRi()
 
   dest.addParRi()
 
@@ -4203,18 +4215,20 @@ proc loadImport(c: var DecodeContext; cur: var Cursor; deps: var seq[ModuleSuffi
     else:
       raiseAssert "expected StrLit but got " & $cur.kind
 
-proc moduleImports*(c: var DecodeContext; suffix: string): seq[ModuleSuffix] =
-  ## The modules that the module `suffix` imports: its `(import)` records,
-  ## which precede the `(implementation)` marker.
-  result = @[]
+proc loadBindSymScope*(c: var DecodeContext; suffix: string): PNode =
+  ## The `(bindsymscope)` record of the module `suffix`, or nil.
+  result = nil
   let module = moduleId(c, suffix)
   var cur = beginRead(c.mods[module].buf)
   if cur.kind == TagLit and tagIs(cur, toNifTag(nkStmtList)):
     cur.peekInto:
       while cur.hasMore:
-        if cur.kind == TagLit and tagIs(cur, "implementation"): break
-        elif cur.kind == TagLit and tagIs(cur, "import"): loadImport(c, cur, result)
-        else: skip cur
+        if cur.kind == TagLit and tagIs(cur, "bindsymscope"):
+          var localSyms = initTable[string, PSym]()
+          cur.into:
+            result = loadNode(c, cur, suffix, localSyms)
+          break
+        skip cur
 
 proc loadInclude(c: var DecodeContext; cur: var Cursor; includes: var seq[string]) =
   ## Reads an `(include . . "path"...)` entry written by `trInclude`. The paths
