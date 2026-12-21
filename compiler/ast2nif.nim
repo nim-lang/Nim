@@ -323,6 +323,9 @@ const
     ## proc-locals (backtick cannot appear in a Nim identifier), so a field use can
     ## never be misrouted to a same-named local var/param. Mirrors the `` `t ``
     ## (`typeToNifSym`) and `PkgMarker` namespaces.
+  FieldDotEscape = "`d"
+    ## A `.` inside a field's ident, as written in its local NIF name (see
+    ## `addFieldIdent`). A literal backtick is written doubled.
   CursorFieldMarker = "`fc"
     ## `FieldMarker` for a field declared `{.cursor.}`. A field USE serializes as
     ## a bare `SymUse` — there is nowhere to put symbol flags. The field definition
@@ -340,6 +343,33 @@ const
     ## owner-walk (sighashes.hashSym etc.). Backtick cannot appear in a Nim
     ## identifier, mirroring the "`t" namespace used by `typeToNifSym`.
 
+proc addFieldIdent(dest: var string; ident: string) =
+  ## Appends a field ident with `.` escaped as `FieldDotEscape` (and a backtick
+  ## doubled): the NIF index takes a name with two or more dots for a global
+  ## (`bif.isGlobalSymbol`), and a macro can make a field `trace.memory`.
+  if not ident.contains({'.', '`'}):
+    dest.add ident
+    return
+  for ch in ident:
+    case ch
+    of '.': dest.add FieldDotEscape
+    of '`': dest.add "``"
+    else: dest.add ch
+
+proc decodeFieldIdent(s: string): string =
+  ## Inverse of `addFieldIdent`, for the ident part of a field's NIF name (the
+  ## field marker already stripped).
+  if '`' notin s: return s
+  result = newStringOfCap(s.len)
+  var i = 0
+  while i < s.len:
+    if s[i] == '`' and i + 1 < s.len and s[i+1] in {'`', 'd'}:
+      result.add(if s[i+1] == '`': '`' else: '.')
+      inc i, 2
+    else:
+      result.add s[i]
+      inc i
+
 proc toNifSymName(w: var Writer; sym: PSym): string =
   ## Generate NIF name for a symbol: local names are `ident.disamb`,
   ## global names are `ident.disamb.moduleSuffix`
@@ -348,7 +378,8 @@ proc toNifSymName(w: var Writer; sym: PSym): string =
     # global `c.syms`). See `FieldMarker`. The same `toNifSymName` call produces this
     # name at both the reclist def site and every use site; the loader resolves a
     # dot use against the owning type's reclist so both nodes hold the same PSym.
-    result = sym.name.s
+    result = ""
+    result.addFieldIdent sym.name.s
     result.add (if sfCursor in sym.flagsImpl: CursorFieldMarker else: FieldMarker)
     result.add '.'
     # Use the field's POSITION as the local name's numeric component: it is unique
@@ -462,7 +493,7 @@ proc stubKindAndName(cache: IdentCache; rawName: string): (TSymKind, PIdent) =
     # Object field (local NIF symbol, see `FieldMarker`): strip the marker so the
     # backend mangles the clean field name, and record the kind so a use-site stub
     # is a real `skField` (cgen branches on it for `obj.field` access).
-    (skField, cache.getIdent(stripFieldMarker(rawName)))
+    (skField, cache.getIdent(decodeFieldIdent(stripFieldMarker(rawName))))
   else:
     (skStub, cache.getIdent(rawName))
 
