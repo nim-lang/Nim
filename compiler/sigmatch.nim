@@ -3409,9 +3409,24 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
           m.call.flags.incl nfDefaultRefsParam
         var defaultValue = copyTree(formal.ast)
         if defaultValue.kind == nkNilLit:
+          if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {} and
+              lookup(m.bindings, formal.typ) == nil:
+            # `x: T | typeof(nil) = nil`: like an explicit `nil` argument, the
+            # default binds the type class or generic parameter to `typeof(nil)`
+            # (#27024). `typeRel`, unlike `paramTypesMatch`, leaves the
+            # candidate's score alone, as for any other default value.
+            if typeRel(m, formal.typ, getSysType(c.graph, defaultValue.info, tyNil)) == isNone:
+              m.state = csNoMatch
+              m.firstMismatch.kind = kUnknown
+              m.firstMismatch.arg = formal.position + 1
+              m.firstMismatch.formal = formal
+              break
           defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
           if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
             m.state = csNoMatch
+            m.firstMismatch.kind = kUnknown
+            m.firstMismatch.arg = formal.position + 1
+            m.firstMismatch.formal = formal
             break
         # proc foo(x: T = 0.0)
         # foo()
