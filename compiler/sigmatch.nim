@@ -3368,6 +3368,12 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   matchesAux(c, n, nOrig, m, marker)
   if m.state == csNoMatch: return
   # check that every formal parameter got a value:
+  template defaultMismatch() =
+    m.state = csNoMatch
+    m.firstMismatch.kind = kUnknown
+    m.firstMismatch.arg = formal.position + 1
+    m.firstMismatch.formal = formal
+    break
   let firstFormal = if m.callee.kind != tyGenericBody: 1 else: 0
   for f in firstFormal..<m.callee.n.len:
     let formal = m.callee.n[f].sym
@@ -3408,33 +3414,19 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         if nfDefaultRefsParam in formal.ast.flags:
           m.call.flags.incl nfDefaultRefsParam
         var defaultValue = copyTree(formal.ast)
-        if defaultValue.kind == nkNilLit:
-          if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {} and
-              lookup(m.bindings, formal.typ) == nil:
-            # `x: T | typeof(nil) = nil`: like an explicit `nil` argument, the
-            # default binds the type class or generic parameter to `typeof(nil)`
-            # (#27024). `typeRel`, unlike `paramTypesMatch`, leaves the
-            # candidate's score alone, as for any other default value.
-            if typeRel(m, formal.typ, getSysType(c.graph, defaultValue.info, tyNil)) == isNone:
-              m.state = csNoMatch
-              m.firstMismatch.kind = kUnknown
-              m.firstMismatch.arg = formal.position + 1
-              m.firstMismatch.formal = formal
-              break
-          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
-          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
-            m.state = csNoMatch
-            m.firstMismatch.kind = kUnknown
-            m.firstMismatch.arg = formal.position + 1
-            m.firstMismatch.formal = formal
-            break
         # proc foo(x: T = 0.0)
         # foo()
         if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {}:
           let existing = lookup(m.bindings, formal.typ)
           if existing == nil or existing.kind == tyTypeDesc:
+            if defaultValue.kind == nkNilLit:
+              # `b: int | typeof(nil) = nil` binds `typeof(nil)`, as an
+              # explicit `nil` does (#27024)
+              defaultValue.typ = getSysType(c.graph, defaultValue.info, tyNil)
+              if typeRel(m, formal.typ, defaultValue.typ) == isNone:
+                defaultMismatch()
             # see bug #11600:
-            if defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
+            elif defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
               # `@[]` for `seq[string] | seq[bool]` takes the type of the
               # branch it matches (#13944):
               let arg = paramTypesMatch(m, formal.typ, defaultValue.typ,
@@ -3443,6 +3435,10 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
               else: put(m, formal.typ, defaultValue.typ)
             else:
               put(m, formal.typ, defaultValue.typ)
+        if defaultValue.kind == nkNilLit:
+          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
+          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
+            defaultMismatch()
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
     else:
