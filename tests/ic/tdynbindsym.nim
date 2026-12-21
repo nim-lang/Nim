@@ -38,3 +38,6 @@ echo callIt("dep2Private", 1)                 # imported with `{.all.}`
 echo symOf("green")                           # a pure enum field
 echo callLocal(5)                             # a template local to the macro
 echo callHere("helper", 5)                    # this module's scope
+echo callIt("laterProc", 1)                   # declared after the macro
+echo callIt("merged2", 5)                     # one module, two `from` imports
+echo viaGeneric("helper", 6)                  # in a generic compile-time proc
