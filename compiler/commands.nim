@@ -390,31 +390,22 @@ proc testCompileOption*(conf: ConfigRef; switch: string, info: TLineInfo): bool 
 
 proc processPath(conf: ConfigRef; path: string, info: TLineInfo,
                  notRelativeToProj = false): AbsoluteDir =
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          elif notRelativeToProj:
-            conf.getCurrentDir() / path
-          else:
-            conf.projectPath.string / path
+  let base = if notRelativeToProj: conf.getCurrentDir() else: conf.projectPath.string
   try:
-    result = AbsoluteDir pathSubs(conf, p, toFullPath(conf, info).splitFile().dir)
+    result = AbsoluteDir pathSubs(conf, path, toFullPath(conf, info).splitFile().dir, base)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 proc processCfgPath(conf: ConfigRef; path: string, info: TLineInfo): AbsoluteDir =
   let path = if path.len > 0 and path[0] == '"': strutils.unescape(path)
              else: path
   let basedir = toFullPath(conf, info).splitFile().dir
-  let p = if os.isAbsolute(path) or '$' in path:
-            path
-          else:
-            basedir / path
   try:
-    result = AbsoluteDir pathSubs(conf, p, basedir)
+    result = AbsoluteDir pathSubs(conf, path, basedir, basedir)
   except ValueError:
-    localError(conf, info, "invalid path: " & p)
-    result = AbsoluteDir p
+    localError(conf, info, "invalid path: " & path)
+    result = AbsoluteDir path
 
 const
   errInvalidNumber = "$1 is not a valid number"
@@ -677,6 +668,14 @@ proc pathRelativeToConfig(arg: string, pass: TCmdLinePass, conf: ConfigRef): str
     result = conf.currentConfigDir / arg
   else:
     result = arg
+
+proc checkVmopsDangerConflict(conf: ConfigRef; info: TLineInfo) =
+  # vmopsDanger enables `execCmdEx` at compile time, which bypasses the
+  # `--staticExecWhitelist`
+  if vmopsDanger in conf.features and conf.compileTimeMode == ctmRestricted:
+    liMessage(conf, info, errGenerated,
+      "--experimental:vmopsDanger cannot be combined with --compileTime:restricted",
+      doAbort, instLoc())
 
 proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
                     conf: ConfigRef) =
@@ -1087,6 +1086,16 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     if conf.backend == backendJs:
       # for now, -r uses nodejs, so define nodejs
       defineSymbol(conf.symbols, "nodejs")
+  of "compiletime":
+    expectArg(conf, switch, arg, pass, info)
+    case arg.normalize
+    of "normal": conf.compileTimeMode = ctmNormal
+    of "restricted": conf.compileTimeMode = ctmRestricted
+    else: localError(conf, info, "expected 'normal' or 'restricted' but found '$1'" % arg)
+    checkVmopsDangerConflict(conf, info)
+  of "staticexecwhitelist":
+    expectArg(conf, switch, arg, pass, info)
+    if arg notin conf.staticExecWhitelist: conf.staticExecWhitelist.add arg
   of "maxloopiterationsvm":
     expectArg(conf, switch, arg, pass, info)
     var value: int = 10_000_000
@@ -1176,9 +1185,17 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "genscript", "gendeps":
     if switch.normalize == "gendeps": deprecatedAlias(switch, "genscript")
     processOnOffSwitchG(conf, {optGenScript}, arg, pass, info)
-    processOnOffSwitchG(conf, {optCompileOnly}, arg, pass, info)
+    # `--genScript:on` implies `--compileOnly` but `--genScript:off` must not
+    # undo an explicit `--compileOnly` (bug #26921)
+    if optGenScript in conf.globalOptions:
+      conf.globalOptions.incl optCompileOnly
   of "spawncodegen":
     processOnOffSwitchG(conf, {optSpawnCodegen}, arg, pass, info)
+  of "codegenchild":
+    # internal: passed by `spawnCodegenSubprocess` to the process it spawns.
+    # Not an on/off switch on purpose: nothing may turn the role off again.
+    expectNoArg(conf, switch, arg, pass, info)
+    conf.isCodegenChild = true
   of "mergeableccode":
     processOnOffSwitchG(conf, {optMergeableCcode}, arg, pass, info)
   of "gencdeps":
@@ -1194,7 +1211,11 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "cc":
     if conf.backend != backendJs: # bug #19330
       expectArg(conf, switch, arg, pass, info)
-      setCC(conf, arg, info)
+      if pass == passPP:
+        if not conf.cmdlineCC: setCC(conf, arg, info)
+      else:
+        conf.cmdlineCC = true
+        setCC(conf, arg, info)
   of "track":
     expectArg(conf, switch, arg, pass, info)
     track(conf, arg, info)
@@ -1262,6 +1283,7 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
         conf.features.incl parseEnum[Feature](arg)
       except ValueError:
         localError(conf, info, "unknown experimental feature")
+      checkVmopsDangerConflict(conf, info)
   of "legacy":
     try:
       conf.legacyFeatures.incl parseEnum[LegacyFeature](arg)
@@ -1345,6 +1367,8 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     processOnOffSwitchG(conf, {optPanics}, arg, pass, info)
     if optPanics in conf.globalOptions:
       defineSymbol(conf.symbols, "nimPanics")
+    else:
+      undefSymbol(conf.symbols, "nimPanics")
   of "jsbigint64":
     processOnOffSwitchG(conf, {optJsBigInt64}, arg, pass, info)
   of "sourcemap": # xxx document in --fullhelp

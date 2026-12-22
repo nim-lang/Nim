@@ -156,10 +156,11 @@ batchable: false
 #     - in a non-reloadable part (the main binary) that call the function pointers
 #     - parameter passing/forwarding - how? use the same trampoline jumping?
 #     - extracting the dependencies for these stubs/proxies will be hard...
-# - changing memory layout of types: a global or a threadvar whose type layout
-#   changed stops the reload with a message (hcrRegisterGlobal and
-#   hcrGetThreadVar compare the compiler's layout hash). Transferring the state
-#   to the new layout is still not supported.
+# - changing memory layout of types: a global whose type layout changed is
+#   refused before the reload starts (hcrCheckCodeReload); a threadvar whose
+#   type layout changed stops the program at its next use (hcrGetThreadVar
+#   compares the compiler's layout hash). Transferring the state to the new
+#   layout is still not supported.
 # - implement executeOnReload for global vars too - not just statements (and document!)
 # - cleanup at shutdown - freeing all globals
 # - fallback mechanism if the program crashes (the program should detect crashes
@@ -475,6 +476,12 @@ when defined(createNimHcr):
     modules[module].globals.withValue(name, global):
       trace "    update global: ", name
       if layoutChanged(global.size, cstring global.typeKey, size, cstring typeKey):
+        # The memory kept from before was laid out for the old type; the new
+        # code would read it with the new layout. Not an exception: the reload
+        # has already started and its state cannot be handed back.
+        # `performCodeReload` asks `hcrCheckCodeReload` first, so this is
+        # reached only for globals that list leaves out or when
+        # `hcrPerformCodeReload` is called directly.
         stopForChangedLayout("global", module, name, global.size, size)
       outPtr[] = global.p
       global.gen = generation
@@ -759,6 +766,56 @@ when defined(createNimHcr):
         return true
     return false
 
+  var layoutsOfLib: seq[tuple[name: string, size: int, typeKey: string]]
+
+  proc addGlobalLayout(name: cstring, size: int, typeKey: cstring) {.nimcall.} =
+    layoutsOfLib.add(($name, size, $typeKey))
+
+  proc collectLayoutChanges(dlls: seq[string], seen: var HashSet[string],
+                            changes: var seq[string]) =
+    # Walks the modules like `recursiveDiscovery`, but loads each rebuilt
+    # library only under a temporary name and runs none of its code except
+    # `HcrGetGlobalLayouts` and `HcrGetImportedModules`.
+    for curr in dlls:
+      if seen.containsOrIncl(curr): continue
+      if modules.contains(curr) and not isNewerOnDisk(curr):
+        collectLayoutChanges(modules[curr].imports, seen, changes)
+        continue
+      let copiedName = curr & ".check." & $generation & "." & dllExt
+      copyFileWithPermissions(curr, copiedName)
+      let lib = loadLib(copiedName)
+      if lib == nil:
+        changes.add "the library '" & curr & "' cannot be loaded"
+        removeFile(copiedName)
+        continue
+      if modules.contains(curr):
+        layoutsOfLib.setLen(0)
+        cast[proc (add: typeof(addGlobalLayout)) {.nimcall.}](
+          checkedSymAddr(lib, "HcrGetGlobalLayouts"))(addGlobalLayout)
+        for (name, size, typeKey) in layoutsOfLib:
+          if modules[curr].globals.hasKey(name):
+            let old = modules[curr].globals[name]
+            if layoutChanged(old.size, cstring old.typeKey, size, cstring typeKey):
+              changes.add "the type of global '" & name & "' in module '" & curr &
+                "' changed (size " & $old.size & " -> " & $size & ")"
+      let imports = getListOfModules(cast[proc (): ptr pointer {.nimcall.}](
+        checkedSymAddr(lib, "HcrGetImportedModules"))())
+      unloadLib(lib)
+      removeFile(copiedName)
+      collectLayoutChanges(imports, seen, changes)
+
+  var refusal: string
+
+  proc hcrCheckCodeReload*(): cstring {.nimhcr.} =
+    ## Before `hcrPerformCodeReload`: why the reload cannot keep the memory of
+    ## the globals, one reason per line, or "" when it can. Nothing has been
+    ## reloaded yet, so the program can go on with the old code.
+    var seen = initHashSet[string]()
+    var changes: seq[string]
+    collectLayoutChanges(modules[root].imports, seen, changes)
+    refusal = changes.join("\n")
+    result = cstring(refusal)
+
   proc hcrPerformCodeReload*() {.nimhcr.} =
     if not hcrReloadNeeded():
       trace "HCR - no changes"
@@ -871,6 +928,8 @@ elif defined(hotcodereloading) or defined(testNimHcr):
     proc hcrHasModuleChanged*(moduleHash: string): bool {.nimhcr.}
 
     proc hcrReloadNeeded*(): bool {.nimhcr.}
+
+    proc hcrCheckCodeReload*(): cstring {.nimhcr.}
 
     proc hcrPerformCodeReload*() {.nimhcr.}
 

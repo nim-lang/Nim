@@ -283,6 +283,93 @@ proc fillBodyObjTImpl(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     fillBase()
     fillFields()
 
+proc stashObjFields(c: var TLiftCtx; t: PType; x, decls, save, destroy: PNode)
+
+proc stashValue(c: var TLiftCtx; t: PType; v, decls, save, destroy: PNode) =
+  var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
+  temp.typ = t
+  incl(temp.flagsImpl, sfFromGeneric)
+  let tmp = newSymNode(temp)
+  let prevKind = c.kind
+  c.kind = attachedDestructor
+  var d = newNodeI(nkStmtList, c.info)
+  fillBody(c, t, d, tmp, tmp)
+  c.kind = prevKind
+  if d.len > 0:
+    decls.addVar(tmp, newNodeI(nkEmpty, c.info))
+    save.add newTreeI(nkFastAsgn, c.info, tmp, v)
+    destroy.add d
+
+proc stashFields(c: var TLiftCtx; n, x, decls, save, destroy: PNode) =
+  ## `save` copies the fields of `x` that need to be destroyed bitwise into
+  ## temporaries declared in `decls`, `destroy` destroys these temporaries.
+  ## Fields without a destructor are not remembered, so a large array does not
+  ## end up on the stack.
+  case n.kind
+  of nkSym:
+    let f = n.sym
+    if sfCursor in f.flags and c.g.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc, gcHooks}:
+      return
+    let ft = f.typ.skipTypes(abstractInst)
+    if ft.kind == tyObject and ft.n != nil and tfUnion notin ft.flags and
+        (ft.sym == nil or sfImportc notin ft.sym.flags) and
+        not destructorOverridden(c.g, ft):
+      # its destructor is lifted and destroys field by field, so remembering
+      # its fields is the same:
+      stashObjFields(c, ft, x.dotField(f), decls, save, destroy)
+      return
+    stashValue(c, f.typ, x.dotField(f), decls, save, destroy)
+  of nkNilLit: discard
+  of nkRecCase:
+    var saveCase = newNodeI(nkCaseStmt, c.info)
+    var destroyCase = newNodeI(nkCaseStmt, c.info)
+    let kind = n[0].sym
+    var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
+    temp.typ = kind.typ
+    incl(temp.flagsImpl, sfFromGeneric)
+    let oldKind = newSymNode(temp)
+    saveCase.add x.dotField(kind)
+    destroyCase.add oldKind
+    var used = false
+    for i in 1..<n.len:
+      var saveBranch = copyTree(n[i])
+      saveBranch[^1] = newNodeI(nkStmtList, c.info)
+      var destroyBranch = copyTree(n[i])
+      destroyBranch[^1] = newNodeI(nkStmtList, c.info)
+      stashFields(c, n[i].lastSon, x, decls, saveBranch[^1], destroyBranch[^1])
+      if destroyBranch[^1].len > 0: used = true
+      saveCase.add saveBranch
+      destroyCase.add destroyBranch
+    if used:
+      decls.addVar(oldKind, newNodeI(nkEmpty, c.info))
+      save.add newAsgnStmt(oldKind, x.dotField(kind))
+      save.add saveCase
+      destroy.add destroyCase
+  of nkRecList:
+    # destroys in reverse order #24719
+    var destroys: seq[PNode] = @[]
+    for i in 0..<n.len:
+      var d = newNodeI(nkStmtList, c.info)
+      stashFields(c, n[i], x, decls, save, d)
+      destroys.add d
+    for i in countdown(destroys.len-1, 0):
+      for s in destroys[i]: destroy.add s
+  else:
+    illFormedAstLocal(n, c.g.config)
+
+proc stashObjFields(c: var TLiftCtx; t: PType; x, decls, save, destroy: PNode) =
+  stashFields(c, t.n, x, decls, save, destroy)
+  if t.baseClass != nil:
+    let base = skipTypes(t.baseClass, abstractPtrs)
+    # the base's fields are destroyed after the fields of `t` (#24719):
+    if base.kind == tyObject and not destructorOverridden(c.g, base):
+      stashObjFields(c, base, x, decls, save, destroy)
+    else:
+      let conv = newNodeIT(nkHiddenSubConv, c.info, t.baseClass)
+      conv.add newNodeI(nkEmpty, c.info)
+      conv.add x
+      stashValue(c, t.baseClass, conv, decls, save, destroy)
+
 proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
   var hasCase = isCaseObj(t.n)
   var obj = t
@@ -306,6 +393,10 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     # for every field (dependent on dest.kind):
     #   `=` dest.field, src.field
     # =destroy(blob)
+    #
+    # `blob` would be a copy of the entire object on the stack, which can
+    # overflow it for large objects (#26416). So only the fields that have a
+    # destructor are remembered, plus the discriminators that select them:
     var dummy = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
     dummy.typ = y.typ
     if ccgIntroducedPtr(c.g.config, dummy, y.typ):
@@ -315,14 +406,13 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
         newTreeIT(nkAddr, c.info, makePtrType(c.fn, x.typ, c.idgen), x), newTreeIT(nkAddr, c.info, makePtrType(c.fn, y.typ, c.idgen), y))
       cond.typ = getSysType(c.g, x.info, tyBool)
       body.add genIf(c, cond, newTreeI(nkReturnStmt, c.info, newNodeI(nkEmpty, c.info)))
-    var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
-    temp.typ = x.typ
-    incl(temp, sfFromGeneric)
-    var v = newNodeI(nkVarSection, c.info)
-    let blob = newSymNode(temp)
-    v.addVar(blob, x)
-    body.add v
-    #body.add newAsgnStmt(blob, x)
+    var decls = newNodeI(nkVarSection, c.info)
+    var save = newNodeI(nkStmtList, c.info)
+    var destroy = newNodeI(nkStmtList, c.info)
+    stashObjFields(c, t, x, decls, save, destroy)
+    if decls.len > 0:
+      body.add decls
+    body.add save
 
     var wasMovedCall = newNodeI(nkCall, c.info)
     wasMovedCall.add(newSymNode(createMagic(c.g, c.idgen, "wasMoved", mWasMoved)))
@@ -331,14 +421,7 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     body.add wasMovedCall
 
     fillBodyObjTImpl(c, t, body, x, y)
-    when false:
-      # does not work yet due to phase-ordering problems:
-      assert t.destructor != nil
-      body.add destructorCall(c.g, t.destructor, blob)
-    let prevKind = c.kind
-    c.kind = attachedDestructor
-    fillBodyObjTImpl(c, t, body, blob, y)
-    c.kind = prevKind
+    body.add destroy
 
   else:
     fillBodyObjTImpl(c, t, body, x, y)
@@ -548,6 +631,11 @@ proc considerUserDefinedOp(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
         op = instantiateGeneric(c, op, t, t.typeInst)
         setAttachedOp(c.g, c.idgen.module, t, attachedWasMoved, op)
 
+      if sfError in op.flags:
+        # like `=copy` and `=sink`: an aggregate cannot be moved if a
+        # field cannot be reset after the move
+        ensureMutable c.fn
+        incl c.fn.flagsImpl, sfError
       #markUsed(c.g.config, c.info, op, c.g.usageSym)
       onUse(c.info, op)
       body.add genWasMovedCall(c, op, x)
@@ -624,6 +712,13 @@ proc setLenSeqCall(c: var TLiftCtx; t: PType; x, y: PNode; noinit = false): PNod
   lenCall.typ = getSysType(c.g, x.info, tyInt)
   let name = if noinit: "setLenUninit" else: "setLen"
   let magic = if noinit: mSetLengthSeqUninit else: mSetLengthSeq
+  if c.c == nil:
+    # Without a sem context `setLen[T]` cannot be instantiated, and
+    # `instantiateGeneric`'s fallback would return the type's attached hook
+    # instead: the very `=copy`/`=dup` being built, which then calls itself
+    # (#26928). Such a hook must be lifted by sem.
+    globalError(c.g.config, c.info, "internal error: cannot instantiate '" &
+      name & "' for " & typeToString(t) & " without a sem context")
   var op = getSysMagic(c.g, x.info, name, magic)
   op = instantiateGeneric(c, op, t, t)
   result = newTree(nkCall, newSymNode(op, x.info), x, lenCall)
@@ -1129,6 +1224,9 @@ proc closureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     of attachedDeepCopy: assert(false, "cannot happen")
     of attachedTrace: discard
     of attachedWasMoved: body.add genBuiltin(c, mWasMoved, "wasMoved", x)
+  else:
+    # the GC manages the environment, as for a `ref`
+    defaultOp(c, t, body, x, y)
 
 proc ownedClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   let xx = genBuiltin(c, mAccessEnv, "accessEnv", x)
@@ -1401,6 +1499,19 @@ proc genTypeFieldCopy(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   yy.typ = xx.typ
   body.add newAsgnStmt(xx, yy)
 
+proc genObjAsgnCheck(c: var TLiftCtx; t: PType; body, y: PNode) =
+  # bug #7002: like refc's `genericAssign`, reject a source whose dynamic type
+  # is a subtype of `t`. Done first, before the destination is modified; the
+  # `return` hands the error to the caller under `--exceptions:goto`.
+  let src = genBuiltin(c, mAccessTypeField, "accessTypeField", y)
+  src.typ = getSysType(c.g, c.info, tyPointer)
+  let dest = genBuiltin(c, mGetTypeInfoV2, "getTypeInfoV2", newNodeIT(nkType, c.info, t))
+  dest.typ = src.typ
+  body.add genIf(c, callCodegenProc(c.g, "isObjAsgnSlicing", c.info, src, dest),
+    newTree(nkStmtList, callCodegenProc(c.g, "raiseObjectAssignmentError", c.info),
+      newTreeI(nkReturnStmt, c.info, newNodeI(nkEmpty, c.info))))
+  c.canRaise = true
+
 proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
               info: TLineInfo; idgen: IdGenerator): PSym =
   if typ.kind == tyDistinct:
@@ -1462,6 +1573,10 @@ proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
     of tyString:
       fillStrOp(a, typ, result.ast[bodyPos], d, src)
     else:
+      if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDup} and
+          not isObjLackingTypeField(skipped) and
+          optTinyRtti in g.config.globalOptions and optObjCheck in g.config.options:
+        genObjAsgnCheck(a, skipped, result.ast[bodyPos], src)
       fillBody(a, typ, result.ast[bodyPos], d, src)
       if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup} and not isObjLackingTypeField(skipped):
         # bug #19205: Do not forget to also copy the hidden type field:

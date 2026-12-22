@@ -33,7 +33,7 @@ when defined(windows):
   when defined(nimPreviewSlimSystem):
     import std/widestrs
 
-  var O_RDWR {.importc: "_O_RDWR", header: "<fcntl.h>".}: cint
+  const O_RDWR = 2
 
   proc c_fdopen(
     filehandle: cint,
@@ -187,7 +187,14 @@ proc createTempDir*(prefix, suffix: string, dir = ""): string =
   let dir = getTempDirImpl(dir)
   for i in 0 ..< maxRetry:
     result = genTempPath(prefix, suffix, dir)
-    if not existsOrCreateDir(result):
-      return
+    when defined(posix):
+      let res = posix.mkdir(result, Mode(S_IRUSR or S_IWUSR or S_IXUSR))
+      if res == 0'i32:
+        return
+      if errno != EEXIST:
+        raiseOSError(osLastError(), result)
+    else:
+      if not existsOrCreateDir(result):
+        return
 
   raise newException(OSError, "Failed to create a temporary directory under directory " & dir)

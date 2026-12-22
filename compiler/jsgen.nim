@@ -1626,10 +1626,21 @@ proc genAddr(p: PProc, n: PNode, r: var TCompRes) =
     of nkHiddenAddr:
       gen(p, n[0], r)
     of nkConv:
-      genAddr(p, n[0], r)
+      # the address of a conversion is the address of its operand
+      let operand = n[0][1]
+      var inner = newNodeIT(n.kind, operand.info, n.typ)
+      inner.add operand
+      genAddr(p, inner, r)
     of nkStmtListExpr:
-      if n.len == 1: gen(p, n[0], r)
-      else: internalError(p.config, n[0].info, "genAddr for complex nkStmtListExpr")
+      # the address of a statement list expression is the address of its last
+      # expression; the preceding statements (e.g. the `var n = c` that
+      # sem puts in front of `n.val`) still have to run first (#16003)
+      let sl = n[0]
+      for i in 0 ..< sl.len - 1:
+        genStmt(p, sl[i])
+      var last = newNodeIT(n.kind, sl.lastSon.info, n.typ)
+      last.add sl.lastSon
+      genAddr(p, last, r)
     of nkCallKinds:
       if n[0].typ.kind == tyOpenArray:
         # 'var openArray' for instance produces an 'addr' but this is harmless:
@@ -2958,6 +2969,39 @@ proc genCast(p: PProc, n: PNode, r: var TCompRes) =
   gen(p, n[1], r)
   if dest.kind == src.kind:
     # no-op conversion
+    return
+  const floatKinds = {tyFloat, tyFloat32, tyFloat64}
+  const bitKinds = floatKinds + {tyInt..tyInt64, tyUInt..tyUInt64}
+  if (dest.kind in floatKinds or src.kind in floatKinds) and
+      dest.kind in bitKinds and src.kind in bitKinds:
+    # `cast` reinterprets the bits (spec), as the C backend does: store the
+    # source in a little-endian buffer and read the destination back from it.
+    if dest.kind in floatKinds and src.kind in floatKinds and dest.size == src.size:
+      return # `float` and `float64`
+    proc isBig(p: PProc; t: PType): bool =
+      t.kind in {tyInt64, tyUInt64} and optJsBigInt64 in p.config.globalOptions
+    proc access(t: PType): string =
+      case t.kind
+      of tyFloat, tyFloat64: "Float64"
+      of tyFloat32: "Float32"
+      of tyInt8: "Int8"
+      of tyInt16: "Int16"
+      of tyUInt8: "Uint8"
+      of tyUInt16: "Uint16"
+      of tyInt, tyInt32, tyInt64:
+        if t.size == 8: "BigInt64" else: "Int32"
+      of tyUInt, tyUInt32, tyUInt64:
+        if t.size == 8: "BigUint64" else: "Uint32"
+      else: ""
+    let srcAcc = access(src)
+    let dstAcc = access(dest)
+    var value = r.res
+    if srcAcc.startsWith("Big") and not isBig(p, src): value = "BigInt($1)" % [value]
+    var read = "v.get$1(0, true)" % [dstAcc]
+    if dstAcc.startsWith("Big") and not isBig(p, dest): read = "Number($1)" % [read]
+    r.res = "(function(){var v = new DataView(new ArrayBuffer(8)); v.set$1(0, $2, true); return $3;})()" %
+      [srcAcc, value, read]
+    r.kind = resExpr
     return
   let toInt = (dest.kind in tyInt..tyInt32)
   let toUint = (dest.kind in tyUInt..tyUInt32)
