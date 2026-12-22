@@ -997,19 +997,27 @@ proc transformReturnStmt(ctx: var Ctx, n: PNode): PNode =
     result.add(ctx.restoreExternExc)
     result.add(n)
 
-proc transformBreaksAndReturns(ctx: var Ctx, n: PNode): PNode =
+proc transformBreaksAndReturns(ctx: var Ctx, n: PNode; inUnsplitLoop = false): PNode =
+  # `inUnsplitLoop` is true inside a `while` that has no yields and thus stays
+  # a real loop.
   result = n
   case n.kind
   of nkSkip: discard
-  of nkBreakStmt: result = ctx.transformBreakStmt(n)
+  of nkBreakStmt:
+    # bug #27084: an unnamed `break` (produced by `liftForLoop`) leaves the
+    # innermost loop. If that loop isn't split, it isn't in `finallyPathStack`
+    # and the break must not be redirected to an enclosing split loop.
+    if not (inUnsplitLoop and n[0].kind == nkEmpty):
+      result = ctx.transformBreakStmt(n)
   # of nkContinueStmt: # By this point all relevant continues should be
   # lowered to breaks in transf.nim.
   of nkReturnStmt:
     if nfNoRewrite notin n.flags:
       result = ctx.transformReturnStmt(n)
   else:
+    let inLoop = inUnsplitLoop or n.kind == nkWhileStmt
     for i in 0..<n.len:
-      n[i] = ctx.transformBreaksAndReturns(n[i])
+      n[i] = ctx.transformBreaksAndReturns(n[i], inLoop)
 
 proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode =
   result = n
