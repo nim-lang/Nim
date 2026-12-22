@@ -3443,7 +3443,9 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         setSon(m.call, formal.position + 1, defaultValue)
     else:
       let arg = m.call[formal.position + 1]
-      if arg != nil and not resolveNilArg(c, m, arg):
+      # `nil` if the container of a `varargs` could not be converted to the
+      # formal type, not even after its last element was added (#27082)
+      if arg == nil or not resolveNilArg(c, m, arg):
         m.state = csNoMatch
         m.firstMismatch.arg = formal.position + 1
         m.firstMismatch.formal = formal
