@@ -806,7 +806,10 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       (et.kind == tyAnything and tfRetType notin et.flags):
     let lookup = cl.typeMap.lookup(et)
     if lookup != nil: return lookup
-    if cl.probing:
+    # a `static` that has its value already, like the bound of an inferred
+    # `array[n, T]`, is not in the bindings and needs none (#27081)
+    if cl.probing and not (et.kind == tyStatic and et.n != nil and
+        not containsGenericType(et)):
       return errorType(cl.c)
 
   case t.kind
