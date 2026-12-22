@@ -212,6 +212,7 @@ jobs:
           echo "CCACHE_INSTALLED=1" >> "$GITHUB_ENV"
 
       - name: 'ccache: restore'
+        id: ccache-restore
         if: runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/restore@v6
         with:
@@ -260,9 +261,11 @@ jobs:
         run: ccache --show-stats
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
+      # A cancelled run saves only when it had restored a cache: cancelled before or during
+      # the restore, it holds next to nothing, and as the newest entry the next run would read it.
       - name: 'ccache: save'
         id: ccache-save
-        if: always() && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
+        if: always() && (!cancelled() || steps.ccache-restore.outputs.cache-matched-key != '') && runner.environment == 'github-hosted' && matrix.buildOnly != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
