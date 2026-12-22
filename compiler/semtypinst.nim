@@ -574,20 +574,16 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
       return
   elif header == t:
     header = instCopyType(cl, t)
-  else:
-    # Only the Sealed copy above separates `header` from `t`. For a mutable
-    # `t` the arguments' flags are propagated into `t` and the clearing
-    # `instCopyType` above follows; do the same clearing here. Otherwise a
-    # concrete instance keeps `tfHasMeta` from its arguments, and outer generic
-    # matching then treats an already concrete proc value as a meta type.
-    header.excl tfInstClearedFlags
 
   # The instantiating module owns the instance (and announces it as an offer):
   # the generic body's module (`t.genericHead.owner`) has no business owning a
   # type that references instantiation-site types — that is the IC parent->child
   # heap leak the write-barrier surfaces.
   result = newType(tyGenericInst, cl.c.idgen, cl.c.module, son = header.genericHead)
-  result.flags = header.flags
+  # `header` can have `tfHasMeta` from an argument not replaced yet (`seq[K]`).
+  # The instance is cached before its body is instantiated, and a type in the
+  # body that refers back to it would keep that flag (#27004).
+  result.flags = header.flags - tfInstClearedFlags
   # be careful not to propagate unnecessary flags here (don't use rawAddSon)
   # ugh need another pass for deeply recursive generic types (e.g. PActor)
   # we need to add the candidate here, before it's fully instantiated for
