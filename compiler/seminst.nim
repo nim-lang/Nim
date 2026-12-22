@@ -417,7 +417,11 @@ proc instantiateProcType(c: PContext, pt: LayeredIdTable,
           # `copyTree` shares types; see the `resulti` comment above.
           def.typ = copyType(def.typ, c.idgen, def.typ.owner)
         def.typ.incl tfNonConstExpr
-      if not isIntLit(def.typ):
+      if def.kind == nkNilLit and def.typ != nil and def.typ.kind in tyTypeClasses:
+        # `x: int | typeof(nil) = nil`: the `nil` takes the instantiated
+        # parameter type, the type class the call bound (#27024)
+        def.typ = nil
+      elif not isIntLit(def.typ):
         def = prepareNode(cl, def)
 
       # allow symchoice since node will be fit later

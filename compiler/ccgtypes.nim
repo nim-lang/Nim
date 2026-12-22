@@ -2051,14 +2051,15 @@ proc genTypeInfoV2OldImpl(m: BModule; t, origType: PType, tiName: Rope; info: TL
       typeEntry.addAssignment(subscript(vTable, $i),
         cCall("hcrGetProc", getModuleDllPath(m, meth), '"' & meth.loc.snippet & '"'))
   elif dispatchMethods.len > 0:
+    # the prototypes first: they give the methods the names the table uses
+    for i in dispatchMethods:
+      genProcPrototype(m, i)
     let vTablePointerName = getTempName(m)
     m.s[cfsVars].addArrayVarWithInitializer(kind = Global,
         name = vTablePointerName,
         elementType = CPointer,
         len = dispatchMethods.len):
       genVTable(m.s[cfsVars], dispatchMethods)
-    for i in dispatchMethods:
-      genProcPrototype(m, i)
     typeEntry.addFieldAssignment(name, "vTable", vTablePointerName)
 
   m.s[cfsTypeInit3].add extract(typeEntry)
