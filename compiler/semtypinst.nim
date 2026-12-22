@@ -86,11 +86,27 @@ proc searchInstTypes*(g: ModuleGraph; key: PType): PType =
       g.recordIcImplDep(inst)
       return inst
 
+proc isTypeClassAlias(genericBody: PType): bool =
+  ## Is it a generic type class like `Foo[T] = seq[T] or set[T]`, or an alias
+  ## of one like `Bar[T] = Foo[T]`? The generic arguments do not determine
+  ## what an instantiation of it is bound to.
+  var t = genericBody
+  var seen: seq[PType] = @[]
+  while t.kind == tyGenericBody:
+    # `type A[T] = A[T]` is illegal but not reported yet:
+    if t in seen: return false
+    seen.add t
+    t = t.typeBodyImpl.skipTypes({tyAlias})
+    if t.kind in {tyGenericInvocation, tyGenericInst}: t = t.genericHead
+  result = t.kind in {tyBuiltInTypeClass, tyCompositeTypeClass, tyAnd, tyOr,
+                      tyNot, tyAnything}
+
 proc cacheTypeInst(c: PContext; inst: PType): bool =
   ## Returns whether `inst` was cached.
   let gt = inst[0]
   let t = if gt.kind == tyGenericBody: gt.typeBodyImpl else: gt
-  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses:
+  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses or
+      isTypeClassAlias(gt):
     return false
   addToGenericCache(c, gt.sym, inst)
   result = true
@@ -616,6 +632,15 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   if cl.probing and newbody.kind == tyError:
     return errorType(cl.c)
   cl.skipTypedesc = oldSkipTypedesc
+
+  if not cl.allowMetaTypes and newbody.kind notin tyTypeClasses and
+      isTypeClassAlias(body):
+    # The type class was bound to a concrete type, so that is the type we want.
+    # `Foo[char]` would be ambiguous: it can stand for both `seq[char]` and
+    # `set[char]`, but a `tyGenericInst` is identified by its arguments (#25346).
+    setToPreviousLayer(cl.typeMap)
+    return newbody
+
   let newbodyFlags = newbody.flags + (t.flags + body.flags - tfInstClearedFlags)
   if newbody.state != Sealed:
     newbody.flags = newbodyFlags
@@ -791,7 +816,7 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
   case t.kind
   of tyGenericInvocation:
     result = handleGenericInvocation(cl, t)
-    if result.kind != tyError and result.last.kind == tyUserTypeClass:
+    if result.kind == tyGenericInst and result.last.kind == tyUserTypeClass:
       result.kind = tyUserTypeClassInst
 
   of tyGenericBody:
