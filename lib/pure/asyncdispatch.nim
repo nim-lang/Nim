@@ -327,8 +327,13 @@ when defined(windows) or defined(nimdoc):
     # atomic regardless of `--threads` (#27045).
     when declared(atomicAddFetch):
       result = atomicAddFetch(memLoc.addr, x, ATOMIC_SEQ_CST)
-    else:
+    elif defined(vcc) or defined(clang_cl):
+      # `_InterlockedExchangeAdd` returns the previous value.
       result = addAndFetch(memLoc.addr, x) + x
+    else:
+      # No atomics known for this compiler: the plain fallback of
+      # `addAndFetch` already returns the new value (#27056).
+      result = addAndFetch(memLoc.addr, x)
   type
     CompletionKey = ULONG_PTR
 
