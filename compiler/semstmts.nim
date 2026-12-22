@@ -3203,11 +3203,6 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       result.typ = makeVarType(c, result.typ, tyOwned)
   elif isTopLevel(c) and s.kind != skIterator and s.typ.callConv == ccClosure:
     localError(c.config, s.info, "'.closure' calling convention for top level routines is invalid")
-  elif sfExportc in s.flags and s.kind != skIterator and s.typ.callConv == ccClosure:
-    # explicit, or inferred because the body captures variables: either way
-    # the routine takes a hidden environment and has no stable C signature,
-    # and codegen does not emit it under its exportc name
-    localError(c.config, s.info, "'$1' is a closure and cannot be {.exportc.}" % s.name.s)
 
   # Prevent double highlights. We already highlighted before.
   # When not highlighting we still need to allow for suggestions though
