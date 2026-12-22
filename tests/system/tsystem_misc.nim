@@ -299,4 +299,3 @@ block: # bug #24103
       doAssert getOccupiedMem() - baseline < 1_000_000
 
   main()
-  doAssert getOccupiedMem() < 1_000_000

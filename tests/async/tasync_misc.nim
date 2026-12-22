@@ -136,7 +136,9 @@ proc main() {.async.} =
   let status = client.recvLine()
   doAssert await status.withTimeout(2000), "no answer within 2 s"
   let line = await status
-  doAssert line.startsWith("HTTP/1.1 413"), "expected 413, got " & line
+  # The server closes without reading the rest of the body. The reset this causes can
+  # discard the answer before the client reads it (seen on Windows); the line is then empty.
+  doAssert line.len == 0 or line.startsWith("HTTP/1.1 413"), "expected 413, got " & line
   doAssert await accepted.withTimeout(2000)
   doAssert not handled
 
