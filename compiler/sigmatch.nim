@@ -766,6 +766,13 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
     f = f
     a = a
 
+  if c.isNoCall and c.callee.kind == tyGenericBody and f.kind == tyGenericParam:
+    # A generic type binds T through a typedesc argument. In a proc signature
+    # that refers to T, the parameter type is the type inside that typedesc.
+    let bound = lookup(c.bindings, f)
+    if bound != nil and bound.kind == tyTypeDesc and bound.len > 0:
+      f = bound.base
+
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
     if aResolved != nil:
