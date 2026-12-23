@@ -1205,8 +1205,11 @@ proc format(client: HttpClient | AsyncHttpClient,
 proc override(fallback, override: HttpHeaders): HttpHeaders =
   # Right-biased map union for `HttpHeaders`
 
-  result = newHttpHeaders()
-  # Copy by value
+  # Copy by value. The whole object is copied so that the title case setting
+  # is kept; otherwise lookups in the result would miss title case keys.
+  result = HttpHeaders()
+  result[] = fallback[]
+  result.table = newTable[string, seq[string]]()
   result.table[] = fallback.table[]
 
   if override.isNil:
@@ -1264,8 +1267,14 @@ proc requestAux(client: HttpClient | AsyncHttpClient, url: Uri,
         newHeaders["Content-Length"] = "0"
 
   if dropCredentials:
-    for key in ["Authorization", "Cookie", "Host"]:
-      newHeaders.del(key)
+    # Compare case insensitively instead of using `del`: keys that were written
+    # to the public `table` directly can have any case.
+    var toDrop: seq[string] = @[]
+    for key in newHeaders.table.keys:
+      if key.toLowerAscii in ["authorization", "cookie", "host"]:
+        toDrop.add key
+    for key in toDrop:
+      newHeaders.table.del(key)
 
   if not newHeaders.hasKey("user-agent") and client.userAgent.len > 0:
     newHeaders["User-Agent"] = client.userAgent
