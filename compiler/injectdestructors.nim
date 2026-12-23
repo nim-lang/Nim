@@ -27,7 +27,8 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 from vmlayout import hasPayloads
-from trees import exprStructuralEquivalent, getRoot, isCursor, whichPragma, getPotentialWrites,
+from trees import exprStructuralEquivalent, getMagic, getRoot, isCursor, whichPragma,
+  getPotentialWrites,
   errorPragmaMessage
 
 type
@@ -1186,6 +1187,45 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     "can be part of a cycle" &
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
+proc sinksHooklessPayload(c: Con; t: PType): bool =
+  ## Without `optSeqDestructors` the C code generators do not use hooks for
+  ## strings and seqs. `sink` still means that the caller passes a value that
+  ## the callee owns.
+  result = not c.graph.vmInjecting and
+    optSeqDestructors notin c.graph.config.globalOptions and
+    c.graph.config.backend != backendJs and
+    t.skipTypes(abstractInst).kind in {tyString, tySequence}
+
+proc isOwnedLocation(n: PNode; c: Con): bool =
+  ## A `let` can be a shallow copy of a container's element, a `var` cannot.
+  result = n.kind == nkSym and n.sym.owner == c.owner and
+    (n.sym.kind == skVar or isSinkParam(n.sym)) and
+    {sfGlobal, sfThread, sfCursor} * n.sym.flags == {}
+
+proc passHooklessPayload(n: PNode; c: var Con; s: var Scope): PNode =
+  ## Passes the string or seq `n` to a `sink` parameter, see
+  ## `sinksHooklessPayload`.
+  if n.kind == nkStmtListExpr:
+    template process(child, s): untyped = passHooklessPayload(child, c, s)
+    handleNestedTempl(n, process)
+  elif n.kind in nkCallKinds and (
+      # other magics can return their argument as is
+      getMagic(n) in {mNone, mMove, mNewString, mNewStringOfCap, mArrToSeq, mConStrStr} or
+      (n.getMagic == mEnsureMove and isOwnedLocation(n[1], c))) and
+      n.typ.kind notin {tyVar, tyLent}:
+    result = p(n, c, s, sinkArg)
+  elif isOwnedLocation(n, c) and isLastReadImpl(n, c, s):
+    result = n
+  else:
+    result = newNodeIT(nkStmtListExpr, n.info, n.typ)
+    let tmp = c.getTemp(s, n.typ.skipTypes({tySink}), n.info, needsInit = true)
+    # not `nkFastAsgn`, that is a shallow copy:
+    if n.kind in exprBranchKinds:
+      result.add distributeAsgn(nkAsgn, tmp, n, c, s)
+    else:
+      result.add newTreeI(nkAsgn, n.info, tmp, p(n, c, s, normal))
+    result.add tmp
+
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
        inConstr = ConstrField()): PNode =
   # only a statement directly in a statement list has a previous statement:
@@ -1347,6 +1387,10 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         for i in 1..<n.len:
           if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
+          elif i < L and isSinkTypeForParam(parameters[i]) and
+              n.getMagic == mNone and
+              sinksHooklessPayload(c, parameters[i]) and not hasDestructor(c, n[i].typ):
+            result[i] = passHooklessPayload(n[i], c, s)
           elif i < L and (isSinkTypeForParam(parameters[i]) or inSpawn > 0):
             result[i] = p(ownedToUnowned(c, n[i], parameters[i]), c, s, sinkArg)
           else:
@@ -1479,6 +1523,11 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         # creating pointless temporaries for expression-based control flow.
         let dest = p(n[0], c, s, mode)
         result = distributeAsgn(n.kind, dest, n[1], c, s)
+      elif n[1].kind == nkSym and isSinkParam(n[1].sym) and
+          sinksHooklessPayload(c, n[1].typ) and isOwnedLocation(n[1], c) and
+          isLastReadImpl(n[1], c, s):
+        # we own the parameter's payload and do not need it anymore:
+        result = newTreeI(nkFastAsgn, n.info, p(n[0], c, s, mode), n[1])
       else:
         result = copyNode(n)
         result.add p(n[0], c, s, mode)
@@ -1909,9 +1958,8 @@ proc injectDestructorCalls*(g: ModuleGraph; idgen: IdGenerator; owner: PSym; n: 
       let t = params[i].sym.typ
       if isSinkTypeForParam(t):
         let baseType = t.skipTypes({tySink})
-        if sfCallerOwnsCopy in params[i].sym.flags and not g.vmInjecting:
-          discard "the caller passed a value that we own, see ccgcalls.genArg"
-        elif baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject}:
+        if baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject} and
+            not sinksHooklessPayload(c, baseType):
           sinkParams.add params[i].sym
         if hasDestructor(c, baseType):
           scope.final.add c.genDestroy(params[i])

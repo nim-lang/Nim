@@ -422,38 +422,6 @@ proc genArgStringToCString(p: BProc, n: PNode; result: var Builder; needsTmp: bo
   let ra = if p.config.usesSso(): byRefLoc(p, tmp) else: tmp.rdLoc
   result.addCall(cgsymValue(p.module, "nimToCStringConv"), ra)
 
-proc isOwnedTemporary(n: PNode): bool =
-  ## `n` produces a string or seq that nobody else has access to.
-  case n.kind
-  of nkCallKinds:
-    # magics like `mStrToStr` or `mEnsureMove` can return their argument as is
-    result = n.typ != nil and n.typ.kind notin {tyVar, tyLent} and
-      n.getMagic in {mNone, mMove, mNewString, mNewStringOfCap, mArrToSeq,
-                     mConStrStr}
-  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
-    result = isOwnedTemporary(n.secondSon)
-  of nkStmtListExpr:
-    result = n.len > 0 and isOwnedTemporary(n.lastSon)
-  else:
-    result = false
-
-proc needsSinkCopy(p: BProc; n: PNode; param: PSym; call: PNode): bool =
-  ## The caller's part of `sfCallerOwnsCopy`.
-  if optSeqDestructors in p.config.globalOptions or
-      not isSinkTypeForParam(param.typ) or
-      param.typ.skipTypes(abstractInst).kind notin {tyString, tySequence} or
-      hasDestructor(param.typ.skipTypes({tySink})):
-    return false
-  let callee = call.firstSon
-  if callee.kind == nkSym and callee.sym.kind in routineKinds:
-    let params = callee.sym.typ.n
-    result = param.position + 1 < params.len and
-      sfCallerOwnsCopy in params[param.position + 1].sym.flags
-  else:
-    # an indirect call, we cannot know what the proc does with the parameter
-    result = true
-  result = result and not isOwnedTemporary(n)
-
 proc genArg(p: BProc, n: PNode, param: PSym; call: PNode; result: var Builder; needsTmp = false) =
   var a: TLoc
   if n.kind == nkStringToCString:
@@ -490,11 +458,6 @@ proc genArg(p: BProc, n: PNode, param: PSym; call: PNode; result: var Builder; n
       addAddrLoc(p.config, a, result)
     else:
       addRdLoc(a, result)
-  elif needsSinkCopy(p, n, param, call):
-    a = initLocExpr(p, n)
-    var tmp = getTemp(p, param.typ.skipTypes({tySink}))
-    genAssignment(p, tmp, a, {needToCopy})
-    addRdLoc(tmp, result)
   else:
     a = initLocExprSingleUse(p, n)
     if param.typ.kind in {tyVar, tyPtr, tyRef, tySink}:

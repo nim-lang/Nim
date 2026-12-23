@@ -6,6 +6,8 @@ discard """
 # bug #27098: moving a `sink` parameter must not copy it, but a value that the
 # caller still uses must not be shared with the callee either.
 
+import std/tables
+
 template address(x: untyped): uint = cast[uint](addr x[0])
 
 type
@@ -47,6 +49,18 @@ proc passOn(msg: sink seq[int]) =
 
 proc putDist(msg: sink Dist) = intStore = seq[int](move(msg))
 
+type Obj = object
+  s: string
+  data: seq[int]
+
+proc plainPut(msg: sink seq[int]) = intStore = msg
+proc plainTwice(msg: sink seq[int]): seq[int] =
+  intStore = msg
+  result = msg
+proc setField(o: var Obj; s: sink string; d: sink seq[int]) =
+  o.s = s
+  o.data = d
+
 proc getLent(x: seq[int]): lent seq[int] = x
 proc getVar(x: var seq[int]): var seq[int] = x
 
@@ -83,6 +97,76 @@ proc moves =
     let indirect = hop1
     indirect(move(m))
     doAssert address(store) == p
+
+  block: # the last read of a variable is a move:
+    var m = newSeq[int](1024)
+    let p = address(m)
+    plainPut(m)
+    doAssert address(intStore) == p
+  block:
+    var t: Table[string, seq[int]]
+    var m = newSeq[int](1024)
+    let p = address(m)
+    t["a"] = move(m)
+    doAssert address(t["a"]) == p
+
+proc loops =
+  var elems = @[@[1], @[2]]
+  for e in elems:
+    put(e)
+    intStore[0] = 50
+  for e in mitems(elems):
+    put(e)
+    intStore[0] = 50
+  doAssert elems == @[@[1], @[2]]
+  let e = elems[0]
+  put(e)
+  intStore[0] = 50
+  doAssert elems == @[@[1], @[2]]
+  var acc = @[0]
+  for i in 1..3:
+    put(acc)
+    acc[0] = i
+    doAssert intStore == @[i-1]
+
+type Base = ref object of RootObj
+type Derived = ref object of Base
+method m(b: Base; x: sink seq[int]) {.base.} = discard
+method m(b: Derived; x: sink seq[int]) = intStore = move(x)
+
+proc moreCopies =
+  var a = @[1, 2, 3]
+  plainPut(a)
+  a[0] = 9
+  doAssert intStore == @[1, 2, 3]
+  var b = plainTwice(a)
+  b[0] = 4
+  doAssert intStore == @[9, 2, 3]
+  doAssert a == @[9, 2, 3]
+  let base: Base = Derived()
+  base.m(a)
+  a[0] = 8
+  doAssert intStore == @[9, 2, 3]
+  var o: Obj
+  var s = "abc"
+  o.setField(s, a)
+  s[0] = 'X'
+  a[0] = 1
+  doAssert o == Obj(s: "abc", data: @[8, 2, 3])
+  var t: Table[string, seq[int]]
+  t[s] = a
+  s[0] = 'Y'
+  a[0] = 2
+  doAssert t["Xbc"] == @[1, 2, 3]
+  var inner = proc () = put(a)
+  inner()
+  a[0] = 3
+  doAssert intStore == @[2, 2, 3]
+
+var g = @[1, 2, 3]
+put(g)
+g[0] = 9
+doAssert intStore == @[1, 2, 3]
 
 proc copies =
   var a = @[1, 2, 3]
@@ -145,6 +229,8 @@ proc copies =
 
 moves()
 copies()
+moreCopies()
+loops()
 
 static:
   # the VM does not rely on the code generator's copies:

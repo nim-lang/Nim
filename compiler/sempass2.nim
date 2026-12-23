@@ -150,6 +150,7 @@ proc createTypeBoundOps(tracked: PEffects, typ: PType; info: TLineInfo; explicit
       tracked.canRaiseDefect = true
       break
   if tracked.config.selectedGC == gcRefc or
+      tracked.config.backend != backendJs or
       optSeqDestructors in tracked.config.globalOptions or
       tfHasAsgn in typ.flags:
     tracked.owner.incl sfInjectDestructors
@@ -1972,33 +1973,6 @@ proc hasRealBody(s: PSym): bool =
   ## which is not a real implementation, refs #14314
   result = {sfForward, sfImportc} * s.flags == {}
 
-proc markOwnedSinkParams(conf: ConfigRef; s: PSym; body: PNode) =
-  ## Without `optSeqDestructors` strings and seqs have no hooks, so nobody
-  ## copies an argument that is passed to a `sink` parameter. If the proc moves
-  ## or mutates the parameter, the copy is up to the caller: only the caller
-  ## knows whether the argument is a temporary that needs no copy (bug #27098).
-  ## Parameters that are not marked here are copied by the proc itself, see
-  ## `injectdestructors.addSinkCopy`.
-  if optSeqDestructors in conf.globalOptions or conf.backend == backendJs or
-      s.kind notin {skProc, skFunc, skConverter} or
-      # these can be called without `ccgcalls.genArg`:
-      s.flags * {sfImportc, sfExportc, sfCompilerProc} != {}:
-    return
-  var candidates: seq[PSym] = @[]
-  let params = s.typ.n
-  for i in 1..<params.len:
-    let param = params[i].sym
-    if isSinkTypeForParam(param.typ) and
-        param.typ.skipTypes(abstractInst).kind in {tyString, tySequence} and
-        not hasDestructor(param.typ.skipTypes({tySink})):
-      candidates.add param
-  if candidates.len > 0:
-    var writes: seq[PNode] = @[]
-    getPotentialWrites(body, false, writes)
-    for w in writes:
-      for param in candidates:
-        if w.sym.id == param.id: param.incl sfCallerOwnsCopy
-
 proc trackProc*(c: PContext; s: PSym, body: PNode) =
   let g = c.graph
   when defined(nimsuggest):
@@ -2045,8 +2019,6 @@ proc trackProc*(c: PContext; s: PSym, body: PNode) =
         createTypeBoundOps(t, typ, param.info)
       if isOutParam(typ) and param.id notin t.init and s.magic == mNone:
         message(g.config, param.info, warnProveInit, param.name.s)
-
-    markOwnedSinkParams(g.config, s, body)
 
   if not isEmptyType(s.typ.returnType) and
      (s.typ.returnType.requiresInit or s.typ.returnType.skipTypes(abstractInst).kind == tyVar or
