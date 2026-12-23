@@ -259,7 +259,7 @@ else:
     elif y != y: y
     elif x < y: x
     elif y < x: y
-    else: (cast[float32](cast[uint32](x) or cast[uint32](y)))
+    else: cast[float32](cast[uint32](x) or cast[uint32](y))
       # x == y: identical bits, except for the zeros, where the sign decides
   proc min*(x, y: float64): float64 {.noSideEffect, inline.} =
     ## IEEE 754-2019 `minimum`: a NaN operand propagates, and the zero tie
@@ -268,7 +268,7 @@ else:
     elif y != y: y
     elif x < y: x
     elif y < x: y
-    else: (cast[float64](cast[uint64](x) or cast[uint64](y)))
+    else: cast[float64](cast[uint64](x) or cast[uint64](y))
       # x == y: identical bits, except for the zeros, where the sign decides
 proc min*[T: not SomeFloat](x, y: T): T {.inline.} =
   ## Generic minimum operator of 2 values based on `<=`.
@@ -298,7 +298,7 @@ else:
     elif y != y: y
     elif y < x: x
     elif x < y: y
-    else: (cast[float32](cast[uint32](x) and cast[uint32](y)))
+    else: cast[float32](cast[uint32](x) and cast[uint32](y))
       # x == y: identical bits, except for the zeros, where the sign decides
   proc max*(x, y: float64): float64 {.noSideEffect, inline.} =
     ## IEEE 754-2019 `maximum`: a NaN operand propagates, and the zero tie
@@ -307,7 +307,7 @@ else:
     elif y != y: y
     elif y < x: x
     elif x < y: y
-    else: (cast[float64](cast[uint64](x) and cast[uint64](y)))
+    else: cast[float64](cast[uint64](x) and cast[uint64](y))
       # x == y: identical bits, except for the zeros, where the sign decides
 proc max*[T: not SomeFloat](x, y: T): T {.inline.} =
   ## Generic maximum operator of 2 values based on `<=`.
