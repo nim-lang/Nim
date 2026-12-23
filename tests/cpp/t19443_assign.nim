@@ -4,7 +4,8 @@ discard """
 """
 
 # Locals that are still declared at the top of their scope and assigned later,
-# see t19443. They need an accessible `operator=`.
+# see t19443. This class has an accessible `operator=`, for one without see
+# t19443_overwrite.
 {.passC: "-DT19443_PUBLIC_ASSIGN".}
 
 type

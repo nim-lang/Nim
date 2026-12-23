@@ -129,6 +129,13 @@ proc flushStrSyncs(p: BProc; mark: int) =
     p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "completeStore"), p.strSyncs[i])
   p.strSyncs.setLen(mark)
 
+proc isConstructedCpp(a: TLoc): bool
+
+proc isRawCppMemory(p: BProc; d: TLoc): bool =
+  ## The callee assumes that its result contains C++ objects already.
+  result = p.module.compileToCpp and d.k != locNone and d.t != nil and
+    isOrHasImportedCppType(d.t) and not isConstructedCpp(d)
+
 proc fixupCall(p: BProc, le, ri: PNode, d: var TLoc,
                result: var Builder, call: var CallBuilder; mark: int) =
   let canRaise = p.config.exc == excGoto and canRaiseDisp(p, ri.firstSon)
@@ -142,7 +149,8 @@ proc fixupCall(p: BProc, le, ri: PNode, d: var TLoc,
       flags.incl needTempForOpenArray
     if isInvalidReturnType(p.config, typ):
       # beware of 'result = p(result)'. We may need to allocate a temporary:
-      if d.k in {locTemp, locNone} or not preventNrvo(p, d.lode, le, ri):
+      if (d.k in {locTemp, locNone} or not preventNrvo(p, d.lode, le, ri)) and
+          not isRawCppMemory(p, d):
         # Great, we can use 'd':
         if d.k == locNone: d = getResultTemp(p, ri, typ.returnType)
         elif d.k notin {locTemp} and not hasNoInit(ri):
@@ -622,7 +630,8 @@ proc genClosureCall(p: BProc, le: PNode, ri: PNode, d: var TLoc) =
   if typ.returnType != nil:
     if isInvalidReturnType(p.config, typ):
       # beware of 'result = p(result)'. We may need to allocate a temporary:
-      if d.k in {locTemp, locNone} or not preventNrvo(p, d.lode, le, ri):
+      if (d.k in {locTemp, locNone} or not preventNrvo(p, d.lode, le, ri)) and
+          not isRawCppMemory(p, d):
         # Great, we can use 'd':
         if d.k == locNone:
           d = getResultTemp(p, ri, typ.returnType)

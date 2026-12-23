@@ -296,6 +296,11 @@ proc isImportedCppType*(t: PType): bool =
   result = (t.sym != nil and sfInfixCall in t.sym.flags) or
            (x.sym != nil and sfInfixCall in x.sym.flags)
 
+proc isImportedCppTypePredicate(t: PType): bool = isImportedCppType(t)
+
+proc isOrHasImportedCppType*(typ: PType): bool =
+  searchTypeFor(typ.skipTypes({tyRef}), isImportedCppTypePredicate)
+
 proc isObjectWithTypeFieldPredicate(t: PType): bool =
   result = t.kind == tyObject and t.baseClass == nil and
       not (t.sym != nil and {sfPure, sfInfixCall} * t.sym.flags != {}) and

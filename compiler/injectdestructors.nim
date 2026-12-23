@@ -27,7 +27,7 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 from vmlayout import hasPayloads
-from ccgutils import stmtsContainPragma
+from ccgutils import stmtsContainPragma, isConstructedCpp
 from trees import exprStructuralEquivalent, getRoot, isCursor, whichPragma, getPotentialWrites,
   errorPragmaMessage
 
@@ -436,6 +436,21 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
           constr.add it
       result.add c.genDestroy(dest)
       result.add newTree(nkFastAsgn, dest, constr)
+    elif op != nil and sfOverridden notin op.flags and
+        c.graph.config.backend == backendCpp and not c.graph.vmInjecting and
+        isOrHasImportedCppType(t) and isConstructedCpp(dest):
+      # The generated `=sink` does not know what its `dest` points to. Here it is a
+      # C++ object, which the code generator can replace without `operator=`.
+      result = newNodeI(nkStmtList, dest.info)
+      var value = ri
+      if ri.kind != nkSym:
+        let tmp = newSym(skLet, getIdent(c.graph.cache, "sinkTmp"), c.idgen, c.owner, ri.info)
+        tmp.typ = dest.typ
+        value = newSymNode(tmp)
+        result.add newTree(nkLetSection,
+          newTree(nkIdentDefs, value, newNodeI(nkEmpty, ri.info), ri))
+      result.add c.genDestroy(dest)
+      result.add newTree(nkFastAsgn, dest, value)
     elif op != nil:
       result = c.genOp(t, attachedSink, dest, ri)
       result.add ri
