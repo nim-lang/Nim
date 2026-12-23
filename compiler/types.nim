@@ -1236,6 +1236,10 @@ proc getSize*(conf: ConfigRef; typ: PType): BiggestInt =
   computeSizeAlign(conf, typ)
   result = typ.size
 
+proc isTooLargeToReturn*(conf: ConfigRef; t: PType): bool =
+  ## The code generator passes a pointer to the result to a Nim proc instead.
+  result = getSize(conf, t) > conf.target.floatSize*3
+
 proc setImportedTypeSize*(conf: ConfigRef, t: PType, size: int) =
   t.size = size
   if tfPacked in t.flags or size <= 1:

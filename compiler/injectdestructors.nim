@@ -924,6 +924,8 @@ proc markFreshDeref(prev, asgn: PNode) =
       isFreshAlloc(it[2]) and not mentions(asgn[1], it[0].sym):
     le.flags.incl nfFreshDeref
 
+proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrCopyFlag]): PNode
+
 proc wantsCppInit(c: Con; it: PNode): bool =
   ## Whether `it` declares a local whose first value has to reach the C++ code
   ## generator as the initializer of the declaration. `T x; x = y` is not the
@@ -1001,9 +1003,12 @@ proc isCppInitializer(n: PNode): bool =
   ## that would have to be copied, which a move-only class does not support.
   case n.kind
   of nkSym: result = true
-  of nkCallKinds:
-    result = n[0].kind == nkSym and n[0].sym.kind in routineKinds and
-      n[0].sym.magic == mNone
+  of nkDotExpr, nkObjDownConv, nkObjUpConv, nkHiddenDeref, nkDerefExpr:
+    result = isCppInitializer(n[0])
+  of nkBracketExpr:
+    result = n[0].typ.skipTypes(abstractInst).kind == tyTuple and isCppInitializer(n[0])
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv: result = isCppInitializer(n[1])
+  of nkCallKinds: result = n[0].kind != nkSym or n[0].sym.magic == mNone
   else: result = false
 
 proc declareWithCppInit(n: PNode; i: int; c: var Con; s, rest: var Scope; res: PNode): bool =
@@ -1021,7 +1026,13 @@ proc declareWithCppInit(n: PNode; i: int; c: var Con; s, rest: var Scope; res: P
   let firstFinal = s.final.len
   pVarTopLevel(v, c, s, res)
   let afterFinal = s.final.len
-  let value = moveOrCopy(v, it[2], c, s, {IsDecl})
+  var value: PNode = nil
+  if it[2].kind in nkCallKinds and it[2].len == 2 and it[2][0].kind == nkSym and
+      it[2][0].sym.magic == mMove:
+    # `var x = src; wasMoved(src)` needs no temporary
+    let src = if it[2][1].kind in {nkHiddenAddr, nkAddr}: it[2][1][0] else: it[2][1]
+    value = genMoveOutOf(c, s, v, src, {IsDecl})
+  if value == nil: value = moveOrCopy(v, it[2], c, s, {IsDecl})
   let asgn = if value.kind == nkStmtList and value.len > 0: value[0] else: value
   if asgn.kind == nkFastAsgn and asgn[0] == v and isCppInitializer(asgn[1]):
     s.vars.delete firstVar
@@ -1493,7 +1504,13 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       if canRaise(n[0]): s.needsTry = true
       # A raising call needs owned storage even when its value is consumed: the
       # callee can partially initialize the result before control unwinds.
-      if mode == normal or (canRaise(n[0]) and inSpawn == 0):
+      # An imported C++ class that is returned by value does not exist if the call
+      # raises a C++ exception.
+      if mode == normal or (canRaise(n[0]) and inSpawn == 0 and
+          not (c.graph.config.backend == backendCpp and
+               c.graph.config.exc == excCpp and not c.graph.vmInjecting and
+               n.typ != nil and isImportedCppType(n.typ) and
+               not isTooLargeToReturn(c.graph.config, n.typ))):
         if result.typ != nil and result.typ.kind notin {tyOpenArray, tyVarargs}:
           # Returns of openarray types shouldn't be destroyed
           # bug #19435; # bug #23247

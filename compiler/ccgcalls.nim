@@ -642,6 +642,15 @@ proc genClosureCall(p: BProc, le: PNode, ri: PNode, d: var TLoc) =
         flushStrSyncs(p, mark)
         if canRaise: raiseExit(p)
         genAssignment(p, d, tmp, {}) # no need for deep copying
+    elif p.module.compileToCpp and lfSingleUse in d.flags and
+        p.strSyncs.len <= mark and not canRaise:
+      # no temporary, see `fixupCall`
+      let rp = rdLoc(op)
+      let pars = extract(params)
+      d.k = locCall
+      d.snippet = if tfIterator in typ.flags: callIter(rp, pars)
+                  else: callProc(rp, pars, rawProc)
+      excl d.flags, lfSingleUse
     elif isHarmlessStore(p, canRaise, d):
       if d.k == locNone: d = getTemp(p, typ.returnType)
       assert(d.t != nil)        # generate an assignment to d:

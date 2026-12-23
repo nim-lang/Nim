@@ -324,8 +324,7 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   if isProc:
     rettype = rettype.returnType
     isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
-  if rettype == nil or (isAllowedCall and
-                    getSize(conf, rettype) > conf.target.floatSize*3):
+  if rettype == nil or (isAllowedCall and isTooLargeToReturn(conf, rettype)):
     result = true
   else:
     case mapType(conf, rettype, false)

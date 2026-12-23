@@ -24,6 +24,12 @@ private:
 private:
   void born() { if (!tracker().live.insert(this).second) ++tracker().errors; }
 };
+struct TrackedPair {
+  Tracked a, b;
+  TrackedPair(int i, int j): a(i), b(j) {}
+};
+inline Tracked makeTracked(int i) { if (i < 0) throw i; return Tracked(i); }
+inline void resetTracked(Tracked& t) { Tracked::check(&t); t.id = 0; }
 inline void checkTracked(const Tracked& t) { Tracked::check(&t); }
 inline int liveTracked() { return (int)tracker().live.size(); }
 inline int errorsTracked() { return tracker().errors; }
