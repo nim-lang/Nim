@@ -1691,6 +1691,27 @@ proc genDefault(p: BProc; n: PNode; d: var TLoc) =
   if d.k == locNone: d = getTemp(p, n.typ, needsInit=true)
   else: resetLoc(p, d)
 
+proc constructCapturedCppVars(p: BProc; env: TLoc; envType: PType) =
+  ## The variables of an imported C++ class that a closure captures live in its
+  ## environment. The memory of the environment is not an object of that class yet:
+  ## like the declaration of a local, construct them before anything assigns to
+  ## or destroys them.
+  let obj = envType.skipTypes(abstractInst)
+  if obj.kind != tyObject or obj.n == nil: return
+  for it in obj.n:
+    if it.kind == nkSym and sfCapturedLocal in it.sym.flags and
+        sfNoInit notin it.sym.flags and not hasNoInit(it.sym.typ) and
+        it.sym.typ.skipTypes(abstractInst).kind in {tyObject, tyTuple} and
+        isOrHasImportedCppType(it.sym.typ) and
+        analyseObjectWithTypeField(it.sym.typ) == frNone:
+      p.module.includeHeader("<new>")
+      var didGenTemp = false
+      let td = getTypeDesc(p.module, it.sym.typ, dkVar)
+      let init = genCppInitializer(p.module, p, it.sym.typ, didGenTemp)
+      let field = dotField(cDeref(rdLoc(env)), it.sym.loc.snippet)
+      p.s(cpsStmts).addStmt():
+        p.s(cpsStmts).add("::new (" & cCast(CPointer, cAddr(field)) & ") " & td & init)
+
 proc rawGenNew(p: BProc, a: var TLoc, sizeExpr: Rope; needsInit: bool) =
   var sizeExpr = sizeExpr
   let typ = a.t
@@ -1763,6 +1784,7 @@ proc rawGenNew(p: BProc, a: var TLoc, sizeExpr: Rope; needsInit: bool) =
       genAssignment(p, a, b, {})
   # set the object type:
   genObjectInit(p, cpsStmts, bt, a, constructRefObj)
+  if p.module.compileToCpp: constructCapturedCppVars(p, a, bt)
 
 proc genNew(p: BProc, e: PNode) =
   var a: TLoc = initLocExpr(p, e.secondSon)

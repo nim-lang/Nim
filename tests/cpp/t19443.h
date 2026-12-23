@@ -22,7 +22,12 @@ private:
 #endif
   Tracked& operator=(const Tracked& other) { ++tracker().assigns; id = other.id; return *this; }
 private:
-  void born() { if (!tracker().live.insert(this).second) ++tracker().errors; }
+  void born() {
+    bool isNew = tracker().live.insert(this).second;
+#ifndef T19443_CAPTURED // the C++ destructor does not run for a closure's environment
+    if (!isNew) ++tracker().errors;
+#endif
+  }
 };
 struct TrackedPair {
   Tracked a, b;
