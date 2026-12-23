@@ -312,10 +312,20 @@ else:
     proc interlockedXor(location: pointer; value: int32): int32 {.importc: "_InterlockedXor".}
     proc interlockedXor(location: pointer; value: int64): int64 {.importc: "_InterlockedXor64".}
 
-    proc fence(order: MemoryOrderKind): int64 {.importc: "_ReadWriteBarrier()".}
-    proc signalFence(order: MemoryOrderKind): int64 {.importc: "_ReadWriteBarrier()".}
+    proc interlockedIncrement(location: ptr clong): clong {.importc: "_InterlockedIncrement".}
+    proc readWriteBarrier() {.importc: "_ReadWriteBarrier".}
 
     {.pop.}
+
+    proc fence*(order: MemoryOrder) {.inline.} =
+      when order != moRelaxed:
+        # `_ReadWriteBarrier` only stops the compiler from reordering, so use an
+        # interlocked operation on a dummy, which is a full memory barrier.
+        var guard: clong
+        discard interlockedIncrement(addr guard)
+    proc signalFence*(order: MemoryOrder) {.inline.} =
+      when order != moRelaxed:
+        readWriteBarrier()
 
     proc testAndSet*(location: var AtomicFlag; order: MemoryOrder = moSequentiallyConsistent): bool =
       interlockedOr(addr(location), 1'i8) == 1'i8
