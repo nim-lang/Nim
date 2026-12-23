@@ -70,6 +70,7 @@ type
     coerceDistincts*: bool   # this is an explicit coercion that can strip away
                              # a distrinct type
     typedescMatched*: bool
+    inferredProcValueTypedescSubject: bool
     isNoCall*: bool          # misused for generic type instantiations C[T]
     inferredTypes: seq[PType] # inferred types during the current signature
                               # matching. they will be reset if the matching
@@ -745,7 +746,7 @@ proc inconsistentVarTypes(f, a: PType): bool {.inline.} =
     (f.kind in {tyVar, tyLent, tySink} or a.kind in {tyVar, tyLent, tySink})) or
     isOutParam(f) != isOutParam(a)
 
-proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
+proc procParamTypeRel(c: var TCandidate; f, a: PType; inferSubject: bool): TTypeRelation =
   ## For example we have:
   ##   ```nim
   ##   proc myMap[T,S](sIn: seq[T], f: proc(x: T): S): seq[S] = ...
@@ -765,6 +766,28 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
   var
     f = f
     a = a
+
+  if inferSubject and f.kind == tyTypeDesc and a.kind == tyTypeDesc and
+      f.len > 0 and a.len > 0 and f.base.kind != tyNone and
+      not containsGenericType(f.base):
+    if a.base.kind == tyGenericParam:
+      let subject = lookup(c.bindings, a.base)
+      if subject == nil:
+        if typeRel(c, a.base, f.base, {trNoCovariance}) < isGeneric:
+          return isNone
+      elif not sameType(subject, f.base):
+        return isNone
+      if tfImplicitTypeParam in a.flags:
+        let descriptor = lookup(c.bindings, a)
+        if descriptor == nil:
+          put(c, a, f)
+        elif descriptor.kind != tyTypeDesc or not sameType(descriptor.base, f.base):
+          return isNone
+      c.inferredProcValueTypedescSubject = true
+      return isInferred
+    if c.inferredProcValueTypedescSubject and
+        a.base.kind != tyNone and not containsGenericType(a.base):
+      return typeRel(c, f.base, a.base, {trDontBind, trNoCovariance})
 
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
@@ -837,8 +860,12 @@ proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
     if f.flags * {tfIterator} != a.flags * {tfIterator}:
       return isNone
 
+    let inferSubject = c.call == nil and c.calleeSym == nil and not c.isNoCall and
+      f.callConv == a.callConv and f.callConv != ccClosure and
+      (c.inferredProcValueTypedescSubject or
+       a.owner != nil and a.owner.isGenericRoutineStrict)
     template checkParam(f, a) =
-      result = minRel(result, procParamTypeRel(c, f, a))
+      result = minRel(result, procParamTypeRel(c, f, a, inferSubject))
       if result == isNone: return
 
     # Note: We have to do unification for the parameters before the
