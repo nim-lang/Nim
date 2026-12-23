@@ -745,7 +745,7 @@ proc inconsistentVarTypes(f, a: PType): bool {.inline.} =
     (f.kind in {tyVar, tyLent, tySink} or a.kind in {tyVar, tyLent, tySink})) or
     isOutParam(f) != isOutParam(a)
 
-proc procParamTypeRel(c: var TCandidate; f, a: PType; matchTypedesc, inferTypedesc: bool): TTypeRelation =
+proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
   ## For example we have:
   ##   ```nim
   ##   proc myMap[T,S](sIn: seq[T], f: proc(x: T): S): seq[S] = ...
@@ -765,21 +765,6 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType; matchTypedesc, inferTypede
   var
     f = f
     a = a
-
-  if matchTypedesc and f.kind == tyTypeDesc and a.kind == tyTypeDesc and
-      f.base.kind != tyNone and a.base.kind != tyNone and
-      not containsGenericType(f.base) and not containsGenericType(a.base):
-    # A typedesc remains a metatype after its subject has been resolved.
-    let relation = typeRel(c, f.base, a.base, {trDontBind, trNoCovariance})
-    if relation < isGeneric: return isNone
-    if inferTypedesc and tfImplicitTypeParam in a.flags:
-      let previous = lookup(c.bindings, a)
-      if previous == nil:
-        put(c, a, f)
-      elif previous.kind != tyTypeDesc or not sameType(previous.base, f.base):
-        return isNone
-      return isInferred
-    return relation
 
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
@@ -840,6 +825,18 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType; matchTypedesc, inferTypede
   #if result == isEqual:
   #  inc c.exactMatches
 
+proc hasConcreteDescriptor(t: PType): bool =
+  t.kind == tyTypeDesc and t.len > 0 and t.base.kind != tyNone and
+    not containsGenericType(t.base)
+
+proc concreteDescriptorRel(c: var TCandidate; f, a: PType): TTypeRelation =
+  result = typeRel(c, f.base, a.base, {trDontBind, trNoCovariance})
+  if result < isGeneric: result = isNone
+
+proc inferProcDescriptor(c: var TCandidate; formal, actual: PType): TTypeRelation =
+  if typeRel(c, actual, formal, {trNoCovariance}) >= isGeneric: isInferred
+  else: isNone
+
 proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
   case a.kind
   of tyProc:
@@ -852,18 +849,28 @@ proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
     if f.flags * {tfIterator} != a.flags * {tfIterator}:
       return isNone
 
-    # Closure specialization also needs support for environment destruction.
-    let matchTypedesc = c.call == nil and not c.isNoCall and
-      f.callConv == a.callConv and f.callConv != ccClosure
-    let inferTypedesc = a.owner != nil and a.owner.isGenericRoutineStrict
     template checkParam(f, a) =
-      result = minRel(result, procParamTypeRel(c, f, a, matchTypedesc, inferTypedesc))
+      result = minRel(result, procParamTypeRel(c, f, a))
       if result == isNone: return
 
     # Note: We have to do unification for the parameters before the
     # return type!
+    let matchDescriptors = c.call == nil and not c.isNoCall and
+      f.callConv == a.callConv and f.callConv != ccClosure
+    let genericRoutine = a.owner != nil and a.owner.isGenericRoutineStrict
     for i in 1..<f.len:
-      checkParam(f[i], a[i])
+      let (formal, actual) = (f[i], a[i])
+      if matchDescriptors and hasConcreteDescriptor(formal):
+        if hasConcreteDescriptor(actual):
+          let relation = concreteDescriptorRel(c, formal, actual)
+          if relation == isNone: return isNone
+          result = minRel(result,
+            if genericRoutine and tfImplicitTypeParam in actual.flags:
+              inferProcDescriptor(c, formal, actual)
+            else: relation)
+          if result == isNone: return
+          continue
+      checkParam(formal, actual)
 
     if f[0] != nil:
       if a[0] != nil:
