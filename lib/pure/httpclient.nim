@@ -1183,11 +1183,12 @@ proc format(entry: MultipartEntry, boundary: string): string =
   else:
     result.add(httpNewLine & httpNewLine & entry.content)
 
-proc format(client: HttpClient | AsyncHttpClient,
-            multipart: MultipartData): Future[seq[string]] {.multisync.} =
+proc format(client: HttpClient | AsyncHttpClient, multipart: MultipartData,
+            headers: HttpHeaders): Future[seq[string]] {.multisync.} =
+  # Sets the `Content-Type` and `Content-Length` of the body in `headers`.
   result = @[]
   let bound = getBoundary(multipart)
-  client.headers["Content-Type"] = "multipart/form-data; boundary=" & bound
+  headers["Content-Type"] = "multipart/form-data; boundary=" & bound
 
   await client.readFileSizes(multipart)
 
@@ -1200,7 +1201,14 @@ proc format(client: HttpClient | AsyncHttpClient,
   result.add "--" & bound & "--" & httpNewLine
 
   for s in result: length += s.len
-  client.headers["Content-Length"] = $length
+  headers["Content-Length"] = $length
+
+proc copy(headers: HttpHeaders): HttpHeaders =
+  # Copies the whole object to keep its `titleCase` setting
+  new(result)
+  result[] = headers[]
+  result.table = newTable[string, seq[string]]()
+  result.table[] = headers.table[]
 
 proc override(fallback, override: HttpHeaders): HttpHeaders =
   # Right-biased map union for `HttpHeaders`
@@ -1253,10 +1261,11 @@ proc requestAux(client: HttpClient | AsyncHttpClient, url: Uri,
 
   var data: seq[string] = @[]
   if multipart != nil and multipart.content.len > 0:
-    # `format` modifies `client.headers`, see
-    # https://github.com/nim-lang/Nim/pull/18208#discussion_r647036979
-    data = await client.format(multipart)
-    newHeaders = client.headers.override(headers)
+    # `format` sets the headers of this body, they must not end up in
+    # `client.headers`, which is used for the next requests too.
+    let multipartHeaders = client.headers.copy
+    data = await client.format(multipart, multipartHeaders)
+    newHeaders = multipartHeaders.override(headers)
   else:
     newHeaders = client.headers.override(headers)
     # Only change headers if they have not been specified already
