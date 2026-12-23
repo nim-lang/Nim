@@ -167,6 +167,51 @@ proc canMove(p: BProc, n: PNode; dest: TLoc): bool =
   #  echo n.info, " optimized ", n
   #  result = false
 
+const cppOverwriteHelper = """#include <new>
+#include <type_traits>
+#ifndef NIM_OVERWRITE
+#define NIM_OVERWRITE
+template <class T, class V> inline void nimOverwriteAux(T& dest, V&& src, std::true_type) {
+	dest = static_cast<V&&>(src);
+}
+template <class T> inline void nimReconstruct(T& dest, T& src) noexcept {
+	dest.~T();
+	::new ((void*)&reinterpret_cast<char&>(dest)) T(static_cast<T&&>(src));
+}
+template <class T, class V> inline void nimOverwriteAux(T& dest, V&& src, std::false_type) {
+	T tmp(static_cast<V&&>(src));
+	nimReconstruct(dest, tmp);
+}
+template <class T, class V = T> inline void nimOverwrite(T& dest, V&& src) {
+	nimOverwriteAux(dest, static_cast<V&&>(src), std::is_assignable<T&, V&&>());
+}
+#endif"""
+
+proc isConstructedCpp(a: TLoc): bool =
+  result = (a.k == locTemp and a.lode != nil and a.lode.kind == nkEmpty) or
+    isConstructedCpp(a.lode)
+
+proc markConstructedField(p: BProc; field: var TLoc) =
+  ## The `lode` of a field that an object or tuple constructor sets is its value.
+  ## Remember in it that `field` is a part of an object that exists already.
+  if p.module.compileToCpp and field.t != nil and isOrHasImportedCppType(field.t):
+    field.lode = newNodeIT(nkType, field.lode.info, field.t)
+    if optSeqDestructors in p.config.globalOptions or not containsGarbageCollectedRef(field.t):
+      # it is the first value of the field, not an assignment
+      field.flags.incl lfNoDeepCopy
+
+proc overwriteCpp(p: BProc; dest: TLoc; src: Snippet): bool =
+  ## An assignment that does not copy (`nkFastAsgn`, the store of a call's
+  ## result, a reset) replaces the object in `dest`. For a C++ class without an
+  ## accessible `operator=` that is: destroy it and construct the new one.
+  ## Only the C++ compiler knows which case it is.
+  let t = dest.t.skipTypes(abstractRange + tyUserTypeClasses + {tyStatic})
+  result = p.module.compileToCpp and t.kind in {tyObject, tyTuple} and
+    isOrHasImportedCppType(t) and isConstructedCpp(dest)
+  if result:
+    p.module.includeHeader(cppOverwriteHelper)
+    p.s(cpsStmts).addCallStmt("nimOverwrite", rdLoc(dest), src)
+
 template simpleAsgn(builder: var Builder, dest, src: TLoc) =
   let rd = rdLoc(dest)
   let rs = rdLoc(src)
@@ -359,6 +404,12 @@ proc genAssignment(p: BProc, dest, src: TLoc, flags: TAssignmentFlags) =
     simpleAsgn(p.s(cpsStmts), dest, src)
     return
   let ty = skipTypes(dest.t, abstractRange + tyUserTypeClasses + {tyStatic})
+  if p.module.compileToCpp and needToCopy notin flags and
+      (ty.kind == tyTuple or (ty.kind == tyObject and
+       (isImportedCppType(ty) or isObjLackingTypeField(ty)))) and
+      (optSeqDestructors in p.config.globalOptions or not containsGarbageCollectedRef(ty)) and
+      overwriteCpp(p, dest, rdLoc(src)):
+    return
   case ty.kind
   of tyRef:
     genRefAssign(p, dest, src)
@@ -1691,6 +1742,23 @@ proc genDefault(p: BProc; n: PNode; d: var TLoc) =
   if d.k == locNone: d = getTemp(p, n.typ, needsInit=true)
   else: resetLoc(p, d)
 
+proc constructCapturedCppVars(p: BProc; env: TLoc; envType: PType) =
+  ## The variables of an imported C++ class that a closure captures live in its
+  ## environment. The memory of the environment is not an object of that class yet:
+  ## like the declaration of a local, construct them before anything assigns to
+  ## or destroys them.
+  let obj = envType.skipTypes(abstractInst)
+  if obj.kind != tyObject or obj.n == nil: return
+  for it in obj.n:
+    if it.kind == nkSym and isConstructedCapture(it.sym):
+      p.module.includeHeader("<new>")
+      var didGenTemp = false
+      let td = getTypeDesc(p.module, it.sym.typ, dkVar)
+      let init = genCppInitializer(p.module, p, it.sym.typ, didGenTemp)
+      let field = dotField(cDeref(rdLoc(env)), it.sym.loc.snippet)
+      p.s(cpsStmts).addStmt():
+        p.s(cpsStmts).add("::new (" & cCast(CPointer, cAddr(field)) & ") " & td & init)
+
 proc rawGenNew(p: BProc, a: var TLoc, sizeExpr: Rope; needsInit: bool) =
   var sizeExpr = sizeExpr
   let typ = a.t
@@ -1763,6 +1831,7 @@ proc rawGenNew(p: BProc, a: var TLoc, sizeExpr: Rope; needsInit: bool) =
       genAssignment(p, a, b, {})
   # set the object type:
   genObjectInit(p, cpsStmts, bt, a, constructRefObj)
+  if p.module.compileToCpp: constructCapturedCppVars(p, a, bt)
 
 proc genNew(p: BProc, e: PNode) =
   var a: TLoc = initLocExpr(p, e.secondSon)
@@ -1903,6 +1972,7 @@ proc genFieldObjConstr(p: BProc; ty: PType; useTemp, isRef: bool; nField: PNode;
     tmp2.k = d.k
     tmp2.storage = if isRef: OnHeap else: d.storage
   tmp2.lode = val
+  if not isRef and (useTemp or isConstructedCpp(d)): markConstructedField(p, tmp2)
   if hoisted.k != locNone:
     # the value was already evaluated into a temporary, see `genObjConstr`
     genAssignment(p, tmp2, hoisted, {})
@@ -3394,6 +3464,7 @@ proc genTupleConstr(p: BProc, n: PNode, d: var TLoc) =
       rec = initLoc(locExpr, it, dest[].storage)
       rec.snippet = dotField(rdLoc(dest[]), "Field" & rope(i))
       rec.flags.incl(lfEnforceDeref)
+      if isConstructedCpp(dest[]): markConstructedField(p, rec)
       expr(p, it, rec)
 
     if doesAlias:
@@ -3445,6 +3516,7 @@ proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
       arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
       let lit = cIntLiteral(i)
       arr.snippet = subscript(rdLoc(d), lit)
+      if isConstructedCpp(d): markConstructedField(p, arr)
       expr(p, ni, arr)
 
 proc genComplexConst(p: BProc, sym: PSym, d: var TLoc) =
@@ -3929,7 +4001,10 @@ proc expr(p: BProc, n: PNode, d: var TLoc) =
     if nfPreventCg notin n.flags:
       # transf is overly aggressive with 'nkFastAsgn', so we work around here.
       # See tests/run/tcnstseq3 for an example that would fail otherwise.
-      genAsgn(p, n, fastAsgn=p.prc != nil)
+      # A C++ class has no such literals and no copy was asked for.
+      genAsgn(p, n, fastAsgn = p.prc != nil or
+        (p.module.compileToCpp and isOrHasImportedCppType(n.firstSon.typ) and
+         not containsGarbageCollectedRef(n.firstSon.typ)))
   of nkDiscardStmt:
     let ex = n.firstSon
     if ex.kind != nkEmpty:

@@ -35,6 +35,39 @@ proc getPragmaStmt*(n: PNode, w: TSpecialWord): PNode =
 proc stmtsContainPragma*(n: PNode, w: TSpecialWord): bool =
   result = getPragmaStmt(n, w) != nil
 
+proc hasNoInit*(t: PType): bool =
+  let t = skipTypes(t, {tyGenericInst})
+  result = t.sym != nil and sfNoInit in t.sym.flags
+
+proc isConstructedCapture*(field: PSym): bool =
+  ## Whether `constructCapturedCppVars` constructs this field.
+  result = sfCapturedLocal in field.flags and
+    sfNoInit notin field.flags and not hasNoInit(field.typ) and
+    field.typ.skipTypes(abstractInst).kind in {tyObject, tyTuple} and
+    isOrHasImportedCppType(field.typ) and
+    analyseObjectWithTypeField(field.typ) == frNone
+
+proc isConstructedCpp*(n: PNode): bool =
+  ## Whether the location `n` is known to contain a C++ object. Memory that was
+  ## only allocated does not: the elements of a seq and what a `ref` or `ptr`
+  ## points to, except for the captured variables of a closure's environment.
+  if n == nil: return false
+  case n.kind
+  of nkSym: result = sfThread notin n.sym.flags
+  of nkType: result = true # see `markConstructedField`
+  of nkDotExpr:
+    result = (n[1].kind == nkSym and isConstructedCapture(n[1].sym)) or
+      isConstructedCpp(n[0])
+  of nkCheckedFieldExpr: result = isConstructedCpp(n[0])
+  of nkBracketExpr:
+    result = n[0].typ.skipTypes(abstractInst).kind in {tyTuple, tyArray} and
+      isConstructedCpp(n[0])
+  of nkHiddenDeref, nkDerefExpr:
+    result = n[0].typ.skipTypes(abstractInst).kind == tyVar and
+      isConstructedCpp(n[0])
+  of nkHiddenAddr: result = isConstructedCpp(n[0])
+  else: result = false
+
 proc hashString*(conf: ConfigRef; s: string): BiggestInt =
   # has to be the same algorithm as strmantle.hashString!
   if CPU[conf.target.targetCPU].bit == 64:

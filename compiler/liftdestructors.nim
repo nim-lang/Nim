@@ -78,6 +78,14 @@ proc newAsgnStmt(le, ri: PNode): PNode =
   result[0] = le
   result[1] = ri
 
+proc newOverwriteStmt(c: TLiftCtx; t: PType; le, ri: PNode): PNode =
+  ## The result of `=dup` gets its first value, that is no assignment for a C++
+  ## class. Unlike for `=sink`, the location is known to contain a C++ object.
+  result = newAsgnStmt(le, ri)
+  if c.kind == attachedDup and c.g.config.backend == backendCpp and
+      isOrHasImportedCppType(t):
+    result.transitionSonsKind(nkFastAsgn)
+
 proc genBuiltin*(g: ModuleGraph; idgen: IdGenerator; magic: TMagic; name: string; i: PNode): PNode =
   result = newNodeI(nkCall, i.info)
   result.add createMagic(g, idgen, name, magic).newSymNode
@@ -88,7 +96,7 @@ proc genBuiltin(c: var TLiftCtx; magic: TMagic; name: string; i: PNode): PNode =
 
 proc defaultOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   if c.kind in {attachedAsgn, attachedDeepCopy, attachedSink, attachedDup}:
-    body.add newAsgnStmt(x, y)
+    body.add newOverwriteStmt(c, t, x, y)
   elif c.kind == attachedDestructor and c.addMemReset:
     let call = genBuiltin(c, mDefault, "default", x)
     call.typ = t
@@ -1364,7 +1372,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       if t.sym != nil and sfImportc in t.sym.flags:
         case c.kind
         of {attachedAsgn, attachedSink, attachedDup}:
-          body.add newAsgnStmt(x, y)
+          body.add newOverwriteStmt(c, t, x, y)
         of attachedWasMoved:
           body.add genBuiltin(c, mWasMoved, "wasMoved", x)
         else:

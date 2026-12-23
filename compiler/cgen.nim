@@ -844,6 +844,7 @@ proc genObjectInit(p: BProc, section: TCProcSection, t: PType, a: var TLoc,
     p.s(section).addFieldAssignment(r, "name", makeCString(t.skipTypes(abstractInst).sym.name.s))
 
 proc genRefAssign(p: BProc, dest, src: TLoc)
+proc overwriteCpp(p: BProc; dest: TLoc; src: Snippet): bool
 
 proc isComplexValueType(t: PType): bool {.inline.} =
   let t = t.skipTypes(abstractInst + tyUserTypeClasses)
@@ -857,9 +858,9 @@ proc resetLoc(p: BProc, loc: var TLoc) =
   let typ = skipTypes(loc.t, abstractVarRange)
   if isImportedCppType(typ):
     var didGenTemp = false
-    let rl = rdLoc(loc)
     let init = genCppConstructorExpr(p.module, p, typ, didGenTemp)
-    p.s(cpsStmts).addAssignment(rl, init)
+    if not overwriteCpp(p, loc, init):
+      p.s(cpsStmts).addAssignment(rdLoc(loc), init)
     return
   if optSeqDestructors in p.config.globalOptions and typ.kind in {tyString, tySequence}:
     assert loc.snippet != ""

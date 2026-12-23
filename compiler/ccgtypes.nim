@@ -203,11 +203,6 @@ proc scopeMangledParam(p: BProc; param: PSym) =
   var key = param.name.s.mangle
   p.sigConflicts.inc(key)
 
-const
-  irrelevantForBackend = {tyGenericBody, tyGenericInst, tyGenericInvocation,
-                          tyDistinct, tyRange, tyStatic, tyAlias, tySink,
-                          tyInferred, tyOwned}
-
 proc typeName(typ: PType; result: var Rope) =
   let typ = typ.skipTypes(irrelevantForBackend)
   result.add $typ.kind
@@ -310,18 +305,6 @@ proc mapReturnType(conf: ConfigRef; typ: PType): TCTypeKind =
 proc isImportedType(t: PType): bool =
   result = t.sym != nil and sfImportc in t.sym.flags
 
-proc isImportedCppType(t: PType): bool =
-  let x = t.skipTypes(irrelevantForBackend)
-  result = (t.sym != nil and sfInfixCall in t.sym.flags) or
-           (x.sym != nil and sfInfixCall in x.sym.flags)
-
-proc isOrHasImportedCppType(typ: PType): bool =
-  searchTypeFor(typ.skipTypes({tyRef}), isImportedCppType)
-
-proc hasNoInit(t: PType): bool =
-  let t = skipTypes(t, {tyGenericInst})
-  result = t.sym != nil and sfNoInit in t.sym.flags
-
 proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDescKind): Rope
 
 proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
@@ -334,8 +317,7 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   if isProc:
     rettype = rettype.returnType
     isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
-  if rettype == nil or (isAllowedCall and
-                    getSize(conf, rettype) > conf.target.floatSize*3):
+  if rettype == nil or (isAllowedCall and isTooLargeToReturn(conf, rettype)):
     result = true
   else:
     case mapType(conf, rettype, false)
