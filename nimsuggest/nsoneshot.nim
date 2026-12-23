@@ -21,6 +21,7 @@ when not defined(nimcore):
 import compiler / [options, commands, modules, msgs, pipelines, sigmatch, ast, idents,
   modulegraphs, prefixmatches, lineinfos, cmdlinehelper, pathutils, condsyms,
   syntaxes, suggestsymdb, lexer, ast2nif, idetools, icconfig, icmodnames, sighashes]
+import procmonitor
 
 const HighestSuggestProtocolVersion = 4
 const Usage = """
@@ -1014,7 +1015,7 @@ proc chkOtherProjects(self: NimProg; graph: ModuleGraph; q: Query; main: string)
       if not seen.containsOrIncl(sug.key):
         suggestResult(graph.config, sug)
 
-proc oneShot*() =
+proc oneShot*(watchStdin = false) =
   ## `nimsuggest2 --one-shot`: answers the command read from stdin and exits.
   ## Every module is loaded from the NIFs `nim ns` left in the nimcache, then
   ## the module the command names is compiled from source like an import: no
@@ -1059,6 +1060,7 @@ proc oneShot*() =
   let preCache = if movedTo.len > 0: movedTo else: cmdLineCache
 
   let line = stdin.readLine()
+  if watchStdin: hookStdinMonitor()
   myLog "one-shot: " & line
   let q = parseQuery(line, conf)
   # A project without a report could reach the file the query names.
