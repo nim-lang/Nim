@@ -14,10 +14,10 @@ proc new[T](a: var ref T; finalizer: proc (x: ref T) {.nimcall.})
 2 other mismatching symbols have been suppressed; compile with --showAllMismatches:on to see them
 
 expression: new(result)
-tdont_return_unowned_from_owned.nim(49, 6) Error: illformed AST: 
 '''
-  errormsg: "illformed AST:"
+  errormsg: "type mismatch: got <Obj>"
 """
+
 
 
 
@@ -46,9 +46,9 @@ proc newObjB(): Obj =
   result = Obj()
 
 proc newObjC(): Obj =
-  new(result) # illFormedAst raises GlobalError,
-              # without pipeline parsing, it needs to placed at the end
-              # in case that it disturbs other errors
+  new(result)
+
+
 
 let a = newObjA()
 let b = newObjB()
