@@ -340,6 +340,19 @@ proc potentialValueInit(p: BProc; v: PSym; value: PNode; result: var Builder) =
     #echo "New code produced for ", v.name.s, " ", p.config $ value.info
     genBracedInit(p, value, isConst = false, v.typ, result)
 
+template discardingCode(p: BProc; cond, body: untyped) =
+  ## Runs `body` and drops the code it added to the current block if `cond`.
+  if p.blocks.len == 0:
+    # a field initializer, see `genCppInitializer`
+    body
+  else:
+    let locals = p.s(cpsLocals).buf.len
+    let stmts = p.s(cpsStmts).buf.len
+    body
+    if cond:
+      p.s(cpsLocals).buf.setLen locals
+      p.s(cpsStmts).buf.setLen stmts
+
 proc genCppParamsForCtor(p: BProc; call: PNode; didGenTemp: var bool): Snippet =
   var res = newBuilder("")
   var argBuilder = default(CallBuilder) # not init, only building params
@@ -360,8 +373,10 @@ proc genCppParamsForCtor(p: BProc; call: PNode; didGenTemp: var bool): Snippet =
       if not param.typ.isCompileTimeOnly and (param.kind != nkBracketExpr or param.typ.kind in
         {tyRef, tyPtr, tyUncheckedArray, tyArray, tyOpenArray,
           tyVarargs, tySequence, tyString, tyCstring, tyTuple}):
-        let tempLoc = initLocExprSingleUse(p, param)
-        didGenTemp = didGenTemp or tempLoc.k == locTemp
+        # `genOtherArg` evaluates the argument, this only looks at the location:
+        discardingCode(p, true):
+          let tempLoc = initLocExprSingleUse(p, param)
+          didGenTemp = didGenTemp or tempLoc.k == locTemp
       genOtherArg(p, call, i, typ, res, argBuilder)
   result = extract(res)
 
@@ -377,6 +392,7 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
     # `T x(args)` ignores the importcpp pattern, which can be a factory like
     # `std::make_unique<T>()`. A local with hooks is declared as `T x = value`.
     (sfGlobal in v.flags or not hasDestructor(v.typ))
+  var isConstructed = false # the declaration contains the constructor call
   var targetProc = p
   var valueBuilder = newBuilder("")
   potentialValueInit(p, v, value, valueBuilder)
@@ -391,8 +407,10 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
       # v.owner.kind != skModule:
       targetProc = p.module.preInitProc
     if isCppCtorCall and not containsHiddenPointer(v.typ):
+      isConstructed = true
       var didGenTemp = false
-      callGlobalVarCppCtor(targetProc, v, vn, value, didGenTemp)
+      discardingCode(targetProc, didGenTemp):
+        callGlobalVarCppCtor(targetProc, v, vn, value, didGenTemp)
       if didGenTemp:
         message(p.config, vn.info, warnGlobalVarConstructorTemporary, vn.sym.name.s)
         #We fail to call the constructor in the global scope so we do the call inside the main proc
@@ -493,7 +511,7 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
         cCast(ptrType(CPointer), cAddr(v.loc.snippet))))
   if value.kind != nkEmpty and valueAsRope.len == 0:
     genLineDir(targetProc, vn)
-    if not isCppCtorCall:
+    if not isConstructed:
       backendEnsureMutable v
       loadInto(targetProc, vn, value, v.locImpl)
   if forHcr:
