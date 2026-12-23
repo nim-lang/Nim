@@ -577,3 +577,10 @@ block: # bug #12241
     result = newStmtList()
 
   dispatchARMInstr 0'u32
+
+block: # bug #19358
+  type Gen[T] = ref object
+    field: T
+  macro noop(prc: typed): untyped = prc
+  proc genObj[T](g: Gen[T]): T {.noop.} = g.field
+  doAssert genObj(Gen[int](field: 7)) == 7
