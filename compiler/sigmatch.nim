@@ -1844,6 +1844,14 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if x.kind == tyGenericParam and x.len > 0:
       x = x.last
     let concpt = f.reduceToBase
+    if concpt.kind == tyProc and x.kind == tyProc and c.call != nil and not c.isNoCall:
+      # The alias body's type parameters have different binding keys. Instantiate
+      # the alias invocation with the outer candidate's known bindings first.
+      let inst = generateTypeInstance(c.c, c.bindings, c.call.info, f, probing = true)
+      if inst != nil and not containsGenericType(inst):
+        let signature = inst.reduceToBase
+        if signature.kind == tyProc and not containsCompileTimeOnly(signature):
+          return typeRel(c, signature, a, flags)
     var preventHack = concpt.kind == tyConcept
     if x.kind == tyOwned and f[0].kind != tyOwned:
       preventHack = true
