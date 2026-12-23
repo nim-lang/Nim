@@ -333,7 +333,7 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   var isAllowedCall = true
   if isProc:
     rettype = rettype.returnType
-    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
+    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNoInline, ccNimCall}
   if rettype == nil or (isAllowedCall and
                     getSize(conf, rettype) > conf.target.floatSize*3):
     result = true
