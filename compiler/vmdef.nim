@@ -359,7 +359,8 @@ type
     paramTypes*: seq[PType]
     resultType*: PType
     resultSlots*: int
-    callbackIdx*: int       # for opcNDynBindSym
+    bindSymModule*: PSym    # for opcNDynBindSym: the module of the call
+    bindSymSite*: int       # and its number in the module, see `BindSymLookup`
 
   VmArgs* = object
     ## the arguments of a callback. See vmhooks for how to access them.
@@ -410,6 +411,11 @@ type
     loopIterations*, callDepth*: int
     comesFromHeuristic*: TLineInfo # Heuristic for better macro stack traces
     callbacks*: seq[VmCallback]
+    bindSymModules*: Table[int, BindSymLookup]
+      ## dynamic `bindSym`, by module: the lookup of a module that this
+      ## process sem checks, in the scopes of its calls (`semDynamicBindSym`),
+      ## or of a loaded module, in scopes rebuilt from its NIF
+      ## (`loadedBindSymCallback`)
     callbackIndex*: Table[string, int]
     errorFlag*: string
     cache*: IdentCache

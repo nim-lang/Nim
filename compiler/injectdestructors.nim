@@ -1340,7 +1340,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         result[1] = p(n[1], c, s, sinkArg)
         dec c.inEnsureMove
       else:
-        # dynamic bindSym: (ident, rule, ..., info node, callback index);
+        # dynamic bindSym: (ident, rule, ..., info node, (module, site));
         # the info node is the call's AST, not code (see `transf`):
         let args = if n[0].kind == nkSym and n[0].sym.magic == mNBindSym and n.len > 2: n.len-2
                    else: n.len

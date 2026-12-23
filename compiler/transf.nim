@@ -1090,7 +1090,7 @@ proc transformCall(c: PTransf, n: PNode): PNode =
       result.add(a)
     if result.len == 2: result = result[1]
   elif magic == mNBindSym and n.len > 2:
-    # dynamic bindSym: (ident, rule, ..., info node, callback index);
+    # dynamic bindSym: (ident, rule, ..., info node, (module, site));
     # the arguments are regular code that the VM runs (#11496)
     result = newTransNode(n)
     for i in 0..<n.len:

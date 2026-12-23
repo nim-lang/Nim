@@ -298,7 +298,8 @@ proc finishPipelineModule(graph: ModuleGraph; module: PSym; idgen: IdGenerator;
                        expansions, moduleFlags,
                        reexportedLocalSyms(graph, module),
                        orderedInterface(graph, module),
-                       orderedInterface(graph, module, hidden = true))
+                       orderedInterface(graph, module, hidden = true),
+                       bindSymScopeRecord(ctx))
       # The module's REAL direct imports (incl. macro-generated) for `nim ic`'s
       # graph re-derivation; see ast2nif.writeSemDeps / semdata.addImportFileDep.
       var semDepPaths: seq[string] = @[]
@@ -792,9 +793,19 @@ proc importPipelineModule(graph: ModuleGraph; s: PSym, fileIdx: FileIndex): PSym
     if graph.config.belongsToProjectPackage(s) or isDefined(graph.config, "booting"): graph.config.mainPackageNotes
     else: graph.config.foreignPackageNotes
 
+when not defined(nimKochBootstrap):
+  proc loadedBindSymScope(graph: ModuleGraph; module: PSym): BindSymLookup =
+    ## the dynamic `bindSym` calls of a `module` loaded from NIF, in the
+    ## scopes that its NIF records; nil if it has none
+    let record = nifBindSymScope(graph, module)
+    result = if record.scopes != nil: bindSymScopeFromRecord(graph, module, record)
+             else: nil
+
 proc connectPipelineCallbacks*(graph: ModuleGraph) =
   graph.includeFileCallback = modules.includeModule
   graph.importModuleCallback = importPipelineModule
+  when not defined(nimKochBootstrap):
+    graph.loadedBindSymCallback = loadedBindSymScope
 
 proc compilePipelineSystemModule*(graph: ModuleGraph) =
   if graph.systemModule == nil:

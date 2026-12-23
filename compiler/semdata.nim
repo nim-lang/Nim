@@ -152,6 +152,8 @@ type
     currentScope*: PScope      # current scope
     moduleScope*: PScope       # scope for modules
     imports*: seq[ImportedModule] # scope for all imported symbols
+    bindSymScopes*: seq[PScope] # the scope of each dynamic `bindSym` call,
+                                # by its number (`semDynamicBindSym`)
     topLevelScope*: PScope     # scope for all top-level symbols
     p*: PProcCon               # procedure context
     intTypeCache*: array[-5..32, PType] # cache some common integer types

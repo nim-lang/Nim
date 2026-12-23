@@ -58,6 +58,10 @@ type
     Docgen2JsonPass
     Docgen2Pass
 
+  BindSymLookup* = proc (site: int; name: PNode; rule: int; info: PNode): PNode {.closure.}
+    ## the dynamic `bindSym` calls of one module: the lookup of `name` in the
+    ## scope of the call `site`
+
   ModuleGraph* {.acyclic.} = ref object
     ifaces*: seq[Iface]  ## indexed by int32 fileIdx
 
@@ -176,6 +180,10 @@ type
     symBodyHashes*: Table[int, SigHash] # symId to digest mapping
     importModuleCallback*: proc (graph: ModuleGraph; m: PSym, fileIdx: FileIndex): PSym {.nimcall.}
     includeFileCallback*: proc (graph: ModuleGraph; m: PSym, fileIdx: FileIndex): PNode {.nimcall.}
+    loadedBindSymCallback*: proc (graph: ModuleGraph; module: PSym): BindSymLookup {.nimcall.}
+      ## the dynamic `bindSym` calls of a `module` that this process did not
+      ## sem check, because it loaded the module's routines from NIF: their
+      ## scopes are rebuilt from the module's NIF. Nil if it has none.
     cacheSeqs*: Table[string, PNode] # state that is shared to support the 'macrocache' API; IC: implemented
     cacheCounters*: Table[string, BiggestInt] # IC: implemented
     cacheTables*: Table[string, BTree[string, PNode]] # IC: implemented
@@ -1321,7 +1329,9 @@ when not defined(nimKochBootstrap):
     ## symbol for it and make its interface tables available for qualified
     ## lookup (`someSym` reads `g.ifaces[position]`) — WITHOUT registering
     ## the module: `Iface.module` stays nil so a later direct import still
-    ## takes the full load path (replayStateChanges etc.).
+    ## takes the full load path (replayStateChanges etc.). Also for a module
+    ## that another module imports, for the lookups of its dynamic `bindSym`
+    ## calls (`nifBindSymScope`): they need the same tables.
     var isKnown = false
     let fIdx = g.config.registerNifSuffix(msuffix, isKnown)
     if fIdx.int >= g.ifaces.len: setLen(g.ifaces, fIdx.int + 1)
@@ -1481,6 +1491,18 @@ when not defined(nimKochBootstrap):
       # transitive deps (`pendingNifInit`). AFTER loadTransitiveHooks so the drain
       # applies deps before the dependent (macro-cache order).
       g.pendingNifInit.add (m, result.topLevel)
+
+  proc nifBindSymScope*(g: ModuleGraph; module: PSym): tuple[imports: seq[PSym]; scopes: PNode] =
+    ## The scopes of the dynamic `bindSym` calls of the NIF module `module`:
+    ## its `(bindsymscope)` record (`semmagic.bindSymScopeRecord`). A module
+    ## that `module` imports and this process does not is materialized, not
+    ## registered, so it has none of the effects of an import.
+    if g.config.cmd == cmdM:
+      # private to the module, outside its interface cookie
+      g.icImplDeps.incl module.position
+    result = loadBindSymScope(ast.program,
+                              cachedModuleSuffix(g.config, FileIndex module.position),
+                              moduleResolver(g))
 
   proc isModuleFile(g: ModuleGraph; fileIdx: FileIndex): bool =
     let i = fileIdx.int32
