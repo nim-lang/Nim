@@ -27,6 +27,7 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 from vmlayout import hasPayloads
+from ccgutils import stmtsContainPragma
 from trees import exprStructuralEquivalent, getRoot, isCursor, whichPragma, getPotentialWrites,
   errorPragmaMessage
 
@@ -923,6 +924,122 @@ proc markFreshDeref(prev, asgn: PNode) =
       isFreshAlloc(it[2]) and not mentions(asgn[1], it[0].sym):
     le.flags.incl nfFreshDeref
 
+proc wantsCppInit(c: Con; it: PNode): bool =
+  ## Whether `it` declares a local whose first value has to reach the C++ code
+  ## generator as the initializer of the declaration. `T x; x = y` is not the
+  ## same as `T x = y` for an imported C++ class: it needs a default constructor
+  ## and an accessible `operator=` (bug #19443).
+  result = false
+  if it.kind == nkIdentDefs and it.len == 3 and it[2].kind != nkEmpty:
+    let v = skipPragmaExpr(it[0])
+    if v.kind == nkSym and v.sym.kind in {skVar, skLet} and
+        {sfGlobal, sfThread, sfCompileTime, sfGoto} * v.sym.flags == {} and
+        hasDestructor(c, v.typ):
+      let ri = it[2]
+      result = isImportedCppType(v.typ) or
+        (ri.kind in nkCallKinds and ri[0].kind == nkSym and
+         sfConstructor in ri[0].sym.flags)
+
+proc containsCppInit(c: Con; n: PNode): bool =
+  result = false
+  case n.kind
+  of nkStmtList, nkStmtListExpr, nkVarSection, nkLetSection:
+    for it in n:
+      if containsCppInit(c, it): return true
+  of nkIdentDefs: result = wantsCppInit(c, n)
+  else: discard
+
+proc spliceStmts(c: Con; n, dest: PNode) =
+  for i in 0..<n.len:
+    let it = n[i]
+    if it.kind == nkStmtList or (it.kind == nkStmtListExpr and i == n.len-1):
+      spliceStmts(c, it, dest)
+    elif it.kind in {nkVarSection, nkLetSection} and it.len > 1 and containsCppInit(c, it):
+      for def in it:
+        let section = copyNode(it)
+        section.add def
+        dest.add section
+    else:
+      dest.add it
+
+proc endsWith(body, n: PNode): bool =
+  ## Whether nothing in `body` runs after `n`, except for the assignment of its
+  ## value, as in the `result = (var x = y; x.f)` of an expression body.
+  var it = body
+  while it != n:
+    case it.kind
+    of nkStmtList, nkStmtListExpr:
+      if it.len == 0: return false
+      it = it[^1]
+    of nkAsgn, nkFastAsgn, nkSinkAsgn:
+      if it[0].kind != nkSym: return false
+      it = it[1]
+    else: return false
+  result = true
+
+proc flattenForCppInit(c: Con; n: PNode; s: Scope): PNode =
+  ## If the statement list `n` ends the scope `s` and contains a declaration
+  ## that `wantsCppInit`, returns `n` with the nested statement lists (from
+  ## template expansions and macros) spliced in and one declaration per section:
+  ## a statement list opens no scope, so what follows it can use its variables.
+  result = n
+  if c.graph.config.backend == backendCpp and
+      # `--exceptions:goto` jumps, and stores the result of a call in a
+      # temporary to check the error flag:
+      c.graph.config.exc == excCpp and not c.graph.vmInjecting and
+      c.owner.kind in {skProc, skFunc, skMethod, skIterator, skConverter} and
+      # the states of a closure iterator are jump targets:
+      not (c.owner.kind == skIterator and c.owner.typ.callConv == ccClosure) and
+      containsCppInit(c, n) and endsWith(s.body, n) and
+      # the `case` statement has to stay a direct child of the loop body:
+      not stmtsContainPragma(n, wComputedGoto):
+    result = copyNode(n)
+    spliceStmts(c, n, result)
+
+proc isCppInitializer(n: PNode): bool =
+  ## Whether the code generator can turn `n` into `T x = n;` without a temporary
+  ## that would have to be copied, which a move-only class does not support.
+  case n.kind
+  of nkSym: result = true
+  of nkCallKinds:
+    result = n[0].kind == nkSym and n[0].sym.kind in routineKinds and
+      n[0].sym.magic == mNone
+  else: result = false
+
+proc declareWithCppInit(n: PNode; i: int; c: var Con; s, rest: var Scope; res: PNode): bool =
+  ## Processes the declaration `n[i]` of a list from `flattenForCppInit`. If the
+  ## first assignment is a plain write of an `isCppInitializer`, that stays the
+  ## initializer of the declaration.
+  ## The statements after it become the body of the scope `rest` that destroys
+  ## the variable: it is entered only after the variable was constructed.
+  ## Otherwise the variable is hoisted as usual and the result is false.
+  result = false
+  let it = n[i][0]
+  let v = skipPragmaExpr(it[0])
+  s.locals.add v.sym
+  let firstVar = s.vars.len
+  let firstFinal = s.final.len
+  pVarTopLevel(v, c, s, res)
+  let afterFinal = s.final.len
+  let value = moveOrCopy(v, it[2], c, s, {IsDecl})
+  let asgn = if value.kind == nkStmtList and value.len > 0: value[0] else: value
+  if asgn.kind == nkFastAsgn and asgn[0] == v and isCppInitializer(asgn[1]):
+    s.vars.delete firstVar
+    let restBody = newNodeIT(n.kind, n.info, n.typ)
+    for j in i+1..<n.len: restBody.add n[j]
+    rest = nestedScope(s, restBody)
+    for j in firstFinal..<afterFinal:
+      rest.final.add s.final[firstFinal]
+      s.final.delete firstFinal
+    let section = copyNode(n[i])
+    section.add newTree(nkIdentDefs, v, it[1], asgn[1])
+    res.add section
+    if value.kind == nkStmtList:
+      for j in 1..<value.len: res.add value[j]
+    result = true
+  else:
+    res.add value
+
 template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
                            tmpFlags = {sfSingleUsedTemp}) =
   template maybeVoid(child, s): untyped =
@@ -933,12 +1050,22 @@ template handleNestedTempl(n, processCall: untyped, willProduceStmt = false,
   of nkStmtList, nkStmtListExpr:
     # a statement list does not open a new scope
     if n.len == 0: return n
+    let list = if willProduceStmt or isEmptyType(n.typ): flattenForCppInit(c, n, s)
+               else: n
     result = copyNode(n)
-    for i in 0..<n.len-1:
-      if i > 0: c.prevStmt = n[i-1]
-      result.add p(n[i], c, s, normal)
-    if n.len > 1 and isEmptyType(n[^1].typ): c.prevStmt = n[^2]
-    result.add maybeVoid(n[^1], s)
+    for i in 0..<list.len:
+      if list != n and list[i].kind in {nkVarSection, nkLetSection} and
+          wantsCppInit(c, list[i][0]):
+        var rest = default(Scope)
+        if declareWithCppInit(list, i, c, s, rest, result):
+          result.add processScope(c, rest, maybeVoid(rest.body, rest))
+          break
+      elif i < list.len-1:
+        if i > 0: c.prevStmt = list[i-1]
+        result.add p(list[i], c, s, normal)
+      else:
+        if i > 0 and isEmptyType(list[i].typ): c.prevStmt = list[i-1]
+        result.add maybeVoid(list[i], s)
 
   of nkCaseStmt:
     result = copyNode(n)

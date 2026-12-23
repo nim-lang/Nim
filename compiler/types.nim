@@ -286,6 +286,16 @@ proc isObjectPredicate(t: PType): bool =
 proc containsObject*(t: PType): bool =
   result = searchTypeFor(t, isObjectPredicate)
 
+const
+  irrelevantForBackend* = {tyGenericBody, tyGenericInst, tyGenericInvocation,
+                           tyDistinct, tyRange, tyStatic, tyAlias, tySink,
+                           tyInferred, tyOwned}
+
+proc isImportedCppType*(t: PType): bool =
+  let x = t.skipTypes(irrelevantForBackend)
+  result = (t.sym != nil and sfInfixCall in t.sym.flags) or
+           (x.sym != nil and sfInfixCall in x.sym.flags)
+
 proc isObjectWithTypeFieldPredicate(t: PType): bool =
   result = t.kind == tyObject and t.baseClass == nil and
       not (t.sym != nil and {sfPure, sfInfixCall} * t.sym.flags != {}) and

@@ -203,11 +203,6 @@ proc scopeMangledParam(p: BProc; param: PSym) =
   var key = param.name.s.mangle
   p.sigConflicts.inc(key)
 
-const
-  irrelevantForBackend = {tyGenericBody, tyGenericInst, tyGenericInvocation,
-                          tyDistinct, tyRange, tyStatic, tyAlias, tySink,
-                          tyInferred, tyOwned}
-
 proc typeName(typ: PType; result: var Rope) =
   let typ = typ.skipTypes(irrelevantForBackend)
   result.add $typ.kind
@@ -309,11 +304,6 @@ proc mapReturnType(conf: ConfigRef; typ: PType): TCTypeKind =
 
 proc isImportedType(t: PType): bool =
   result = t.sym != nil and sfImportc in t.sym.flags
-
-proc isImportedCppType(t: PType): bool =
-  let x = t.skipTypes(irrelevantForBackend)
-  result = (t.sym != nil and sfInfixCall in t.sym.flags) or
-           (x.sym != nil and sfInfixCall in x.sym.flags)
 
 proc isOrHasImportedCppType(typ: PType): bool =
   searchTypeFor(typ.skipTypes({tyRef}), isImportedCppType)
