@@ -1718,26 +1718,34 @@ proc isOwningRefVar(n: PNode): bool =
     sfCursor notin n.sym.flags and
     (n.sym.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(n.sym))
 
-proc callInPlace(c: var Con; s: var Scope; dest, call: PNode): PNode =
-  ## `x[] = f()` for a `x` that points to a fresh object, see `markFreshDeref`:
-  ## `=sink(x[], f())` would materialize the (potentially huge) result in a
-  ## temporary first (bug #26565). `f` cannot observe `x[]`, so it can write to
-  ## it directly. If `f` raises, `x[]` holds a partial result that is destroyed
-  ## with `x`; it must not keep the old value that was already destroyed.
-  ## Returns nil if this is not possible.
-  result = nil
+proc isFreshLocation(dest: PNode): bool =
+  ## `x[]` or `x.field` for a `x` that points to a fresh object, see
+  ## `markFreshDeref`.
   var n = dest
   while n.kind == nkDotExpr: n = n[0]
-  if n.kind notin {nkHiddenDeref, nkDerefExpr} or nfFreshDeref notin n.flags: return
-  let t = dest.typ.skipTypes({tyGenericInst, tyAlias, tySink})
-  # the dynamic type of an inheritable object can differ from `t`
-  if t.kind == tyObject and not isObjLackingTypeField(t): return
+  result = n.kind in {nkHiddenDeref, nkDerefExpr} and nfFreshDeref in n.flags
+
+proc hasPlainSink(c: var Con; typ: PType): bool =
+  ## `=sink` is the same as `=destroy` plus a bitwise copy.
+  let t = typ.skipTypes({tyGenericInst, tyAlias, tySink})
   let op = findOp(c, t, attachedSink)
-  if op == nil or sfOverridden in op.flags or not canBeMoved(c, dest.typ): return
-  c.inPlaceCall = call
-  let value = p(call, c, s, consumed)
-  result = newTree(nkStmtList, c.genDestroy(dest), c.genWasMoved(dest),
-                   newTree(nkFastAsgn, dest, value))
+  # the dynamic type of an inheritable object can differ from `t`
+  result = op != nil and sfOverridden notin op.flags and canBeMoved(c, typ) and
+    (t.kind != tyObject or isObjLackingTypeField(t))
+
+proc callInPlace(c: var Con; s: var Scope; dest, call: PNode): PNode =
+  ## `x[] = f()` for a fresh `x[]`: `=sink(x[], f())` would materialize the
+  ## (potentially huge) result in a temporary first (bug #26565). `f` cannot
+  ## observe `x[]`, so it can write to it directly. If `f` raises, `x[]` holds
+  ## a partial result that is destroyed with `x`; it must not keep the old
+  ## value that was already destroyed. Returns nil if this is not possible.
+  if isFreshLocation(dest) and hasPlainSink(c, dest.typ):
+    c.inPlaceCall = call
+    let value = p(call, c, s, consumed)
+    result = newTree(nkStmtList, c.genDestroy(dest), c.genWasMoved(dest),
+                     newTree(nkFastAsgn, dest, value))
+  else:
+    result = nil
 
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopyFlag] = {}): PNode =
   var ri = ri
