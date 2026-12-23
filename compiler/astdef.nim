@@ -168,6 +168,11 @@ const
   sfExperimental* = sfOverridden       # module uses the .experimental switch
   sfWrittenTo* = sfBorrow             # param is assigned to
                                       # currently unimplemented
+  sfCallerOwnsCopy* = sfDispatcher    # skParam: `sink` string or seq parameter
+                                      # that the proc moves or mutates. With the
+                                      # GCs that have no hooks for these types
+                                      # the caller has to pass a value that is
+                                      # not used elsewhere (bug #27098).
   sfCppMember* = { sfVirtual, sfMember, sfConstructor } # proc is a C++ member, meaning it will be attached to the type definition
 
 const

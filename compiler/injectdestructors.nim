@@ -1909,7 +1909,9 @@ proc injectDestructorCalls*(g: ModuleGraph; idgen: IdGenerator; owner: PSym; n: 
       let t = params[i].sym.typ
       if isSinkTypeForParam(t):
         let baseType = t.skipTypes({tySink})
-        if baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject}:
+        if sfCallerOwnsCopy in params[i].sym.flags and not g.vmInjecting:
+          discard "the caller passed a value that we own, see ccgcalls.genArg"
+        elif baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject}:
           sinkParams.add params[i].sym
         if hasDestructor(c, baseType):
           scope.final.add c.genDestroy(params[i])
