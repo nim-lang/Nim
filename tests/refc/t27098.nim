@@ -98,10 +98,10 @@ proc moves =
     indirect(move(m))
     doAssert address(store) == p
 
-  block: # the last read of a variable is a move:
+  block: # the last read of a `sink` parameter is a move:
     var m = newSeq[int](1024)
     let p = address(m)
-    plainPut(m)
+    plainPut(move(m))
     doAssert address(intStore) == p
   block:
     var t: Table[string, seq[int]]

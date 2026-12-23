@@ -27,8 +27,7 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 from vmlayout import hasPayloads
-from trees import exprStructuralEquivalent, getMagic, getRoot, isCursor, whichPragma,
-  getPotentialWrites,
+from trees import exprStructuralEquivalent, getMagic, getRoot, isCursor, whichPragma, getPotentialWrites,
   errorPragmaMessage
 
 type
@@ -45,6 +44,8 @@ type
     inUncheckedAssignSection: int
     inEnsureMove: int
     prevStmt: PNode # the statement before the one `p` processes next, if any
+    inPlaceCall: PNode # the call whose result is written directly to a
+                       # location that owns it, see `callInPlace`
 
   Scope = object # we do scope-based memory management.
     # a scope is comparable to an nkStmtListExpr like
@@ -912,11 +913,13 @@ proc mentions(n: PNode; s: PSym): bool =
   result = false
 
 proc markFreshDeref(prev, asgn: PNode) =
-  ## `var x = construct(); x[] = y`: only the local `x` points to the object
-  ## and `y` does not mention `x`, so `y` can neither alias nor read `x[]`.
+  ## `var x = construct(); x[] = y` or `x.field = y`: only the local `x`
+  ## points to the object and `y` does not mention `x`, so `y` can neither
+  ## alias nor read `x[]`.
   if prev.kind notin {nkVarSection, nkLetSection} or prev.len == 0: return
   let it = prev[^1]
-  let le = asgn[0]
+  var le = asgn[0]
+  while le.kind == nkDotExpr: le = le[0]
   if it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
       le.kind in {nkHiddenDeref, nkDerefExpr} and le[0].kind == nkSym and
       le[0].sym == it[0].sym and
@@ -1187,44 +1190,17 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     "can be part of a cycle" &
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
-proc sinksHooklessPayload(c: Con; t: PType): bool =
-  ## Without `optSeqDestructors` the C code generators do not use hooks for
-  ## strings and seqs. `sink` still means that the caller passes a value that
-  ## the callee owns.
+proc isRefcPayload(c: Con; t: PType): bool =
+  ## Strings and seqs that the C code generator copies without using hooks.
   result = not c.graph.vmInjecting and
     optSeqDestructors notin c.graph.config.globalOptions and
     c.graph.config.backend != backendJs and
     t.skipTypes(abstractInst).kind in {tyString, tySequence}
 
-proc isOwnedLocation(n: PNode; c: Con): bool =
-  ## A `let` can be a shallow copy of a container's element, a `var` cannot.
-  result = n.kind == nkSym and n.sym.owner == c.owner and
-    (n.sym.kind == skVar or isSinkParam(n.sym)) and
-    {sfGlobal, sfThread, sfCursor} * n.sym.flags == {}
-
-proc passHooklessPayload(n: PNode; c: var Con; s: var Scope): PNode =
-  ## Passes the string or seq `n` to a `sink` parameter, see
-  ## `sinksHooklessPayload`.
-  if n.kind == nkStmtListExpr:
-    template process(child, s): untyped = passHooklessPayload(child, c, s)
-    handleNestedTempl(n, process)
-  elif n.kind in nkCallKinds and (
-      # other magics can return their argument as is
-      getMagic(n) in {mNone, mMove, mNewString, mNewStringOfCap, mArrToSeq, mConStrStr} or
-      (n.getMagic == mEnsureMove and isOwnedLocation(n[1], c))) and
-      n.typ.kind notin {tyVar, tyLent}:
-    result = p(n, c, s, sinkArg)
-  elif isOwnedLocation(n, c) and isLastReadImpl(n, c, s):
-    result = n
-  else:
-    result = newNodeIT(nkStmtListExpr, n.info, n.typ)
-    let tmp = c.getTemp(s, n.typ.skipTypes({tySink}), n.info, needsInit = true)
-    # not `nkFastAsgn`, that is a shallow copy:
-    if n.kind in exprBranchKinds:
-      result.add distributeAsgn(nkAsgn, tmp, n, c, s)
-    else:
-      result.add newTreeI(nkAsgn, n.info, tmp, p(n, c, s, normal))
-    result.add tmp
+proc isConsumedRefcParam(n: PNode; c: var Con; s: var Scope): bool =
+  ## The last read of a `sink` parameter moves it.
+  result = n.kind == nkSym and isSinkParam(n.sym) and isRefcPayload(c, n.typ) and
+    isLastReadImpl(n, c, s)
 
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
        inConstr = ConstrField()): PNode =
@@ -1357,6 +1333,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       if mode == normal and (isRefConstr or hasCustomDestructor(c, t)):
         result = ensureDestruction(result, n, c, s)
     of nkCallKinds:
+      let inPlace = c.inPlaceCall == n
+      c.inPlaceCall = nil
       let inSpawn = c.inSpawn
       if n[0].kind == nkSym and n[0].sym.magic == mSpawn:
         c.inSpawn.inc
@@ -1387,10 +1365,16 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         for i in 1..<n.len:
           if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
-          elif i < L and isSinkTypeForParam(parameters[i]) and
-              n.getMagic == mNone and
-              sinksHooklessPayload(c, parameters[i]) and not hasDestructor(c, n[i].typ):
-            result[i] = passHooklessPayload(n[i], c, s)
+          elif i < L and isSinkTypeForParam(parameters[i]) and getMagic(n) == mNone and
+              isRefcPayload(c, parameters[i]) and not hasDestructor(c, n[i].typ):
+            if isConsumedRefcParam(n[i], c, s):
+              result[i] = n[i]
+            else:
+              # `f(x)` --> `tmp = x; f(tmp)`: the callee owns the value. The
+              # assignment does not copy if `x` is a call like `move(y)`.
+              let tmp = c.getTemp(s, n[i].typ.skipTypes({tySink}), n[i].info, needsInit = true)
+              result[i] = newTreeIT(nkStmtListExpr, n[i].info, tmp.typ,
+                newTreeI(nkAsgn, n[i].info, tmp, p(n[i], c, s, normal)), tmp)
           elif i < L and (isSinkTypeForParam(parameters[i]) or inSpawn > 0):
             result[i] = p(ownedToUnowned(c, n[i], parameters[i]), c, s, sinkArg)
           else:
@@ -1410,7 +1394,9 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
       if canRaise(n[0]): s.needsTry = true
       # A raising call needs owned storage even when its value is consumed: the
       # callee can partially initialize the result before control unwinds.
-      if mode == normal or (canRaise(n[0]) and inSpawn == 0):
+      if inPlace:
+        discard "the destination owns the result"
+      elif mode == normal or (canRaise(n[0]) and inSpawn == 0):
         if result.typ != nil and result.typ.kind notin {tyOpenArray, tyVarargs}:
           # Returns of openarray types shouldn't be destroyed
           # bug #19435; # bug #23247
@@ -1523,10 +1509,7 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         # creating pointless temporaries for expression-based control flow.
         let dest = p(n[0], c, s, mode)
         result = distributeAsgn(n.kind, dest, n[1], c, s)
-      elif n[1].kind == nkSym and isSinkParam(n[1].sym) and
-          sinksHooklessPayload(c, n[1].typ) and isOwnedLocation(n[1], c) and
-          isLastReadImpl(n[1], c, s):
-        # we own the parameter's payload and do not need it anymore:
+      elif isConsumedRefcParam(n[1], c, s):
         result = newTreeI(nkFastAsgn, n.info, p(n[0], c, s, mode), n[1])
       else:
         result = copyNode(n)
@@ -1691,28 +1674,37 @@ proc ownsData(c: var Con; s: var Scope; orig: PNode; flags: set[MoveOrCopyFlag])
   else:
     result = nil
 
-proc isMovableLocation(n: PNode; owner: PSym; viaRef: var bool): bool =
-  ## `n` is a field path into a local, or into the object that a local,
-  ## non-cursor `ref` points to. Destroying another location cannot free it.
-  ## That is not true for other derefs: in `head = move(head.next[])` the
-  ## destination owns the source.
+proc isMovableLocation(n: PNode; owner: PSym; viaRef, isGlobal: var bool): bool =
+  ## `n` is a field path into a local or global variable, or into the object
+  ## that such a non-cursor `ref` variable points to. Destroying another
+  ## location cannot free it. That is not true for other derefs: in
+  ## `head = move(head.next[])` the destination owns the source.
+  ## For a global this assumes that no destructor resets the variable.
   case n.kind
   of nkSym:
     let s = n.sym
-    result = s.owner == owner and {sfGlobal, sfThread, sfCursor} * s.flags == {} and
-      (s.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(s))
+    if {sfThread, sfCursor} * s.flags != {}:
+      result = false
+    elif sfGlobal in s.flags:
+      isGlobal = true
+      result = s.kind in {skVar, skLet}
+    else:
+      result = s.owner == owner and
+        (s.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(s))
   of nkDotExpr, nkCheckedFieldExpr:
-    result = isMovableLocation(n[0], owner, viaRef)
+    result = isMovableLocation(n[0], owner, viaRef, isGlobal)
   of nkDerefExpr, nkHiddenDeref:
     viaRef = true
     result = n[0].kind == nkSym and n[0].typ.skipTypes(abstractInst).kind == tyRef and
-      isMovableLocation(n[0], owner, viaRef)
+      isMovableLocation(n[0], owner, viaRef, isGlobal)
   else:
     result = false
 
-proc isPlainPath(n: PNode): bool =
+proc isPlainPath(n: PNode; viaDeref: var bool): bool =
   var n = n
-  while n.kind in {nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref}: n = n[0]
+  while n.kind in {nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref}:
+    if n.kind in {nkDerefExpr, nkHiddenDeref}: viaDeref = true
+    n = n[0]
   result = n.kind == nkSym
 
 proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrCopyFlag]): PNode =
@@ -1720,13 +1712,19 @@ proc genMoveOutOf(c: var Con; s: var Scope; dest, src: PNode; flags: set[MoveOrC
   ## lowering moves `src` into a temporary first, a stack copy of the whole
   ## value. Returns nil when the rewrite is not known to be safe.
   var viaRef = false
-  if not isMovableLocation(src, c.owner, viaRef) or not canBeMoved(c, dest.typ) or
+  var isGlobal = false
+  if not isMovableLocation(src, c.owner, viaRef, isGlobal) or not canBeMoved(c, dest.typ) or
       aliases(dest, src) != no or aliases(src, dest) != no:
     return nil
+  var needsGuard = viaRef
+  if viaRef or isGlobal:
+    var destViaDeref = false
+    if not isPlainPath(dest, destViaDeref): return nil
+    # a `var` parameter or a pointer can refer to the global `src`
+    if isGlobal and destViaDeref: needsGuard = true
   result = newTree(nkStmtList, c.genSink(s, dest, src, flags), c.genWasMoved(src))
-  if viaRef:
+  if needsGuard:
     # `dest` can be `src` itself, as in `x[] = move(y[])` with `x == y`
-    if not isPlainPath(dest): return nil
     let ptrT = makePtrType(c, src.typ)
     let boolT = getSysType(c.graph, dest.info, tyBool)
     let same = newTreeIT(nkCall, dest.info, boolT,
@@ -1743,6 +1741,35 @@ proc isOwningRefVar(n: PNode): bool =
   result = n.kind == nkSym and n.typ.skipTypes(abstractInst).kind == tyRef and
     sfCursor notin n.sym.flags and
     (n.sym.kind in {skVar, skLet, skTemp, skResult} or isSinkParam(n.sym))
+
+proc isFreshLocation(dest: PNode): bool =
+  ## `x[]` or `x.field` for a `x` that points to a fresh object, see
+  ## `markFreshDeref`.
+  var n = dest
+  while n.kind == nkDotExpr: n = n[0]
+  result = n.kind in {nkHiddenDeref, nkDerefExpr} and nfFreshDeref in n.flags
+
+proc hasPlainSink(c: var Con; typ: PType): bool =
+  ## `=sink` is the same as `=destroy` plus a bitwise copy.
+  let t = typ.skipTypes({tyGenericInst, tyAlias, tySink})
+  let op = findOp(c, t, attachedSink)
+  # the dynamic type of an inheritable object can differ from `t`
+  result = op != nil and sfOverridden notin op.flags and canBeMoved(c, typ) and
+    (t.kind != tyObject or isObjLackingTypeField(t))
+
+proc callInPlace(c: var Con; s: var Scope; dest, call: PNode): PNode =
+  ## `x[] = f()` for a fresh `x[]`: `=sink(x[], f())` would materialize the
+  ## (potentially huge) result in a temporary first (bug #26565). `f` cannot
+  ## observe `x[]`, so it can write to it directly. If `f` raises, `x[]` holds
+  ## a partial result that is destroyed with `x`; it must not keep the old
+  ## value that was already destroyed. Returns nil if this is not possible.
+  if isFreshLocation(dest) and hasPlainSink(c, dest.typ):
+    c.inPlaceCall = call
+    let value = p(call, c, s, consumed)
+    result = newTree(nkStmtList, c.genDestroy(dest), c.genWasMoved(dest),
+                     newTree(nkFastAsgn, dest, value))
+  else:
+    result = nil
 
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopyFlag] = {}): PNode =
   var ri = ri
@@ -1772,6 +1799,9 @@ proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope, flags: set[MoveOrCopy
           IsDecl notin flags and isEnsureMove == 0:
         let src = if ri2[1].kind in {nkHiddenAddr, nkAddr}: ri2[1][0] else: ri2[1]
         result = genMoveOutOf(c, s, dest, src, flags)
+        if result != nil: return
+      if ri2 == ri and isEnsureMove == 0:
+        result = callInPlace(c, s, dest, ri)
         if result != nil: return
       result = c.genSink(s, dest, p(ri, c, s, consumed), flags)
     of nkBracketExpr:
@@ -1959,7 +1989,7 @@ proc injectDestructorCalls*(g: ModuleGraph; idgen: IdGenerator; owner: PSym; n: 
       if isSinkTypeForParam(t):
         let baseType = t.skipTypes({tySink})
         if baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject} and
-            not sinksHooklessPayload(c, baseType):
+            not isRefcPayload(c, baseType):
           sinkParams.add params[i].sym
         if hasDestructor(c, baseType):
           scope.final.add c.genDestroy(params[i])

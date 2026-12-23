@@ -2967,6 +2967,10 @@ proc genCast(p: PProc, n: PNode, r: var TCompRes) =
   var dest = skipTypes(n.typ, abstractVarRange)
   var src = skipTypes(n[1].typ, abstractVarRange)
   gen(p, n[1], r)
+  if dest.kind in {tyObject, tyTuple} and src.kind in {tyInt..tyInt64, tyUInt..tyUInt64}:
+    localError(p.config, n.info,
+      "the JS backend cannot reinterpret an integer as an object or tuple")
+    return
   if dest.kind == src.kind:
     # no-op conversion
     return
