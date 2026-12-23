@@ -1192,9 +1192,7 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
 
 proc isRefcPayload(c: Con; t: PType): bool =
   ## Strings and seqs that the C code generator copies without using hooks.
-  result = not c.graph.vmInjecting and
-    optSeqDestructors notin c.graph.config.globalOptions and
-    c.graph.config.backend != backendJs and
+  result = c.graph.config.selectedGC == gcRefc and not c.graph.vmInjecting and
     t.skipTypes(abstractInst).kind in {tyString, tySequence}
 
 proc isConsumedRefcParam(n: PNode; c: var Con; s: var Scope): bool =

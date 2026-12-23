@@ -150,7 +150,6 @@ proc createTypeBoundOps(tracked: PEffects, typ: PType; info: TLineInfo; explicit
       tracked.canRaiseDefect = true
       break
   if tracked.config.selectedGC == gcRefc or
-      tracked.config.backend != backendJs or
       optSeqDestructors in tracked.config.globalOptions or
       tfHasAsgn in typ.flags:
     tracked.owner.incl sfInjectDestructors
