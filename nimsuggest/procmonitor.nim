@@ -107,6 +107,60 @@ when defined(windows):
       discard closeHandle(process)
     quit(0)
 
+when defined(windows):
+  type
+    JobBasicLimits {.pure.} = object
+      perProcessUserTimeLimit, perJobUserTimeLimit: int64
+      limitFlags: DWORD
+      minimumWorkingSetSize, maximumWorkingSetSize: uint
+      activeProcessLimit: DWORD
+      affinity: uint
+      priorityClass, schedulingClass: DWORD
+
+    JobExtendedLimits {.pure.} = object
+      basic: JobBasicLimits
+      ioInfo: array[6, uint64]
+      processMemoryLimit, jobMemoryLimit, peakProcessMemoryUsed,
+        peakJobMemoryUsed: uint
+
+  const
+    JobObjectExtendedLimitInformation = 9.cint
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000.DWORD
+
+  proc createJobObject(attrs: ptr SECURITY_ATTRIBUTES, name: WideCString): Handle {.
+    stdcall, dynlib: "kernel32", importc: "CreateJobObjectW", sideEffect.}
+  proc setInformationJobObject(job: Handle, infoClass: cint, info: pointer,
+                               len: DWORD): WINBOOL {.
+    stdcall, dynlib: "kernel32", importc: "SetInformationJobObject", sideEffect.}
+  proc assignProcessToJobObject(job, process: Handle): WINBOOL {.
+    stdcall, dynlib: "kernel32", importc: "AssignProcessToJobObject", sideEffect.}
+
+  proc killChildrenOnExit*() =
+    ## Puts this process, and so every process spawned from now on, in a job
+    ## that is killed when its only handle is closed, that is when this process
+    ## dies. The handle is left open on purpose.
+    let job = createJobObject(nil, nil)
+    var limits = default(JobExtendedLimits)
+    limits.basic.limitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if job == 0 or
+        setInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                addr limits, DWORD(sizeof(limits))) == 0 or
+        assignProcessToJobObject(job, getCurrentProcess()) == 0:
+      stderr.writeLine "nimsuggest: cannot create a job: ", osErrorMsg(osLastError())
+
+when defined(posix):
+  proc monitorStdinThreadProc() {.thread.} =
+    var c = '\0'
+    while posix.read(0, addr c, 1) > 0: discard
+    discard kill(Pid(-getpid()), SIGTERM)
+
+  var stdinTid: Thread[void]
+
+proc hookStdinMonitor*() =
+  ## Terminates the process group this process leads once stdin is closed.
+  when defined(posix):
+    createThread(stdinTid, monitorStdinThreadProc)
+
 var tid: Thread[int]
 var memTid: Thread[int]
 

@@ -30,10 +30,10 @@ proc runOneShot(cmd: string; client: Socket) =
   var errors: Thread[Stream]
   try:
     p = startProcess(getAppFilename(),
-      args = @["--one-shot"] & commandLineParams(), options = {})
+      args = @["--one-shot:watch"] & commandLineParams(), options = {poDaemon})
     createThread(errors, forwardStderr, p.errorStream)
     p.inputStream.write(cmd & "\n")
-    p.inputStream.close()
+    p.inputStream.flush()
     let output = p.outputStream
     var buf = newString(4096)
     while true:
@@ -86,7 +86,7 @@ proc main() =
     if kind in {cmdLongOption, cmdShortOption}:
       case key.normalize
       of "one-shot", "info", "help", "h":
-        oneShot()
+        oneShot(watchStdin = val == "watch")
       of "autobind": autoBind = true
       of "port": port = Port(parseInt(val))
       of "address": address = val
@@ -96,6 +96,8 @@ proc main() =
     quit "nimsuggest2: only --port and --autobind are supported"
   if clientProcessId != 0:
     hookProcMonitor(clientProcessId)
+  when defined(windows):
+    killChildrenOnExit()
   runOneShot("changed", nil)
   serve(port, address, autoBind)
 
