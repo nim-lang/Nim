@@ -831,7 +831,21 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
     #result = replaceTypeVarsT(cl, lastSon(t))
 
   of tyFromExpr:
-    if cl.allowMetaTypes: return
+    if cl.allowMetaTypes:
+      # Preserve the enclosing alias's current substitution for a deferred
+      # string length. Do not evaluate a static expression during this pass.
+      let n = t.n
+      if n != nil and n.kind == nkDotExpr and n.len == 2 and
+          n[0].typ != nil and n[0].typ.kind == tyStatic and
+          n[0].typ.elementType.kind == tyString and
+          n[1].getPIdent != nil and n[1].getPIdent.s == "len" and
+          cl.typeMap.lookup(n[0].typ) != nil:
+        result = instCopyType(cl, t)
+        let expr = copyNode(n)
+        expr.add prepareNode(cl, n[0])
+        expr.add n[1]
+        result.n = expr
+      return
     # This assert is triggered when a tyFromExpr was created in a cyclic
     # way. You should break the cycle at the point of creation by introducing
     # a call such as: `n.typ = makeTypeFromExpr(c, n.copyTree)`
