@@ -73,3 +73,41 @@ block: # bug #20102
       doAssert false
     except RangeDefect as e:
       doAssert e.msg == "value out of range: 300.0 notin -128.0 .. 127.0", e.msg
+
+block: # bug #18540
+  # converting a float to an unsigned integer, a `char` or an enum wraps
+  # around like an integer conversion; a direct C cast is undefined behaviour
+  # for values that do not fit the destination type
+  proc opaque[T](x: T): T {.noinline.} = x
+
+  type
+    E = enum e0, e1, e2
+    U8 = range[0'u8..255'u8]
+    U64 = range[0'u64..high(uint64)]
+
+  doAssert uint8(opaque(255.9)) == 255
+  doAssert uint8(opaque(300.0)) == 44
+  doAssert uint8(opaque(-1.0)) == 255
+  doAssert uint8(opaque(-129.5)) == 127
+  doAssert uint8(opaque(-0.5)) == 0
+  doAssert uint8(opaque(300'f32)) == 44
+  doAssert uint16(opaque(65537.0)) == 1
+  doAssert uint32(opaque(-129.5)) == 4294967167'u32
+  doAssert uint32(opaque(4294967297.0)) == 1
+  doAssert uint(opaque(3.5)) == 3
+  doAssert uint64(opaque(-1.0)) == high(uint64)
+  doAssert uint64(opaque(-9223372036854775808.0)) == 0x8000000000000000'u64
+  doAssert uint64(opaque(9223372036854775808.0)) == 0x8000000000000000'u64
+  doAssert uint64(opaque(18446744073709549568.0)) == 18446744073709549568'u64 # largest float below 2^64
+  doAssert uint8(opaque(18446744073709549568.0)) == 0
+
+  doAssert ord(char(opaque(65.7))) == 65
+  doAssert ord(char(opaque(200.0))) == 200
+  doAssert ord(char(opaque(255.0))) == 255
+  doAssert ord(char(opaque(300.0))) == 44
+  doAssert ord(char(opaque(-1.0))) == 255
+  doAssert E(opaque(2.5)) == e2
+
+  # subranges of unsigned types:
+  doAssert U8(opaque(200.0)) == 200'u8
+  doAssert U64(opaque(9223372036854775808.0)) == 0x8000000000000000'u64

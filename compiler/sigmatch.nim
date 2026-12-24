@@ -766,6 +766,13 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
     f = f
     a = a
 
+  if c.isNoCall and c.callee.kind == tyGenericBody and f.kind == tyGenericParam:
+    # A generic type binds T through a typedesc argument. In a proc signature
+    # that refers to T, the parameter type is the type inside that typedesc.
+    let bound = lookup(c.bindings, f)
+    if bound != nil and bound.kind == tyTypeDesc and bound.len > 0:
+      f = bound.base
+
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
     if aResolved != nil:
@@ -1007,6 +1014,40 @@ proc shouldSkipDistinct(m: TCandidate; rules: PNode, callIdent: PIdent): bool =
       if considerQuotedIdent(m.c, r) == callIdent: return false
     return true
 
+proc foldKnownStatic(c: TCandidate, n: PNode): tuple[complete: bool, value: PNode] =
+  # A complete but invalid expression must not enter inverse inference.
+  const strings = {nkStrLit..nkTripleStrLit}
+  if n == nil or n.typ == nil: return
+  let typ = n.typ.skipTypes({tyStatic})
+  if n.kind == nkSym and n.typ.kind == tyStatic:
+    let bound = lookup(c.bindings, n.typ)
+    let value = if bound != nil: bound.n else: n.typ.n
+    if value != nil and value.kind in {nkIntLit} + strings: return (true, value)
+  if (n.kind == nkIntLit and typ.kind in {tyInt, tyEnum, tyBool}) or
+      (n.kind in strings and typ.kind == tyString): return (true, n)
+  let magic = n.getMagic
+  let accepted = case magic
+    of mAddI, mSubI, mMulI, mDivI, mShlI, mShrI, mAshrI: n.len == 3 and typ.kind == tyInt
+    of mSucc, mPred: n.len == 3 and typ.kind in {tyInt, tyEnum}
+    of mUnaryMinusI, mUnaryPlusI, mLengthStr: n.len == 2 and typ.kind == tyInt
+    of mNot: n.len == 2 and typ.kind == tyBool
+    of mConStrStr: n.len == 3 and typ.kind == tyString
+    else: false
+  if not accepted: return
+  let a = foldKnownStatic(c, n[1])
+  if not a.complete: return
+  let b = if n.len == 3: foldKnownStatic(c, n[2]) else: (complete: true, value: PNode(nil))
+  if not b.complete: return
+  if a.value == nil or (n.len == 3 and b.value == nil): return (true, nil)
+  let stringOp = magic in {mConStrStr, mLengthStr}
+  let kinds = if stringOp: strings else: {nkIntLit}
+  if a.value.kind notin kinds or (n.len == 3 and b.value.kind notin kinds):
+    return (stringOp, nil)
+  let call = copyNode(n)
+  call.typ = typ
+  discard getSize(c.c.config, typ)
+  result = (true, evalOp(magic, call, a.value, b.value, nil, c.c.idgen, c.c.graph))
+
 proc tryResolvingStaticExpr(c: var TCandidate, n: PNode,
                             allowUnresolved = false,
                             allowCalls = false,
@@ -1022,52 +1063,6 @@ proc tryResolvingStaticExpr(c: var TCandidate, n: PNode,
   if not allowCalls and instantiated.kind in nkCallKinds:
     return nil
   result = c.c.semExpr(c.c, instantiated)
-
-proc boundStaticInt(c: var TCandidate, n: PNode): PNode =
-  result = nil
-  if n.kind == nkIntLit:
-    return n
-  if n.kind == nkSym and n.typ != nil and n.typ.kind == tyStatic and
-      n.typ.elementType.kind == tyInt:
-    let bound = lookup(c.bindings, n.typ)
-    if bound != nil and bound.n != nil and bound.n.kind == nkIntLit:
-      return bound.n
-    if n.typ.n != nil and n.typ.n.kind == nkIntLit:
-      return n.typ.n
-
-proc foldBoundStaticInt(c: var TCandidate, n: PNode): tuple[complete: bool, value: PNode] =
-  # Check a fully determined integer expression without choosing an inverse.
-  result = (false, nil)
-  let literal = boundStaticInt(c, n)
-  if literal != nil:
-    return (true, literal)
-  if n.kind notin nkCallKinds or n.len < 2 or n[0].kind != nkSym or
-      n.typ == nil:
-    return
-  let typ = n.typ.skipTypes({tyStatic})
-  if typ.kind != tyInt:
-    return
-  let magic = n[0].sym.magic
-  case magic
-  of mAddI, mSubI, mMulI, mDivI, mShlI, mShrI, mAshrI, mSucc, mPred:
-    if n.len != 3: return
-  of mUnaryMinusI, mUnaryPlusI:
-    if n.len != 2: return
-  else:
-    return
-  let a = foldBoundStaticInt(c, n[1])
-  if not a.complete: return
-  var b: tuple[complete: bool, value: PNode] = (true, nil)
-  if n.len == 3:
-    b = foldBoundStaticInt(c, n[2])
-    if not b.complete: return
-  result.complete = true
-  if a.value == nil or (n.len == 3 and b.value == nil):
-    return
-  let call = copyNode(n)
-  call.typ = typ
-  discard getSize(c.c.config, typ)
-  result.value = evalOp(magic, call, a.value, b.value, nil, c.c.idgen, c.c.graph)
 
 proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   # This is a simple integer arithimetic equation solver,
@@ -1088,10 +1083,9 @@ proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   #   inferred. The result will be bound to the original static type
   #   in the TCandidate.
   #
-  let known = foldBoundStaticInt(c, lhs)
+  let known = foldKnownStatic(c, lhs)
   if known.complete:
-    return known.value != nil and known.value.kind == nkIntLit and
-        known.value.intVal == rhs
+    return known.value != nil and known.value.kind == nkIntLit and known.value.intVal == rhs
 
   if lhs.kind in nkCallKinds and lhs[0].kind == nkSym:
     case lhs[0].sym.magic
@@ -1888,6 +1882,14 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if x.kind == tyGenericParam and x.len > 0:
       x = x.last
     let concpt = f.reduceToBase
+    if concpt.kind == tyProc and x.kind == tyProc and c.call != nil and not c.isNoCall:
+      # The alias body's type parameters have different binding keys. Instantiate
+      # the alias invocation with the outer candidate's known bindings first.
+      let inst = generateTypeInstance(c.c, c.bindings, c.call.info, f, probing = true)
+      if inst != nil and not containsGenericType(inst):
+        let signature = inst.reduceToBase
+        if signature.kind == tyProc and not containsCompileTimeOnly(signature):
+          return typeRel(c, signature, a, flags)
     var preventHack = concpt.kind == tyConcept
     if x.kind == tyOwned and f[0].kind != tyOwned:
       preventHack = true
@@ -2213,10 +2215,13 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           result = typeRel(c, f.base, a, flags)
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
-            if r == nil: r = f.n
+            if r == nil:
+              let known = foldKnownStatic(c, prepareTypesInBody(c.c, c.bindings, f.n))
+              r = if known.complete: known.value else: f.n
+              if r == nil: return isNone
             if not staticValueEquivalent(r, aOrig.n) and
-                not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
-                  inferStaticParam(c, r, aOrig.n.intVal)):
+                not (r.kind in nkCallKinds + {nkSym} and aOrig.n != nil and
+                  aOrig.n.kind == nkIntLit and inferStaticParam(c, r, aOrig.n.intVal)):
               result = isNone
         elif f.base.kind == tyGenericParam:
           # Handling things like `type A[T; Y: static T] = object`
@@ -2313,6 +2318,11 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
   of tyFromExpr:
     # fix the expression, so it contains the already instantiated types
     if f.n == nil or f.n.kind == nkEmpty: return isGeneric
+    if aOrig.kind == tyStatic and a.kind == tyBool and aOrig.n != nil and
+        f.n.getMagic == mNot:
+      let known = foldKnownStatic(c, prepareTypesInBody(c.c, c.bindings, f.n))
+      if known.complete:
+        return if known.value != nil and staticValueEquivalent(known.value, aOrig.n): isGeneric else: isNone
     if c.c.inGenericContext > 0:
       # need to delay until instantiation
       # also prevent infinite recursion below
@@ -2325,6 +2335,9 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if reevaluated == nil:
       # the expression has no type, e.g. a proc returning `typedesc` (#25152)
       return isNone
+    if aOrig.kind == tyStatic and aOrig.n != nil and reevaluated.n == nil:
+      let known = foldKnownStatic(c, instantiated)
+      if known.complete and known.value == nil: return isNone
     case reevaluated.kind
     of tyFromExpr:
       # not resolved
@@ -3419,6 +3432,12 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   matchesAux(c, n, nOrig, m, marker)
   if m.state == csNoMatch: return
   # check that every formal parameter got a value:
+  template defaultMismatch() =
+    m.state = csNoMatch
+    m.firstMismatch.kind = kUnknown
+    m.firstMismatch.arg = formal.position + 1
+    m.firstMismatch.formal = formal
+    break
   let firstFormal = if m.callee.kind != tyGenericBody: 1 else: 0
   for f in firstFormal..<m.callee.n.len:
     let formal = m.callee.n[f].sym
@@ -3459,18 +3478,19 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         if nfDefaultRefsParam in formal.ast.flags:
           m.call.flags.incl nfDefaultRefsParam
         var defaultValue = copyTree(formal.ast)
-        if defaultValue.kind == nkNilLit:
-          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
-          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
-            m.state = csNoMatch
-            break
         # proc foo(x: T = 0.0)
         # foo()
         if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {}:
           let existing = lookup(m.bindings, formal.typ)
           if existing == nil or existing.kind == tyTypeDesc:
+            if defaultValue.kind == nkNilLit:
+              # `b: int | typeof(nil) = nil` binds `typeof(nil)`, as an
+              # explicit `nil` does (#27024)
+              defaultValue.typ = getSysType(c.graph, defaultValue.info, tyNil)
+              if typeRel(m, formal.typ, defaultValue.typ) == isNone:
+                defaultMismatch()
             # see bug #11600:
-            if defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
+            elif defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
               # `@[]` for `seq[string] | seq[bool]` takes the type of the
               # branch it matches (#13944):
               let arg = paramTypesMatch(m, formal.typ, defaultValue.typ,
@@ -3479,11 +3499,17 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
               else: put(m, formal.typ, defaultValue.typ)
             else:
               put(m, formal.typ, defaultValue.typ)
+        if defaultValue.kind == nkNilLit:
+          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
+          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
+            defaultMismatch()
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
     else:
       let arg = m.call[formal.position + 1]
-      if arg != nil and not resolveNilArg(c, m, arg):
+      # `nil` if the container of a `varargs` could not be converted to the
+      # formal type, not even after its last element was added (#27082)
+      if arg == nil or not resolveNilArg(c, m, arg):
         m.state = csNoMatch
         m.firstMismatch.arg = formal.position + 1
         m.firstMismatch.formal = formal
