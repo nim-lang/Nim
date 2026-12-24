@@ -1191,9 +1191,11 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
 proc isRefcPayload(c: Con; t: PType): bool =
-  ## Strings and seqs that the C code generator copies without using hooks.
-  result = c.graph.config.selectedGC == gcRefc and not c.graph.vmInjecting and
-    t.skipTypes(abstractInst).kind in {tyString, tySequence}
+  ## Strings and seqs that the C code generator copies. A `seq[T]` where `T`
+  ## has hooks is excluded, it has hooks too.
+  result = c.graph.config.selectedGC == gcRefc and
+    t.skipTypes(abstractInst).kind in {tyString, tySequence} and
+    not hasDestructor(c, t)
 
 proc isConsumedRefcParam(n: PNode; c: var Con; s: var Scope): bool =
   ## The last read of a `sink` parameter moves it.
@@ -1363,8 +1365,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         for i in 1..<n.len:
           if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
-          elif i < L and isSinkTypeForParam(parameters[i]) and getMagic(n) == mNone and
-              isRefcPayload(c, parameters[i]) and not hasDestructor(c, n[i].typ):
+          elif i < L and isSinkTypeForParam(parameters[i]) and isRefcPayload(c, parameters[i]) and
+              getMagic(n) != mAppendSeqElem: # `add` copies the element itself
             if isConsumedRefcParam(n[i], c, s):
               result[i] = n[i]
             else:

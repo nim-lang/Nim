@@ -6,7 +6,7 @@ discard """
 # bug #27098: moving a `sink` parameter must not copy it, but a value that the
 # caller still uses must not be shared with the callee either.
 
-import std/tables
+import std/[isolation, tables]
 
 template address(x: untyped): uint = cast[uint](addr x[0])
 
@@ -238,3 +238,24 @@ static:
   doAssert mutate(a) == 104
   doAssert a == @[1, 2, 3]
 GC_fullCollect()
+
+proc magics =
+  # magics with `sink` parameters
+  var a = "abc"
+  var b = @[1, 2]
+  let sl = a .. a
+  var iso = isolate(@[3, 4])
+  var strs: seq[string]
+  strs.add a
+  var seqs: seq[seq[int]]
+  seqs.add b
+  let sl2 = b .. b
+  a[0] = 'x'
+  b[0] = 9
+  doAssert sl.a == "abc" and sl.b == "abc"
+  doAssert sl2.a == @[1, 2] and sl2.b == @[1, 2]
+  doAssert strs == @["abc"]
+  doAssert seqs == @[@[1, 2]]
+  doAssert extract(iso) == @[3, 4]
+
+magics()
