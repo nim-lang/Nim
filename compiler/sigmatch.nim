@@ -3122,6 +3122,24 @@ proc isVoidParam(c: PContext; n: PNode): bool =
   else: discard
   result = s != nil and s.kind == skParam and s.typ != nil and s.typ.kind == tyVoid
 
+proc isDescriptorOrStatic(t: PType): bool = t.kind in {tyTypeDesc, tyStatic}
+
+proc needsLaterCallbackBindings(m: TCandidate; formal: PType; arg: PNode): bool =
+  if m.isNoCall or formal.kind notin {tyProc, tyGenericInvocation} or not containsGenericType(formal) or
+      arg.kind != nkSym or arg.typ == nil or arg.typ.kind != tyProc or
+      arg.sym.kind notin {skProc, skFunc} or not arg.sym.isGenericRoutineStrict:
+    return false
+  let signature = formal.reduceToBase
+  if signature.kind != tyProc or signature.callConv != arg.typ.callConv or
+      searchTypeFor(signature, isDescriptorOrStatic) or searchTypeFor(arg.typ, isDescriptorOrStatic):
+    return false
+  # Probe on a child layer. A callback that can already contribute a binding
+  # must continue to be matched in the ordinary argument order.
+  var trial = m
+  trial.bindings = newTypeMapLayer(m.bindings)
+  result = typeRel(trial, formal, arg.typ) == isBothMetaConvertible and
+    trial.bindings.currentLen == m.bindings.currentLen
+
 proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var IntSet) =
   template noMatch() =
     if m.calleeSym != nil and m.calleeSym.kind notin {skTemplate, skMacro}:
@@ -3165,6 +3183,15 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
     formalLen = m.callee.n.len
     formal = if formalLen > 1: m.callee.n[1].sym else: nil # current routine parameter
     container: PNode = nil # constructed container
+  var pendingCallbacks: seq[tuple[index: int, formal: PSym, operand, original: PNode]] = @[]
+  template matchOperand(actualType: PType; operand, original: PNode): PNode =
+    if a + 1 < n.len and formal.constraint.isNil and
+        needsLaterCallbackBindings(m, formal.typ, operand):
+      pendingCallbacks.add (a, formal, operand, original)
+      operand
+    else:
+      paramTypesMatch(m, formal.typ, actualType, operand, original)
+
   let firstArgBlock = findFirstArgBlock(m, n)
   while a < n.len:
     c.openShadowScope
@@ -3214,8 +3241,7 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
       n[a][1] = prepareOperand(c, formal.typ, n[a][1], newlyTyped)
       if newlyTyped: m.newlyTypedOperands.add(a)
       n[a].typ = n[a][1].typ
-      arg = paramTypesMatch(m, formal.typ, n[a].typ,
-                                n[a][1], n[a][1])
+      arg = matchOperand(n[a].typ, n[a][1], n[a][1])
       m.firstMismatch.kind = kTypeMismatch
       if arg == nil:
         noMatch()
@@ -3300,8 +3326,7 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
           var newlyTyped = false
           n[a] = prepareOperand(c, formal.typ, n[a], newlyTyped)
           if newlyTyped: m.newlyTypedOperands.add(a)
-          arg = paramTypesMatch(m, formal.typ, n[a].typ,
-                                    n[a], nOrig[a])
+          arg = matchOperand(n[a].typ, n[a], nOrig[a])
           if arg == nil:
             noMatch()
           if formal.typ.isVarargsTyped and m.calleeSym.kind in {skTemplate, skMacro}:
@@ -3351,6 +3376,24 @@ proc matchesAux(c: PContext, n, nOrig: PNode, m: var TCandidate, marker: var Int
       c.closeShadowScope
 
     inc a
+
+  for callback in pendingCallbacks:
+    c.openShadowScope
+    a = callback.index
+    formal = callback.formal
+    m.baseTypeMatch = false
+    m.typedescMatched = false
+    m.firstMismatch.kind = kTypeMismatch
+    if needsLaterCallbackBindings(m, formal.typ, callback.operand):
+      noMatch()
+    arg = paramTypesMatch(m, formal.typ, callback.operand.typ,
+                         callback.operand, callback.original)
+    if arg == nil:
+      noMatch()
+    checkConstraint(callback.operand)
+    setSon(m.call, formal.position + 1, arg)
+    c.mergeShadowScope
+  a = n.len
   # for some edge cases (see tdont_return_unowned_from_owned test case)
   m.firstMismatch.arg = a
   m.firstMismatch.formal = formal
