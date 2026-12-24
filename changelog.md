@@ -3,6 +3,12 @@
 
 ## Changes affecting backward compatibility
 
+- `system.deepCopy` now invokes an object type's overridden `=copy` hook when
+  copying the object instead of bypassing it with the generic field-wise copy.
+  This matches ordinary assignment and prevents hooked resource-owning objects
+  from aliasing their resources. Types without an overridden `=copy` use the
+  generic deep copy as before.
+
 - With the C and C++ backends, a conversion from a float type to a signed
   integer type is now range checked under `--rangeChecks:on`: a value whose
   truncation does not fit the target type, NaN and the infinities raise a

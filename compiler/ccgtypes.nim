@@ -1834,11 +1834,17 @@ proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttach
   # and for the =trace hook:
   # proc rttiTrace(x, env: pointer) =
   #   `=trace`(cast[ptr T](x)[], env)
+  # and for the =copy hook:
+  # proc rttiCopy(dest, src: pointer) =
+  #   `=copy`(cast[ptr T](dest)[], cast[ptr T](src)[])
   # The wrapper exists so that the RTTI slot is filled with a proc whose C
   # signature really is `void (*)(void*)` / `void (*)(void*, void*)`. Calling
   # the hook itself through such a pointer is UB and -fsanitize=function
   # rightfully complains about it.
-  let hookName = if kind == attachedTrace: "rttiTrace" else: "rttiDestroy"
+  let hookName = case kind
+                 of attachedTrace: "rttiTrace"
+                 of attachedAsgn: "rttiCopy"
+                 else: "rttiDestroy"
   let procname = getIdent(g.cache, hookName)
   result = newSym(skProc, procname, idgen, owner, info)
   let dest = newSym(skParam, getIdent(g.cache, "dest"), idgen, result, info)
@@ -1849,8 +1855,9 @@ proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttach
   result.typ.addParam dest
 
   var env: PSym = nil
-  if kind == attachedTrace:
-    env = newSym(skParam, getIdent(g.cache, "env"), idgen, result, info)
+  if kind in {attachedTrace, attachedAsgn}:
+    let paramName = if kind == attachedTrace: "env" else: "src"
+    env = newSym(skParam, getIdent(g.cache, paramName), idgen, result, info)
     env.typ = getSysType(g, info, tyPointer)
     result.typ.addParam env
 
@@ -1871,7 +1878,13 @@ proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttach
     arg = newNodeIT(nkHiddenAddr, info, theProc.typ.firstParamType)
     arg.add deref
   let call = newTreeI(nkCall, info, newSymNode(theProc), arg)
-  if env != nil:
+  if kind == attachedAsgn:
+    let srcDeref = newDeref(newTreeIT(
+      nkCast, info, castType, newNodeIT(nkType, info, castType),
+      newSymNode(env)
+    ))
+    call.add srcDeref
+  elif env != nil:
     call.add newSymNode(env)
   body.add call
   n[bodyPos] = body
@@ -1879,7 +1892,7 @@ proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttach
 
   incl result.flagsImpl, sfFromGeneric
   incl result.flagsImpl, sfGeneratedOp
-  # Under IC the `rttiDestroy` wrapper is generated independently in every cg
+  # Under IC the RTTI wrapper is generated independently in every cg
   # process that emits `typ`'s RTTI (the type-info is emit-everywhere). A plain
   # counter `disamb` renumbers per process, so the RTTI table baked in module A
   # references `rttiDestroy_c<n>` while module B (the =destroy owner) defines a
@@ -1887,8 +1900,8 @@ proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttach
   # (stable across processes) + `HookDisambBit`, exactly like `symPrototype` does
   # for the hook itself: same `typ` ⇒ same C name everywhere, and the bit makes
   # `emitsBodyInThisModule` emit the body in every demander (merge dedups). The
-  # `"rttiDestroy"`/`"rttiTrace"` op-name keeps its key disjoint from the real
-  # `=destroy`/`=trace` hook's.
+  # `"rttiDestroy"`/`"rttiTrace"`/`"rttiCopy"` op-name keeps its key disjoint
+  # from the real `=destroy`/`=trace`/`=copy` hook's.
   setHookDisamb(g, result, hookName, typ)
 
 proc genHook(m: BModule; t: PType; info: TLineInfo; op: TTypeAttachedOp; result: var Builder) =
@@ -1921,6 +1934,20 @@ proc genHook(m: BModule; t: PType; info: TLineInfo; op: TTypeAttachedOp; result:
         # .cursor fields like 'Node' inside 'cycleleak'.
         internalError(m.config, info, "no attached trace proc found")
     result.add NimNil
+
+proc genCopyProc(m: BModule; s: PSym; t: PType; result: Rope) =
+  let wrapper = generateRttiHook(m.g.graph, t, s.owner, attachedAsgn,
+                                 s.info, m.idgen, s)
+  genProc(m, wrapper)
+  var desc = newBuilder("")
+  var paramBuilder: ProcParamBuilder
+  desc.addProcParams(paramBuilder):
+    desc.addUnnamedParam(paramBuilder, typ = CPointer)
+    desc.addUnnamedParam(paramBuilder, typ = CPointer)
+  let params = extract(desc)
+  let pt = procPtrTypeUnnamedNimCall(rettype = CVoid, params = params)
+  m.s[cfsTypeInit3].addFieldAssignmentWithValue(result, "copyImpl"):
+    m.s[cfsTypeInit3].add(cCast(pt, wrapper.loc.snippet))
 
 proc getObjDepth(t: PType): int16 =
   var x = t
@@ -2493,6 +2520,14 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
     op = getAttachedOp(m.g.graph, origType, attachedDeepCopy)
   if op != nil:
     genDeepCopyProc(m, op, result)
+
+  if t.kind == tyObject:
+    var copyOp = getAttachedOp(m.g.graph, t, attachedAsgn)
+    if copyOp == nil:
+      copyOp = getAttachedOp(m.g.graph, origType, attachedAsgn)
+    if copyOp != nil and sfOverridden in copyOp.flags and
+        sfError notin copyOp.flags and not copyOp.ast.isGenericRoutine:
+      genCopyProc(m, copyOp, t, result)
 
   if optTinyRtti in m.config.globalOptions and t.kind == tyObject and sfImportc notin t.sym.flags:
     let v2info = genTypeInfoV2(m, origType, info)
