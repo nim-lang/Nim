@@ -170,6 +170,13 @@ parameter and result types, not just their source-level shape. Use
   exceeds it raises `ProtocolError`, which keeps a hostile server from making
   the client buffer an unbounded body. The default `-1` means no limit.
 
+- `httpclient.newHttpClient` accepts a `connectTimeout` parameter (also settable
+  as the `connectTimeout` field), the number of milliseconds to allow for the
+  connection to each address of the server or proxy. A `TimeoutError` is raised
+  if it was too short for the last one. The default `-1` leaves the limit to the
+  operating system. A `net.dial` overload with a `timeout` parameter was added
+  for this.
+
 - `httpclient` now rejects header names that are not RFC 9110 tokens (for
   example names containing `:`, spaces or control characters) with
   `ValueError` instead of sending a malformed header line.
