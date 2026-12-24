@@ -102,8 +102,8 @@ proc freshOwnedSym(c: PTransf; s, owner: PSym): PNode =
   setOwner(fresh, owner)
   result = newSymNode(fresh)
 
-proc newTemp(c: PTransf, typ: PType, info: TLineInfo): PNode =
-  let r = newSym(skTemp, getIdent(c.graph.cache, genPrefix), c.idgen, getCurrOwner(c), info)
+proc newTemp(c: PTransf, typ: PType, info: TLineInfo; kind = skTemp): PNode =
+  let r = newSym(kind, getIdent(c.graph.cache, genPrefix), c.idgen, getCurrOwner(c), info)
   r.typ = typ #skipTypes(typ, {tyGenericInst, tyAlias, tySink})
   incl(r.flagsImpl, sfFromGeneric)
   result = newSymNode(r)
@@ -954,7 +954,10 @@ proc transformFor(c: PTransf, n: PNode): PNode =
           newC.mapping[formal.itemId] = replaceRoot(arg, root, newD)
       else:
         # generate a temporary and produce an assignment statement:
-        var temp = newTemp(c, t, formal.info)
+        # `injectdestructors` does not destroy a tuple in a `skTemp`, it expects
+        # that the tuple is unpacked, which is not the case here (bug #27108):
+        var temp = newTemp(c, t, formal.info,
+                           if t.kind == tyTuple: skLet else: skTemp)
         #incl(temp.sym.flags, sfCursor)
         addVar(v, temp)
         stmtList.add(newAsgnStmt(c, nkFastAsgn, temp, arg, true))

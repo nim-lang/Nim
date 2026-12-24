@@ -84,6 +84,8 @@ type
     aliveStart, aliveEnd: AbstractTime # the range for which the variable is alive.
     declScope: int # scope nesting depth of the variable's declaration
     borrowsFrom: seq[int] # indexes into Partitions.s
+    unpackedFrom: seq[int] # indexes into Partitions.s; the temporaries of the
+                           # tuple unpackings this variable gets an element of
 
   MutationInfo* = object
     param: PSym
@@ -664,6 +666,19 @@ proc containsPointer(t: PType): bool =
   proc wrap(t: PType): bool {.nimcall.} = t.kind in {tyRef, tyPtr}
   result = types.searchTypeFor(t, wrap)
 
+proc unpackedTuple(n: PNode): PNode =
+  ## Returns the temporary `tmp` if `n` is `tmp[i]` or, for a nested tuple,
+  ## `tmp[i][j]`, as generated for a tuple unpacking.
+  result = n
+  while result.kind in {nkHiddenStdConv, nkHiddenSubConv, nkConv,
+                        nkObjUpConv, nkObjDownConv}:
+    result = result.lastSon
+  if result.kind != nkBracketExpr: return nil
+  while result.kind == nkBracketExpr: result = result[0]
+  if result.kind != nkSym or result.sym.kind != skTemp or
+      result.sym.typ.kind != tyTuple:
+    result = nil
+
 proc deps(c: var Partitions; dest, src: PNode) =
   if borrowChecking in c.goals:
     borrowingAsgn(c, dest, src)
@@ -689,6 +704,10 @@ proc deps(c: var Partitions; dest, src: PNode) =
       let vid = variableId(c, d.sym)
       if vid >= 0:
         destMightOwn(c, c.s[vid], src)
+        let unpacked = unpackedTuple(src)
+        if unpacked != nil:
+          let tupleId = variableId(c, unpacked.sym)
+          if tupleId >= 0: c.s[vid].unpackedFrom.add tupleId
         for source in sources:
           let s = source[0]
           if s == d.sym:
@@ -1068,22 +1087,34 @@ proc jsDeepCopied(t: PType): bool =
   t.skipTypes({tyGenericInst, tyAlias, tyDistinct, tyVar, tyLent}).kind in
     {tyObject, tyTuple, tyArray, tySequence, tyString}
 
+proc canBeCursor(par: var Partitions; i: int): bool =
+  let jsCursors = par.g.config.backend == backendJs
+  let v = addr(par.s[i])
+  result = false
+  if v.flags * {ownsData, preventCursor, isConditionallyReassigned} == {} and
+      v.sym.kind notin {skParam, skResult} and
+      v.sym.flags * {sfThread, sfGlobal} == {} and
+      (hasDestructor(v.sym.typ) or (jsCursors and jsDeepCopied(v.sym.typ))) and
+      v.sym.typ.skipTypes({tyGenericInst, tyAlias}).kind != tyOwned and
+      not hasDisabledAsgn(par.g, v.sym.typ) and
+      not hasDisabledDup(par.g, v.sym.typ):
+    let rid = root(par, i)
+    if par.s[rid].con.kind == isRootOf and dangerousMutation(par.graphs[par.s[rid].con.graphIndex], par.s[i]):
+      discard "cannot cursor into a graph that is mutated"
+    else:
+      result = true
+      if not jsCursors:
+        # An unpacked tuple is not destroyed because its elements are moved out
+        # of it, see `isFullyUnpackedTuple`. If an element were a cursor too,
+        # nobody would destroy it. It can only borrow from a tuple that is
+        # a cursor itself (bug #27108):
+        for tupleId in v.unpackedFrom:
+          if not canBeCursor(par, tupleId): return false
+
 proc computeCursors*(s: PSym; n: PNode; g: ModuleGraph) =
-  let jsCursors = g.config.backend == backendJs
   var par = computeGraphPartitions(s, n, g, {cursorInference})
   for i in 0 ..< par.s.len:
-    let v = addr(par.s[i])
-    if v.flags * {ownsData, preventCursor, isConditionallyReassigned} == {} and
-        v.sym.kind notin {skParam, skResult} and
-        v.sym.flags * {sfThread, sfGlobal} == {} and
-        (hasDestructor(v.sym.typ) or (jsCursors and jsDeepCopied(v.sym.typ))) and
-        v.sym.typ.skipTypes({tyGenericInst, tyAlias}).kind != tyOwned and
-        not hasDisabledAsgn(g, v.sym.typ) and
-        not hasDisabledDup(g, v.sym.typ):
-      let rid = root(par, i)
-      if par.s[rid].con.kind == isRootOf and dangerousMutation(par.graphs[par.s[rid].con.graphIndex], par.s[i]):
-        discard "cannot cursor into a graph that is mutated"
-      else:
-        v.sym.flagsImpl.incl sfCursor
-        when false:
-          echo "this is now a cursor ", v.sym, " ", par.s[rid].flags, " ", g.config $ v.sym.info
+    if canBeCursor(par, i):
+      par.s[i].sym.flagsImpl.incl sfCursor
+      when false:
+        echo "this is now a cursor ", par.s[i].sym, " ", par.s[root(par, i)].flags, " ", g.config $ par.s[i].sym.info
