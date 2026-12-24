@@ -737,6 +737,27 @@ proc recordRel(c: var TCandidate, f, a: PType, flags: TTypeRelFlags): TTypeRelat
             return isNone
           if x.name.id != y.name.id: return isNone
 
+proc isDependentStaticProcAlias(c: TCandidate, f: PType): bool =
+  c.isNoCall and c.callee.kind == tyGenericBody and f.kind == tyStatic and
+    f.base.kind == tyGenericInvocation and f.base.reduceToBase.kind == tyProc
+
+proc staticConstraint(c: TCandidate, f: PType, value: PNode): PType =
+  result = f.base
+  if isDependentStaticProcAlias(c, f):
+    # Generic type arguments bind as typedescs; a proc alias takes their
+    # underlying types. Only unwrap bindings in the signature's local layer.
+    var signatureBindings = newTypeMapLayer(c.bindings)
+    for i in 0 ..< c.callee.len - 1:
+      let param = c.callee[i]
+      if param.kind == tyGenericParam:
+        let bound = lookup(c.bindings, param)
+        if bound != nil and bound.kind == tyTypeDesc and bound.len > 0:
+          signatureBindings.put(param, bound.base)
+    let info = if value != nil: value.info else: unknownLineInfo
+    let instance = generateTypeInstance(c.c, signatureBindings, info, f.base, probing = true)
+    if instance != nil and not containsGenericType(instance):
+      result = instance
+
 proc allowsNil(f: PType): TTypeRelation {.inline.} =
   result = if tfNotNil notin f.flags: isSubtype else: isNone
 
@@ -2174,7 +2195,8 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           # but not for generic invocations as they only check constraints
           result = isNone
         elif f.base.kind notin {tyNone, tyGenericParam}:
-          result = typeRel(c, f.base, a, flags)
+          let constraint = staticConstraint(c, f, aOrig.n)
+          result = typeRel(c, constraint, a, flags)
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
             if r == nil: r = f.n
@@ -2208,8 +2230,9 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           else:
             put(c, f, aOrig)
       elif aOrig.n != nil and aOrig.n.typ != nil:
-        result = if f.base.kind != tyNone:
-                   typeRel(c, f.last, aOrig.n.typ, flags)
+        let constraint = staticConstraint(c, f, aOrig.n)
+        result = if constraint.kind != tyNone:
+                   typeRel(c, constraint, aOrig.n.typ, flags)
                  else: isGeneric
         if result != isNone:
           var boundType = newTypeS(tyStatic, c.c, aOrig.n.typ)
