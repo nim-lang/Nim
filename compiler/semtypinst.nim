@@ -86,11 +86,27 @@ proc searchInstTypes*(g: ModuleGraph; key: PType): PType =
       g.recordIcImplDep(inst)
       return inst
 
+proc isTypeClassAlias(genericBody: PType): bool =
+  ## Is it a generic type class like `Foo[T] = seq[T] or set[T]`, or an alias
+  ## of one like `Bar[T] = Foo[T]`? The generic arguments do not determine
+  ## what an instantiation of it is bound to.
+  var t = genericBody
+  var seen: seq[PType] = @[]
+  while t.kind == tyGenericBody:
+    # `type A[T] = A[T]` is illegal but not reported yet:
+    if t in seen: return false
+    seen.add t
+    t = t.typeBodyImpl.skipTypes({tyAlias})
+    if t.kind in {tyGenericInvocation, tyGenericInst}: t = t.genericHead
+  result = t.kind in {tyBuiltInTypeClass, tyCompositeTypeClass, tyAnd, tyOr,
+                      tyNot, tyAnything}
+
 proc cacheTypeInst(c: PContext; inst: PType): bool =
   ## Returns whether `inst` was cached.
   let gt = inst[0]
   let t = if gt.kind == tyGenericBody: gt.typeBodyImpl else: gt
-  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses:
+  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses or
+      isTypeClassAlias(gt):
     return false
   addToGenericCache(c, gt.sym, inst)
   result = true
@@ -558,20 +574,16 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
       return
   elif header == t:
     header = instCopyType(cl, t)
-  else:
-    # Only the Sealed copy above separates `header` from `t`. For a mutable
-    # `t` the arguments' flags are propagated into `t` and the clearing
-    # `instCopyType` above follows; do the same clearing here. Otherwise a
-    # concrete instance keeps `tfHasMeta` from its arguments, and outer generic
-    # matching then treats an already concrete proc value as a meta type.
-    header.excl tfInstClearedFlags
 
   # The instantiating module owns the instance (and announces it as an offer):
   # the generic body's module (`t.genericHead.owner`) has no business owning a
   # type that references instantiation-site types — that is the IC parent->child
   # heap leak the write-barrier surfaces.
   result = newType(tyGenericInst, cl.c.idgen, cl.c.module, son = header.genericHead)
-  result.flags = header.flags
+  # `header` can have `tfHasMeta` from an argument not replaced yet (`seq[K]`).
+  # The instance is cached before its body is instantiated, and a type in the
+  # body that refers back to it would keep that flag (#27004).
+  result.flags = header.flags - tfInstClearedFlags
   # be careful not to propagate unnecessary flags here (don't use rawAddSon)
   # ugh need another pass for deeply recursive generic types (e.g. PActor)
   # we need to add the candidate here, before it's fully instantiated for
@@ -616,6 +628,15 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   if cl.probing and newbody.kind == tyError:
     return errorType(cl.c)
   cl.skipTypedesc = oldSkipTypedesc
+
+  if not cl.allowMetaTypes and newbody.kind notin tyTypeClasses and
+      isTypeClassAlias(body):
+    # The type class was bound to a concrete type, so that is the type we want.
+    # `Foo[char]` would be ambiguous: it can stand for both `seq[char]` and
+    # `set[char]`, but a `tyGenericInst` is identified by its arguments (#25346).
+    setToPreviousLayer(cl.typeMap)
+    return newbody
+
   let newbodyFlags = newbody.flags + (t.flags + body.flags - tfInstClearedFlags)
   if newbody.state != Sealed:
     newbody.flags = newbodyFlags
@@ -785,13 +806,16 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       (et.kind == tyAnything and tfRetType notin et.flags):
     let lookup = cl.typeMap.lookup(et)
     if lookup != nil: return lookup
-    if cl.probing:
+    # a `static` that has its value already, like the bound of an inferred
+    # `array[n, T]`, is not in the bindings and needs none (#27081)
+    if cl.probing and not (et.kind == tyStatic and et.n != nil and
+        not containsGenericType(et)):
       return errorType(cl.c)
 
   case t.kind
   of tyGenericInvocation:
     result = handleGenericInvocation(cl, t)
-    if result.kind != tyError and result.last.kind == tyUserTypeClass:
+    if result.kind == tyGenericInst and result.last.kind == tyUserTypeClass:
       result.kind = tyUserTypeClassInst
 
   of tyGenericBody:

@@ -1982,7 +1982,7 @@ proc typeSectionRightSidePass(c: PContext, n: PNode) =
       obj.typ = objTy
       objTy.sym = obj
 
-proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
+proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool; isTuple: bool) =
   proc checkMeta(c: PContext; n: PNode; t: PType; hasError: var bool; parent: PType) =
     if t != nil and (t.isMetaType or t.kind == tyNone) and tfGenericTypeParam notin t.flags:
       if t.kind == tyBuiltInTypeClass and t.len == 1 and t.elementType.kind == tyProc:
@@ -1999,11 +1999,12 @@ proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
   if n.isNil: return
   case n.kind
   of nkRecList, nkRecCase:
-    for s in n: checkForMetaFields(c, s, hasError)
+    for s in n: checkForMetaFields(c, s, hasError, isTuple)
   of nkOfBranch, nkElse:
-    checkForMetaFields(c, n.lastSon, hasError)
+    checkForMetaFields(c, n.lastSon, hasError, isTuple)
   of nkSym:
     let t = n.sym.typ
+    if isTuple and t.kind in tyTypeClasses: return
     case t.kind
     of tySequence, tySet, tyArray, tyOpenArray, tyVar, tyLent, tyPtr, tyRef,
        tyProc, tyGenericInvocation, tyGenericInst, tyAlias, tySink, tyOwned:
@@ -2111,7 +2112,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
           # can enter at this point, see bug #13763
           let baseType = s.typ.safeSkipTypes(abstractPtrs)
           if baseType.kind in {tyObject, tyTuple} and not baseType.n.isNil:
-            checkForMetaFields(c, baseType.n, hasError)
+            checkForMetaFields(c, baseType.n, hasError, isTuple = x.kind == nkTupleTy)
 
         if s.typ.kind in {tySet, tyArray, tySequence, tyUncheckedArray} and s.typ.elementType.kind == tyNone:
           # magic generics are not filled but tyNone is added to its elements by default,

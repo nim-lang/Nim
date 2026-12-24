@@ -1183,11 +1183,12 @@ proc format(entry: MultipartEntry, boundary: string): string =
   else:
     result.add(httpNewLine & httpNewLine & entry.content)
 
-proc format(client: HttpClient | AsyncHttpClient,
-            multipart: MultipartData): Future[seq[string]] {.multisync.} =
+proc format(client: HttpClient | AsyncHttpClient, multipart: MultipartData,
+            headers: HttpHeaders): Future[seq[string]] {.multisync.} =
+  # Sets the `Content-Type` and `Content-Length` of the body in `headers`.
   result = @[]
   let bound = getBoundary(multipart)
-  client.headers["Content-Type"] = "multipart/form-data; boundary=" & bound
+  headers["Content-Type"] = "multipart/form-data; boundary=" & bound
 
   await client.readFileSizes(multipart)
 
@@ -1200,13 +1201,23 @@ proc format(client: HttpClient | AsyncHttpClient,
   result.add "--" & bound & "--" & httpNewLine
 
   for s in result: length += s.len
-  client.headers["Content-Length"] = $length
+  headers["Content-Length"] = $length
+
+proc copy(headers: HttpHeaders): HttpHeaders =
+  # Copies the whole object to keep its `titleCase` setting
+  new(result)
+  result[] = headers[]
+  result.table = newTable[string, seq[string]]()
+  result.table[] = headers.table[]
 
 proc override(fallback, override: HttpHeaders): HttpHeaders =
   # Right-biased map union for `HttpHeaders`
 
-  result = newHttpHeaders()
-  # Copy by value
+  # Copy by value. The whole object is copied so that the title case setting
+  # is kept; otherwise lookups in the result would miss title case keys.
+  result = HttpHeaders()
+  result[] = fallback[]
+  result.table = newTable[string, seq[string]]()
   result.table[] = fallback.table[]
 
   if override.isNil:
@@ -1250,10 +1261,11 @@ proc requestAux(client: HttpClient | AsyncHttpClient, url: Uri,
 
   var data: seq[string] = @[]
   if multipart != nil and multipart.content.len > 0:
-    # `format` modifies `client.headers`, see
-    # https://github.com/nim-lang/Nim/pull/18208#discussion_r647036979
-    data = await client.format(multipart)
-    newHeaders = client.headers.override(headers)
+    # `format` sets the headers of this body, they must not end up in
+    # `client.headers`, which is used for the next requests too.
+    let multipartHeaders = client.headers.copy
+    data = await client.format(multipart, multipartHeaders)
+    newHeaders = multipartHeaders.override(headers)
   else:
     newHeaders = client.headers.override(headers)
     # Only change headers if they have not been specified already
@@ -1264,8 +1276,14 @@ proc requestAux(client: HttpClient | AsyncHttpClient, url: Uri,
         newHeaders["Content-Length"] = "0"
 
   if dropCredentials:
-    for key in ["Authorization", "Cookie", "Host"]:
-      newHeaders.del(key)
+    # Compare case insensitively instead of using `del`: keys that were written
+    # to the public `table` directly can have any case.
+    var toDrop: seq[string] = @[]
+    for key in newHeaders.table.keys:
+      if key.toLowerAscii in ["authorization", "cookie", "host"]:
+        toDrop.add key
+    for key in toDrop:
+      newHeaders.table.del(key)
 
   if not newHeaders.hasKey("user-agent") and client.userAgent.len > 0:
     newHeaders["User-Agent"] = client.userAgent

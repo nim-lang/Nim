@@ -156,6 +156,10 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
+  keep the bit pattern. It complements `bitops.reverseBits` and is what
+  `endians` only offered through pointer arguments.
+
 - On Windows, `osproc.startProcess` now raises `OSError` when `command` is a
   `.bat` or `.cmd` file and an argument contains a character that `cmd.exe`
   would interpret (``& | < > ^ % ! "`` or a line break). Previously such
@@ -358,6 +362,9 @@ parameter and result types, not just their source-level shape. Use
   of stack space, via the new warning `LargeStackObject`. Combined with
   `--warningAsError:LargeStackObject` it turns an accidental stack copy of a
   huge object into a compile error.
+- The error for a missing lifetime hook (`=copy`, `=sink`, `=dup`, `=wasMoved`) that
+  is marked `{.error.}` now ends with the text of `{.error: "msg".}` when there
+  is one, like the error for a routine does.
 
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
@@ -370,6 +377,14 @@ parameter and result types, not just their source-level shape. Use
 
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.
+- The new switch `--compileTime:restricted` limits what compiling a project
+  can do: compile-time code runs only the command lines given with
+  `--staticExecWhitelist:"<command line>"`, reads only below the project, `--path`,
+  nimble package and Nim `lib` directories, and cannot write files or change
+  the environment; configuration files of the project and its parent
+  directories are not read. The default, `--compileTime:normal`, is unchanged.
+  `{.passC.}`, `{.passL.}`, `{.compile.}`, `{.link.}` and `getEnv` are not
+  covered. See "Compiling code you have not read" in the compiler user guide.
 
 - An import annotated with `{.cyclic.}` (`import b {.cyclic.}`) makes the
   modules of an import cycle a group whose types and leading routines are

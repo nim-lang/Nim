@@ -766,6 +766,13 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
     f = f
     a = a
 
+  if c.isNoCall and c.callee.kind == tyGenericBody and f.kind == tyGenericParam:
+    # A generic type binds T through a typedesc argument. In a proc signature
+    # that refers to T, the parameter type is the type inside that typedesc.
+    let bound = lookup(c.bindings, f)
+    if bound != nil and bound.kind == tyTypeDesc and bound.len > 0:
+      f = bound.base
+
   if a.isMetaType:
     let aResolved = lookup(c.bindings, a)
     if aResolved != nil:
@@ -864,12 +871,16 @@ proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
         if hasConcreteDescriptor(actual):
           let relation = concreteDescriptorRel(c, formal, actual)
           if relation == isNone: return isNone
-          result = minRel(result,
-            if genericRoutine and tfImplicitTypeParam in actual.flags:
-              inferProcDescriptor(c, formal, actual)
-            else: relation)
-          if result == isNone: return
+          if not (genericRoutine and tfImplicitTypeParam in actual.flags):
+            result = minRel(result, relation)
+            continue
+        elif c.calleeSym != nil or not genericRoutine or actual.kind != tyTypeDesc or
+            actual.len == 0 or actual.base.kind != tyGenericParam:
+          checkParam(formal, actual)
           continue
+        result = minRel(result, inferProcDescriptor(c, formal, actual))
+        if result == isNone: return
+        continue
       checkParam(formal, actual)
 
     if f[0] != nil:
@@ -1863,6 +1874,14 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if x.kind == tyGenericParam and x.len > 0:
       x = x.last
     let concpt = f.reduceToBase
+    if concpt.kind == tyProc and x.kind == tyProc and c.call != nil and not c.isNoCall:
+      # The alias body's type parameters have different binding keys. Instantiate
+      # the alias invocation with the outer candidate's known bindings first.
+      let inst = generateTypeInstance(c.c, c.bindings, c.call.info, f, probing = true)
+      if inst != nil and not containsGenericType(inst):
+        let signature = inst.reduceToBase
+        if signature.kind == tyProc and not containsCompileTimeOnly(signature):
+          return typeRel(c, signature, a, flags)
     var preventHack = concpt.kind == tyConcept
     if x.kind == tyOwned and f[0].kind != tyOwned:
       preventHack = true
@@ -2189,7 +2208,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
             if r == nil: r = f.n
-            if not exprStructuralEquivalent(r, aOrig.n, ignoreIntLitWidth = true) and
+            if not staticValueEquivalent(r, aOrig.n) and
                 not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
                   inferStaticParam(c, r, aOrig.n.intVal)):
               result = isNone
@@ -2232,7 +2251,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       if aOrig.kind == tyStatic:
         result = typeRel(c, prev.last, a, flags)
         if result != isNone and prev.n != nil:
-          if not exprStructuralEquivalent(prev.n, aOrig.n, ignoreIntLitWidth = true):
+          if not staticValueEquivalent(prev.n, aOrig.n):
             result = isNone
       else: result = isNone
     else:
@@ -2309,8 +2328,7 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     of tyStatic:
       result = typeRel(c, reevaluated.base, a, flags)
       if result != isNone and reevaluated.n != nil:
-        if not exprStructuralEquivalent(aOrig.n, reevaluated.n,
-                                        ignoreIntLitWidth = true):
+        if not staticValueEquivalent(aOrig.n, reevaluated.n):
           result = isNone
     else:
       # bug #14136: other types are just like 'tyStatic' here:
@@ -3395,6 +3413,12 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
   matchesAux(c, n, nOrig, m, marker)
   if m.state == csNoMatch: return
   # check that every formal parameter got a value:
+  template defaultMismatch() =
+    m.state = csNoMatch
+    m.firstMismatch.kind = kUnknown
+    m.firstMismatch.arg = formal.position + 1
+    m.firstMismatch.formal = formal
+    break
   let firstFormal = if m.callee.kind != tyGenericBody: 1 else: 0
   for f in firstFormal..<m.callee.n.len:
     let formal = m.callee.n[f].sym
@@ -3435,18 +3459,19 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
         if nfDefaultRefsParam in formal.ast.flags:
           m.call.flags.incl nfDefaultRefsParam
         var defaultValue = copyTree(formal.ast)
-        if defaultValue.kind == nkNilLit:
-          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
-          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
-            m.state = csNoMatch
-            break
         # proc foo(x: T = 0.0)
         # foo()
         if {tfImplicitTypeParam, tfGenericTypeParam} * formal.typ.flags != {}:
           let existing = lookup(m.bindings, formal.typ)
           if existing == nil or existing.kind == tyTypeDesc:
+            if defaultValue.kind == nkNilLit:
+              # `b: int | typeof(nil) = nil` binds `typeof(nil)`, as an
+              # explicit `nil` does (#27024)
+              defaultValue.typ = getSysType(c.graph, defaultValue.info, tyNil)
+              if typeRel(m, formal.typ, defaultValue.typ) == isNone:
+                defaultMismatch()
             # see bug #11600:
-            if defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
+            elif defaultValue.typ != nil and defaultValue.typ.isEmptyContainer:
               # `@[]` for `seq[string] | seq[bool]` takes the type of the
               # branch it matches (#13944):
               let arg = paramTypesMatch(m, formal.typ, defaultValue.typ,
@@ -3455,11 +3480,17 @@ proc matches*(c: PContext, n, nOrig: PNode, m: var TCandidate) =
               else: put(m, formal.typ, defaultValue.typ)
             else:
               put(m, formal.typ, defaultValue.typ)
+        if defaultValue.kind == nkNilLit:
+          defaultValue = implicitConv(nkHiddenStdConv, formal.typ, defaultValue, m, c)
+          if defaultValue == nil or not resolveNilArg(c, m, defaultValue):
+            defaultMismatch()
         defaultValue.flags.incl nfDefaultParam
         setSon(m.call, formal.position + 1, defaultValue)
     else:
       let arg = m.call[formal.position + 1]
-      if arg != nil and not resolveNilArg(c, m, arg):
+      # `nil` if the container of a `varargs` could not be converted to the
+      # formal type, not even after its last element was added (#27082)
+      if arg == nil or not resolveNilArg(c, m, arg):
         m.state = csNoMatch
         m.firstMismatch.arg = formal.position + 1
         m.firstMismatch.formal = formal

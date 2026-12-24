@@ -2698,6 +2698,14 @@ proc genSomeCast(p: BProc, e: PNode, d: var TLoc) =
       let val = rdCharLoc(a)
       # (* (destType*) (&val))
       putIntoDest(p, d, e, cDeref(cCast(ptrType(destTyp), wrapPar(cAddr(val)))), a.storage)
+    elif etyp.kind in {tyChar, tyEnum, tyUInt..tyUInt64} and
+        srcTyp.kind in {tyFloat..tyFloat128}:
+      # a direct C cast is undefined behaviour if the value does not fit the
+      # destination type, so go through a 64 bit integer (bug #18540)
+      let destTyp = getTypeDesc(p.module, e.typ)
+      let val = rdLoc(a)
+      # (destTyp) nimFloatToUInt64(val)
+      putIntoDest(p, d, e, cCast(destTyp, cCall("nimFloatToUInt64", val)), a.storage)
     elif etyp.kind == tyBool and srcTyp.kind in IntegralTypes:
       putIntoDest(p, d, e, cOp(NotEqual, rdCharLoc(a), cIntValue(0)), a.storage)
     elif etyp.kind == tyProc and srcTyp.kind == tyProc and sameBackendType(etyp, srcTyp):
@@ -3429,15 +3437,72 @@ proc genClosure(p: BProc, n: PNode, d: var TLoc) =
       p.s(cpsStmts).addFieldAssignment(dest, "ClE_0", b.rdLoc)
       putLocIntoDest(p, d, tmp)
 
+proc arrayIndexReadsDestination(dest, n: PNode): bool =
+  if n.isCompileTimeOnlyNode: return false
+  # The location comparison follows the base of an indexed access. The
+  # index expression can independently read the assignment destination.
+  if n.kind == nkBracketExpr:
+    for index in sonsFrom(n, 1):
+      if isPartOf(dest, index, {pfStructural, pfBidirectional}) != arNo:
+        return true
+  for child in n:
+    if arrayIndexReadsDestination(dest, child): return true
+  result = false
+
+proc planArrayElementStores(p: BProc; dest, n: PNode; element: PType;
+                            deferred: var seq[bool]): bool =
+  # For plain indexed reads, only the slots read by a later element
+  # need delayed stores. No user code can observe reordering those stores.
+  if element.hasDestructor or containsGarbageCollectedRef(element) or dest.typ == nil:
+    return false
+  let t = dest.typ.skipTypes(abstractVar + {tyLent})
+  if t.kind != tyArray: return false
+  let first = firstOrd(p.config, t.indexType)
+  for i, value in isons(n):
+    if isInertValue(value): continue
+    if value.kind != nkBracketExpr or value.len != 2 or
+        not aliases.sameLocation(dest, value[0]) or
+        value[1].skipConv.kind notin {nkCharLit..nkUInt64Lit}:
+      return false
+    var invalid = false
+    let index = getOrdValueAux(value[1], invalid) - first
+    if invalid or index < toInt128(0) or index >= toInt128(n.len):
+      return false
+    if index < toInt128(i):
+      if deferred.len == 0: deferred.setLen(n.len)
+      deferred[int(toInt64(index))] = true
+  result = true
+
+proc arrayElementLoc(dest: TLoc; element: PType; i: int): TLoc =
+  result = initLoc(locExpr, lodeTyp(element), dest.storage)
+  result.snippet = subscript(rdLoc(dest), cIntLiteral(i))
+
 proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
-  var arr: TLoc
   if not handleConstExpr(p, n, d):
+    let element = elemType(skipTypes(n.typ, abstractInst))
+    var deferred: seq[bool] = @[]
+    let hasOverlap = d.k notin {locNone, locTemp} and d.lode != nil and
+      (isPartOf(d.lode, n, {pfStructural, pfBidirectional}) != arNo or
+       arrayIndexReadsDestination(d.lode, n))
+    let deferAll = hasOverlap and not planArrayElementStores(p, d.lode, n, element, deferred)
+    var hoisted: seq[TLoc] = @[]
+    if deferAll or deferred.len != 0: hoisted.setLen(n.len)
     if d.k == locNone: d = getTemp(p, n.typ)
-    for i, ni in isons(n):
-      arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
-      let lit = cIntLiteral(i)
-      arr.snippet = subscript(rdLoc(d), lit)
-      expr(p, ni, arr)
+    for i, value in isons(n):
+      if deferAll or (deferred.len != 0 and deferred[i]):
+        if not isInertValue(value):
+          hoisted[i] = getTemp(p, element)
+          expr(p, value, hoisted[i])
+      else:
+        var arr = arrayElementLoc(d, element, i)
+        expr(p, value, arr)
+    for i in 0..<hoisted.len:
+      if deferAll or deferred[i]:
+        var arr = arrayElementLoc(d, element, i)
+        if hoisted[i].k != locNone:
+          genAssignment(p, arr, hoisted[i], {})
+        else:
+          expr(p, n[i], arr)
 
 proc genComplexConst(p: BProc, sym: PSym, d: var TLoc) =
   requestConstImpl(p, sym)

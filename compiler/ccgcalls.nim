@@ -379,12 +379,13 @@ proc openArrayLoc(p: BProc, formalType: PType, n: PNode; result: var Builder) =
       result.addArgumentSeparator()
       result.addIntValue(lengthOrd(p.config, a.t))
     of tyPtr, tyRef:
-      case elementType(a.t).kind
+      let elemType = elementType(a.t).skipTypes({tyDistinct})
+      case elemType.kind
       of tyString, tySequence:
         let ra = a.rdLoc
         var t = TLoc(snippet: cDeref(ra))
         let lt = lenExpr(p, t)
-        if p.config.usesSso() and elementType(a.t).kind == tyString:
+        if p.config.usesSso() and elemType.kind == tyString:
           result.add(cCall(cgsymValue(p.module, "nimStrData"), ra))
           result.addArgumentSeparator()
           result.add(cCall(cgsymValue(p.module, "nimStrLen"), t.snippet))
@@ -396,7 +397,7 @@ proc openArrayLoc(p: BProc, formalType: PType, n: PNode; result: var Builder) =
         let ra = rdLoc(a)
         result.add(ra)
         result.addArgumentSeparator()
-        result.addIntValue(lengthOrd(p.config, elementType(a.t)))
+        result.addIntValue(lengthOrd(p.config, elemType))
       else:
         internalError(p.config, "openArrayLoc: " & typeToString(a.t))
     else: internalError(p.config, "openArrayLoc: " & typeToString(a.t))
