@@ -38,17 +38,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux, windows, osx]
-        include:
-          - target: linux
-            os: ubuntu-22.04
-          - target: windows
-            os: windows-latest
-          - target: osx
-            os: macos-15
+        # macOS only for pushes to devel: GitHub often has no macOS machine free, and
+        # the test suite needs the ones there are. An "include:" would add osx back.
+        target: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/devel' && '["linux", "windows", "osx"]' || '["linux", "windows"]') }}
 
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON('{"linux":"ubuntu-22.04","windows":"windows-latest","osx":"macos-15"}')[matrix.target] }}
     timeout-minutes: 60 # refs bug #18178
 
     steps:
