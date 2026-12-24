@@ -832,6 +832,18 @@ proc procParamTypeRel(c: var TCandidate; f, a: PType): TTypeRelation =
   #if result == isEqual:
   #  inc c.exactMatches
 
+proc hasConcreteDescriptor(t: PType): bool =
+  t.kind == tyTypeDesc and t.len > 0 and t.base.kind != tyNone and
+    not containsGenericType(t.base)
+
+proc concreteDescriptorRel(c: var TCandidate; f, a: PType): TTypeRelation =
+  result = typeRel(c, f.base, a.base, {trDontBind, trNoCovariance})
+  if result < isGeneric: result = isNone
+
+proc inferProcDescriptor(c: var TCandidate; formal, actual: PType): TTypeRelation =
+  if typeRel(c, actual, formal, {trNoCovariance}) >= isGeneric: isInferred
+  else: isNone
+
 proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
   case a.kind
   of tyProc:
@@ -850,8 +862,26 @@ proc procTypeRel(c: var TCandidate, f, a: PType): TTypeRelation =
 
     # Note: We have to do unification for the parameters before the
     # return type!
+    let matchDescriptors = c.call == nil and not c.isNoCall and
+      f.callConv == a.callConv and f.callConv != ccClosure
+    let genericRoutine = a.owner != nil and a.owner.isGenericRoutineStrict
     for i in 1..<f.len:
-      checkParam(f[i], a[i])
+      let (formal, actual) = (f[i], a[i])
+      if matchDescriptors and hasConcreteDescriptor(formal):
+        if hasConcreteDescriptor(actual):
+          let relation = concreteDescriptorRel(c, formal, actual)
+          if relation == isNone: return isNone
+          if not (genericRoutine and tfImplicitTypeParam in actual.flags):
+            result = minRel(result, relation)
+            continue
+        elif c.calleeSym != nil or not genericRoutine or actual.kind != tyTypeDesc or
+            actual.len == 0 or actual.base.kind != tyGenericParam:
+          checkParam(formal, actual)
+          continue
+        result = minRel(result, inferProcDescriptor(c, formal, actual))
+        if result == isNone: return
+        continue
+      checkParam(formal, actual)
 
     if f[0] != nil:
       if a[0] != nil:
