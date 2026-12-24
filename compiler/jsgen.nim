@@ -3134,21 +3134,25 @@ proc gen(p: PProc, n: PNode, r: var TCompRes) =
       genInfixCall(p, n, r)
     else:
       genCall(p, n, r)
-  of nkClosure:
-    if jsNoLambdaLifting in p.config.legacyFeatures:
-      gen(p, n[0], r)
+  of nkClosure, nkPar, nkTupleConstr:
+    let typ = n.typ.skipTypesOrNil({tyAlias, tyGenericInst})
+    if n.kind == nkClosure or
+        (typ != nil and typ.kind == tyProc and typ.callConv == ccClosure and n.len == 2):
+      if jsNoLambdaLifting in p.config.legacyFeatures:
+        gen(p, n[0], r)
+      else:
+        let tmp = getTemp(p)
+        var a: TCompRes = default(TCompRes)
+        var b: TCompRes = default(TCompRes)
+        gen(p, n[0], a)
+        gen(p, n[1], b)
+        lineF(p, "$1 = $2.bind($3); $1.ClP_0 = $2; $1.ClE_0 = $3;$n", [tmp, a.rdLoc, b.rdLoc])
+        r.res = tmp
+        r.kind = resVal
     else:
-      let tmp = getTemp(p)
-      var a: TCompRes = default(TCompRes)
-      var b: TCompRes = default(TCompRes)
-      gen(p, n[0], a)
-      gen(p, n[1], b)
-      lineF(p, "$1 = $2.bind($3); $1.ClP_0 = $2; $1.ClE_0 = $3;$n", [tmp, a.rdLoc, b.rdLoc])
-      r.res = tmp
-      r.kind = resVal
+      genTupleConstr(p, n, r)
   of nkCurly: genSetConstr(p, n, r)
   of nkBracket: genArrayConstr(p, n, r)
-  of nkPar, nkTupleConstr: genTupleConstr(p, n, r)
   of nkObjConstr: genObjConstr(p, n, r)
   of nkHiddenStdConv, nkHiddenSubConv, nkConv: genConv(p, n, r)
   of nkAddr, nkHiddenAddr:
