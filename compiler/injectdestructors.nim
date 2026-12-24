@@ -27,7 +27,7 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 from vmlayout import hasPayloads
-from trees import exprStructuralEquivalent, getRoot, isCursor, whichPragma, getPotentialWrites,
+from trees import exprStructuralEquivalent, getMagic, getRoot, isCursor, whichPragma, getPotentialWrites,
   errorPragmaMessage
 
 type
@@ -1190,6 +1190,18 @@ proc checkOwnedClosure(c: var Con; n: PNode): bool =
     "can be part of a cycle" &
     (if culprit.len > 0: " via the captured '" & culprit & "'" else: ""))
 
+proc isRefcPayload(c: Con; t: PType): bool =
+  ## Strings and seqs that the C code generator copies. A `seq[T]` where `T`
+  ## has hooks is excluded, it has hooks too.
+  result = c.graph.config.selectedGC == gcRefc and
+    t.skipTypes(abstractInst).kind in {tyString, tySequence} and
+    not hasDestructor(c, t)
+
+proc isConsumedRefcParam(n: PNode; c: var Con; s: var Scope): bool =
+  ## The last read of a `sink` parameter moves it.
+  result = n.kind == nkSym and isSinkParam(n.sym) and isRefcPayload(c, n.typ) and
+    isLastReadImpl(n, c, s)
+
 proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSingleUsedTemp}; inReturn = false;
        inConstr = ConstrField()): PNode =
   # only a statement directly in a statement list has a previous statement:
@@ -1353,6 +1365,16 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         for i in 1..<n.len:
           if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
+          elif i < L and isSinkTypeForParam(parameters[i]) and isRefcPayload(c, parameters[i]) and
+              getMagic(n) != mAppendSeqElem: # `add` copies the element itself
+            if isConsumedRefcParam(n[i], c, s):
+              result[i] = n[i]
+            else:
+              # `f(x)` --> `tmp = x; f(tmp)`: the callee owns the value. The
+              # assignment does not copy if `x` is a call like `move(y)`.
+              let tmp = c.getTemp(s, n[i].typ.skipTypes({tySink}), n[i].info, needsInit = true)
+              result[i] = newTreeIT(nkStmtListExpr, n[i].info, tmp.typ,
+                newTreeI(nkAsgn, n[i].info, tmp, p(n[i], c, s, normal)), tmp)
           elif i < L and (isSinkTypeForParam(parameters[i]) or inSpawn > 0):
             result[i] = p(ownedToUnowned(c, n[i], parameters[i]), c, s, sinkArg)
           else:
@@ -1487,6 +1509,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         # creating pointless temporaries for expression-based control flow.
         let dest = p(n[0], c, s, mode)
         result = distributeAsgn(n.kind, dest, n[1], c, s)
+      elif isConsumedRefcParam(n[1], c, s):
+        result = newTreeI(nkFastAsgn, n.info, p(n[0], c, s, mode), n[1])
       else:
         result = copyNode(n)
         result.add p(n[0], c, s, mode)
@@ -1964,7 +1988,8 @@ proc injectDestructorCalls*(g: ModuleGraph; idgen: IdGenerator; owner: PSym; n: 
       let t = params[i].sym.typ
       if isSinkTypeForParam(t):
         let baseType = t.skipTypes({tySink})
-        if baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject}:
+        if baseType.kind in {tyString, tySequence, tyArray, tyTuple, tyObject} and
+            not isRefcPayload(c, baseType):
           sinkParams.add params[i].sym
         if hasDestructor(c, baseType):
           scope.final.add c.genDestroy(params[i])
