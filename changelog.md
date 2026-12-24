@@ -3,6 +3,13 @@
 
 ## Changes affecting backward compatibility
 
+- `system.min` and `system.max` for floats now follow IEEE 754-2019
+  `minimum`/`maximum`: a NaN operand propagates (the result is NaN; previously
+  the other operand won) and the zero tie is signed (`min(0.0, -0.0)` is
+  `-0.0`, `max(0.0, -0.0)` is `+0.0`, both regardless of argument order;
+  previously the first operand was returned). Use `-d:nimLegacyMinNum` to
+  restore the old behaviour for one release cycle.
+
 - With the C and C++ backends, a conversion from a float type to a signed
   integer type is now range checked under `--rangeChecks:on`: a value whose
   truncation does not fit the target type, NaN and the infinities raise a

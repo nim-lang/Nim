@@ -169,16 +169,41 @@ testToInt(-13.37, -13, -13) # should round towards 0
 testToInt(7.8, 8, 8)     # should round away from 0
 testToInt(-7.8, -8, -8)  # should round away from 0
 
-# test min/max for correct NaN handling
+# min/max: IEEE 754-2019 `minimum`/`maximum` - a NaN operand propagates and
+# the zero tie is signed; -d:nimLegacyMinNum restores minNum with the
+# first-operand zero tie
 
-proc testMinMax(a,b: float32) =
-  doAssert max(float32(a),float32(b)) == 0'f32
-  doAssert min(float32(a),float32(b)) == 0'f32
-  doAssert max(float64(a),float64(b)) == 0'f64
-  doAssert min(float64(a),float64(b)) == 0'f64
+const NaN32 = float32(NaN)
+when defined(nimLegacyMinNum):
+  doAssert max(0.0, NaN) == 0.0
+  doAssert min(0.0, NaN) == 0.0
+  doAssert max(NaN, 0.0) == 0.0
+  doAssert min(NaN, 0.0) == 0.0
+  doAssert min(0.0, -0.0) == 0.0 and 1.0 / min(0.0, -0.0) > 0.0
+  doAssert min(-0.0, 0.0) == 0.0 and 1.0 / min(-0.0, 0.0) < 0.0
+else:
+  doAssert max(0.0, NaN) != max(0.0, NaN)      # NaN propagates
+  doAssert min(0.0, NaN) != min(0.0, NaN)
+  doAssert max(NaN, 0.0) != max(NaN, 0.0)
+  doAssert min(NaN, 0.0) != min(NaN, 0.0)
+  doAssert max(0.0'f32, NaN32) != max(0.0'f32, NaN32)
+  doAssert min(0.0'f32, NaN32) != min(0.0'f32, NaN32)
+  doAssert max(NaN32, 0.0'f32) != max(NaN32, 0.0'f32)
+  doAssert min(NaN32, 0.0'f32) != min(NaN32, 0.0'f32)
 
-testMinMax(0.0, NaN)
-testMinMax(NaN, 0.0)
+  # the zero tie: min returns -0, max returns +0, both ways round
+  doAssert min(0.0, -0.0) == 0.0 and 1.0 / min(0.0, -0.0) < 0.0
+  doAssert min(-0.0, 0.0) == 0.0 and 1.0 / min(-0.0, 0.0) < 0.0
+  doAssert max(0.0, -0.0) == 0.0 and 1.0 / max(0.0, -0.0) > 0.0
+  doAssert max(-0.0, 0.0) == 0.0 and 1.0 / max(-0.0, 0.0) > 0.0
+  doAssert min(-0.0'f32, 0.0'f32) == 0.0'f32 and 1'f32 / min(-0.0'f32, 0.0'f32) < 0.0'f32
+  doAssert max(-0.0'f32, 0.0'f32) == 0.0'f32 and 1'f32 / max(-0.0'f32, 0.0'f32) > 0.0'f32
+
+# ordinary values are unaffected
+doAssert min(2.0, -3.0) == -3.0
+doAssert max(2.0, -3.0) == 2.0
+doAssert min(2.0, 2.0) == 2.0
+doAssert max(2.0, 2.0) == 2.0
 
 
 block:
