@@ -10,7 +10,7 @@
 ## Template evaluation engine. Now hygienic.
 
 import options, ast, astalgo, msgs, renderer, lineinfos, idents, trees
-import std/strutils
+import std/[strutils, intsets]
 
 type
   TemplCtx = object
@@ -23,14 +23,72 @@ type
     ic: IdentCache
     instID: int
     idgen: IdGenerator
+    usedArgs: IntSet    # the positions of the arguments already put into the body
+    argCopies: int      # how many argument copies got locals of their own
 
 proc copyNode(ctx: TemplCtx, a, b: PNode): PNode =
   result = copyNode(a)
   if ctx.instLines: setInfoRecursive(result, b.info)
 
+proc collectLocals(n: PNode; locals: var seq[PSym]): bool =
+  ## Collects the `let` and `var` symbols of a routine that `n` declares. Returns
+  ## false if `n` declares a routine or a type, which refer to them from outside.
+  result = true
+  case n.kind
+  of routineDefs, nkTypeSection: result = false
+  of nkVarSection, nkLetSection:
+    for def in n:
+      if def.kind notin {nkIdentDefs, nkVarTuple}: continue
+      for i in 0..<def.len-2:
+        let name = if def[i].kind == nkPragmaExpr: def[i][0] else: def[i]
+        if name.kind == nkSym and name.sym.kind in {skVar, skLet} and
+            sfGlobal notin name.sym.flags:
+          locals.add name.sym
+      if not collectLocals(def[^1], locals): return false
+  else:
+    for i in 0..<n.safeLen:
+      if not collectLocals(n[i], locals): return false
+
+proc usesAny(n: PNode; syms: seq[PSym]): bool =
+  if n.kind == nkSym: result = n.sym in syms
+  else:
+    result = false
+    for i in 0..<n.safeLen:
+      if usesAny(n[i], syms): return true
+
+proc replaceSyms(n: PNode; mapping: SymMapping) =
+  if n.kind == nkSym:
+    let s = idTableGet(mapping, n.sym)
+    if s != nil: n.sym = s
+  else:
+    for i in 0..<n.safeLen: replaceSyms(n[i], mapping)
+
+proc copyArg(c: var TemplCtx; actual: PNode; pos: int): PNode =
+  ## Every use of an argument evaluates it again. A typed argument already has
+  ## symbols for the locals it declares, so a copy other than the first needs
+  ## locals of its own: with shared ones the second evaluation would declare,
+  ## overwrite and destroy the variable of the first. `newSymG` takes care of
+  ## statements, which are checked again; the arguments of a typed call are not.
+  result = copyTree(actual[pos])
+  if not containsOrIncl(c.usedArgs, pos) or isAtom(result): return
+  if result.typ == nil or result.typ.kind == tyVoid: return
+  var locals: seq[PSym] = @[]
+  if not collectLocals(result, locals) or locals.len == 0: return
+  for i in 0..<actual.len:
+    # another argument that names the local means the one of the first copy
+    if i != pos and usesAny(actual[i], locals): return
+  var mapping = initSymMapping()
+  inc c.argCopies
+  for s in locals:
+    let fresh = copySym(s, c.idgen)
+    # both copies can end up in one scope
+    fresh.name = getIdent(c.ic, s.name.s & "`arg" & $c.instID & "_" & $c.argCopies)
+    idTablePut(mapping, s, fresh)
+  replaceSyms(result, mapping)
+
 proc evalTemplateAux(templ, actual: PNode, c: var TemplCtx, result: PNode) =
-  template handleParam(param) =
-    let x = param
+  template handleParam(pos: int) =
+    let x = actual[pos]
     if x.kind == nkArgList:
       for y in items(x): result.add(y)
     elif nfDefaultRefsParam in x.flags:
@@ -47,17 +105,17 @@ proc evalTemplateAux(templ, actual: PNode, c: var TemplCtx, result: PNode) =
           evalTemplateAux(x[i], actual, c, res)
       result.add res
     else:
-      result.add copyTree(x)
+      result.add copyArg(c, actual, pos)
 
   case templ.kind
   of nkSym:
     var s = templ.sym
     if (s.owner == nil and s.kind == skParam) or s.owner == c.owner:
       if s.kind == skParam and {sfGenSym, sfTemplateParam} * s.flags == {sfTemplateParam}:
-        handleParam actual[s.position]
+        handleParam s.position
       elif (s.owner != nil) and (s.kind == skGenericParam or
            s.kind == skType and s.typ != nil and s.typ.kind == tyGenericParam):
-        handleParam actual[s.owner.typ.signatureLen + s.position - 1]
+        handleParam s.owner.typ.signatureLen + s.position - 1
       else:
         internalAssert c.config, sfGenSym in s.flags or s.kind == skType
         var x = idTableGet(c.mapping, s)
