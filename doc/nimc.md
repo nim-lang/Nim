@@ -65,11 +65,19 @@ Checking a project
 ------------------
 
 `nim check` parses and type checks the project and reports every error it
-finds; it does not stop at the first one. So that it stays fast enough for
-editors and other tools that run it often, it does not run the passes that
-prepare the code for a backend. Errors that only those passes report are not
-shown by `nim check`, for example a copy of a type whose `=copy` hook is
-`{.error.}`, and some index checks on constants. `nim c` reports them.
+finds; it does not stop at the first one. It also lowers the routines of the
+project, as the backends do before they generate code, so that it reports what
+lambda lifting, `transf` and the destructor injection report: an illegal capture
+of a variable, a copy of a type whose `=copy` hook is `{.error.}`, and a constant
+index outside the bounds of an array. Like `nim c`, it lowers only the routines
+that the code of the project refers to, so a routine that nothing uses is not
+checked. Once type checking has found an error nothing is lowered, and the
+routines of the standard library are not.
+
+So that it stays fast enough for editors and other tools that run it often, it
+does not run the code generators. Errors that only they report are not shown by
+`nim check`, for example a `{.computedGoto.}` loop without a `case` statement.
+`nim c` reports them.
 
 List of warnings
 ----------------

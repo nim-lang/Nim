@@ -444,6 +444,16 @@ parameter and result types, not just their source-level shape. Use
   assigning that proc to a proc type with the same `.forbids` was already an
   error.
 
+- `nim check` now also lowers the routines of the project (lambda lifting,
+  `transf` and the destructor injection), so it reports the errors that only
+  these passes report and `nim c` reports: an illegal capture of a variable, a
+  copy of a type whose `=copy` hook is `{.error.}` and a constant index outside
+  the bounds of an array. Like `nim c`, it lowers only the routines that the
+  code refers to, and nothing once type checking has found an error. Errors that
+  only the code generators report, such as a `{.computedGoto.}` loop without a
+  `case` statement, are still not shown. It is on by default, as asked in
+  https://github.com/nim-lang/Nim/issues/9906#issuecomment-7325135625.
+
 ## Tool changes
 
 - Added `--raw` flag when generating JSON docs to not render markup.
