@@ -18,6 +18,6 @@ let x = init()
 let y = next(x)
 
 # These asserts are not the main point of this test, instead the LargeStackObject error
-# for detecting large stack temporaroes is (see `matrix`).
+# for detecting large stack temporaries is (see `matrix`).
 doAssert x[0] == 1
 doAssert y[0] == 2
