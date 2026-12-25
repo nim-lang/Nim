@@ -590,7 +590,10 @@ proc transformAddrDeref(c: PTransf, n: PNode, kinds: TNodeKinds, isAddr = false)
           n.typ.kind == tyVar and
           n.typ.skipTypes(abstractVar).kind == tyOpenArray and
           n[0][0].typ.skipTypes(abstractVar).kind == tyString) and
-          not (isAddr and n.typ.kind == tyVar and n[0][0].typ.kind == tyRef)
+          not (isAddr and n.typ.kind == tyVar and n[0][0].typ.kind == tyRef) and
+          # `cast[ptr T](x)` with the type `var T` would be `cast[var T](x)`, the location of `x`
+          not (isAddr and n[0][0].kind == nkCast and
+            n.typ.skipTypes(abstractInst).kind in {tyVar, tyLent})
         : # elimination is harmful to `for tuple unpack` because of newTupleAccess
           # it is also harmful to openArrayLoc (var openArray) for strings
       # addr ( deref ( x )) --> x
