@@ -1243,6 +1243,8 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
 
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
   p.nestedTryStmts.add((fin, false, hasExceptBranches(t), 0.Natural))
+  # the current exception when the `try` is entered, as in `genTrySetjmp`
+  let prevExc = if hasExceptBranches(t): saveCurrentException(p) else: ""
 
   if fin != nil:
     # C++ does not let sibling catch clauses catch each other's throws, so an
@@ -1266,6 +1268,8 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   # First pass: handle Nim based exceptions:
   p.s(cpsStmts).addLineEndIndent(ropecg(p.module, "catch (#Exception* T$1_) {", [etmp+1]))
   genRestoreFrameAfterException(p)
+  if prevExc != "":
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimCatchException"), prevExc)
   let handled = saveCurrentException(p)
   # an exception escaping from an except section must drop the exception
   # the section handled; C++ try statements are free on the happy path.
@@ -1469,6 +1473,8 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
   if not isEmptyType(t.typ) and d.k == locNone:
     d = getTemp(p, t.typ)
 
+  # the current exception when the `try` is entered, as in `genTrySetjmp`
+  let prevExc = if hasExcept: saveCurrentException(p) else: ""
   genTryBody(p, t, d)
 
   var ifStmt = default(IfBuilder)
@@ -1484,6 +1490,8 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
       scope = initScope(p.s(cpsStmts))
   p.s(cpsStmts).addLabel("LA" & $lab & "_")
   # only reached when an exception is raised, so this costs nothing otherwise:
+  if hasExcept:
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "nimCatchException"), prevExc)
   let handled = if hasExcept: saveCurrentException(p) else: ""
 
   p.nestedTryStmts[^1].inExcept = true

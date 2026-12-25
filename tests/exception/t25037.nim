@@ -46,6 +46,32 @@ proc viaUserFinally() =
   except:
     discard
 
+proc raiseInfo() =
+  raise newException(InfoError, "info")
+
+proc viaRaisingCall() =
+  # the exception leaves the except branch from a call, not a raise statement
+  try:
+    try:
+      raise newException(ValueError, "msg")
+    except:
+      raiseInfo()
+  except:
+    discard
+
+proc viaUncaughtNestedTry() =
+  # a try in the except branch does not catch it, so it leaves the branch
+  try:
+    try:
+      raise newException(ValueError, "msg")
+    except ValueError:
+      try:
+        raise newException(IOError, "io")
+      except KeyError:
+        discard
+  except:
+    discard
+
 template checkNoLeak(call: untyped) =
   for i in 1..1000: call
   let occupied = getOccupiedMem()
@@ -58,6 +84,8 @@ proc main() =
   checkNoLeak viaProcCall()
   checkNoLeak viaExceptAs()
   checkNoLeak viaUserFinally()
+  checkNoLeak viaRaisingCall()
+  checkNoLeak viaUncaughtNestedTry()
   echo "ok"
 
 main()
