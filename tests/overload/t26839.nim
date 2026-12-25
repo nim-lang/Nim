@@ -49,3 +49,15 @@ echo s[0]
 var a = [1, 2, 3]
 setFirstArr(a, 8)
 echo a[0]
+
+# the index type of an array can be narrower than `int`:
+proc at[I, T](a: var array[I, T]; i: I): ptr T = addr a[i]
+const N: cint = 4
+var narrow: array[N, int] = [1, 2, 3, 4]
+doAssert narrow[1 .. 2] == @[2, 3]
+doAssert narrow[^1] == 4
+template sub(a, i: untyped): untyped = a[i]
+let second = 1.cint
+doAssert sub(narrow, second) == 2
+at(narrow, 2)[] = 7
+doAssert narrow[2] == 7
