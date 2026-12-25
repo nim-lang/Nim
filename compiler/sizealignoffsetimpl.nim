@@ -370,6 +370,7 @@ proc computeSizeAlign(conf: ConfigRef; typ: PType) =
           while st.kind in skipPtrs:
             st = st.skipModifier
           computeSizeAlign(conf, st)
+          if st.size == szIllegalRecursion: raiseIllegalTypeRecursion()
           if conf.backend == backendCpp:
             OffsetAccum(
               offset: int32(st.size) - int32(st.paddingAtEnd),
