@@ -2615,6 +2615,18 @@ proc genMagic(p: PProc, n: PNode, r: var TCompRes) =
     genDup(p, n, r)
   of mEnsureMove:
     gen(p, n[1], r)
+  of mSizeOf, mAlignOf:
+    # only kept by sem if the operand declares a name that stays visible, see
+    # 'declaresNames' (#19287); the operand runs like any statement
+    genStmt(p, n[1])
+    let typ = n[1].typ
+    computeSizeAlign(p.config, typ)
+    let value = if op == mSizeOf: typ.size else: typ.align
+    if value < 0:
+      internalError(p.config, n.info, "cannot evaluate '" & n[0].sym.name.s & "' of '" &
+                    typeToString(typ) & "'")
+    r.res = rope(value)
+    r.kind = resExpr
   else:
     genCall(p, n, r)
     #else internalError(p.config, e.info, 'genMagic: ' + magicToStr[op]);
