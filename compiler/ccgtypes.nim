@@ -315,6 +315,18 @@ proc isImportedCppType(t: PType): bool =
   result = (t.sym != nil and sfInfixCall in t.sym.flags) or
            (x.sym != nil and sfInfixCall in x.sym.flags)
 
+proc importedCppInstance(t: PType): PType =
+  ## The instantiation whose generic arguments are the arguments of the
+  ## imported C++ template: the one directly over the object. A generic
+  ## wrapper such as `Tensor[T] = distinct RawTensor` does not parametrize
+  ## `RawTensor`, so its arguments must not become C++ template arguments.
+  result = t
+  while result.kind in {tyDistinct, tyAlias, tySink, tyOwned, tyGenericInst}:
+    let inner = result.skipModifier
+    if result.kind == tyGenericInst and inner.kind in {tyObject, tyTuple}:
+      return
+    result = inner
+
 proc isOrHasImportedCppType(typ: PType): bool =
   searchTypeFor(typ.skipTypes({tyRef}), isImportedCppType)
 
@@ -1163,7 +1175,7 @@ proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDes
       m.s[cfsTypes].addArrayTypedef(name = result, len = n):
         m.s[cfsTypes].add(e)
   of tyObject, tyTuple:
-    let tt = origTyp.skipTypes({tyDistinct})
+    let tt = importedCppInstance(origTyp)
     if isImportedCppType(t) and tt.kind == tyGenericInst:
       importedCppObject(m, t, tt, check, kind, sig, result)
     else:
