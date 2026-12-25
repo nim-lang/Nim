@@ -71,6 +71,12 @@ proc stackTraceImpl(c: PCtx, tos: PStackFrame, pc: int,
   let action = if c.mode == emRepl: doRaise else: doNothing
     # XXX test if we want 'globalError' for every mode
   let lineInfo = if lineInfo == TLineInfo.default: c.debug[pc] else: lineInfo
+  # record every stack trace line that lead to the error for nimsuggest
+  if c.config.ideNsNifs and c.config.structuredErrorHook != nil and c.config.m.errorOutputs != {}:
+    var x = tos
+    while x != nil and x.next != nil:
+      c.config.structuredErrorHook(c.config, c.debug[x.comesFrom], msg, Severity.Error)
+      x = x.next
   liMessage(c.config, lineInfo, errGenerated, msg, action, infoOrigin)
 
 when not defined(nimHasCallsitePragma):
