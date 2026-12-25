@@ -568,29 +568,29 @@ proc replace(s: string): string =
     inc(i)
   result = d
 
+proc quoteName(s: string): string =
+  ## Quotes the name of a section or key unless the parser reads it back as is.
+  if s.len > 0 and allCharsInSet(s, SymChars) and s[0] != ' ' and s[^1] != ' ' and
+      not s.startsWith("--"):
+    result = s
+  else:
+    result = "\"" & s.multiReplace(("\\", r"\\"), ("\"", "\\\""), ("\c", r"\c"), ("\l", r"\l")) & "\""
+
 proc writeConfig*(dict: Config, stream: Stream) =
   ## Writes the contents of the table to the specified stream.
   ##
   ## .. note:: Comment statement will be ignored.
   for section, sectionData in dict.pairs():
     if section != "": ## Not general section
-      if not allCharsInSet(section, SymChars): ## Non system character
-        stream.writeLine("[\"" & section & "\"]")
-      else:
-        stream.writeLine("[" & section & "]")
+      stream.writeLine("[" & quoteName(section) & "]")
     for key, value in sectionData.pairs():
       var kv, segmentChar: string = ""
       if key.len > 1 and key[0] == '-' and key[1] == '-': ## If it is a command key
         segmentChar = ":"
-        if not allCharsInSet(key[2..key.len()-1], SymChars):
-          kv.add("--\"")
-          kv.add(key[2..key.len()-1])
-          kv.add("\"")
-        else:
-          kv = key
+        kv = "--" & quoteName(key[2..^1])
       else:
         segmentChar = "="
-        kv = key
+        kv = quoteName(key)
       if value != "": ## If the key is not empty
         if not allCharsInSet(value, SymChars):
           if find(value, '"') == -1:
