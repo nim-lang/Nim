@@ -64,6 +64,9 @@ template withValue*[A, B](t: var SharedTable[A, B], key: A,
                           value, body: untyped) =
   ## Retrieves the value at `t[key]`.
   ## `value` can be modified in the scope of the `withValue` call.
+  ##
+  ## The lock of `t` is held while `body` runs, and it is not reentrant:
+  ## `body` must not call any operation on `t`, or it can deadlock.
   runnableExamples:
     var table: SharedTable[string, string]
     init(table)
@@ -98,6 +101,12 @@ template withValue*[A, B](t: var SharedTable[A, B], key: A,
                           value, body1, body2: untyped): untyped =
   ## Retrieves the value at `t[key]`.
   ## `value` can be modified in the scope of the `withValue` call.
+  ## `body2` runs if `key` is not in `t`.
+  ##
+  ## The lock of `t` is held while `body1` or `body2` runs, and it is not
+  ## reentrant: neither may call any operation on `t`, or it can deadlock. To
+  ## insert a missing key, use `withKey`, which is atomic, or do it after
+  ## `withValue` as below.
   runnableExamples:
     var table: SharedTable[string, string]
     init(table)
@@ -115,7 +124,7 @@ template withValue*[A, B](t: var SharedTable[A, B], key: A,
       discard value
       doAssert false
     do: # if "d" notin table
-      flag = true
+      flag = true # `table["d"] = "n"` can deadlock here
 
     if flag:
       table["d"] = "n"
