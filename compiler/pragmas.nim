@@ -613,6 +613,32 @@ proc processLink(c: PContext, n: PNode) =
   extccomp.addExternalFileToLink(c.config, found)
   recordPragma(c, n, "link", found.string)
 
+proc semDottedAsmSymbol(c: PContext, s: string, info: TLineInfo): PNode =
+  ## Handles `` `obj.field` `` in `asm` and `emit`. Returns nil if `s` is not a
+  ## field access on a variable, so that it is kept as verbatim text (#18133).
+  result = nil
+  let parts = s.split('.')
+  if parts.len < 2: return
+  var amb = false
+  let head = searchInScopes(c, getIdent(c.cache, parts[0]), amb)
+  if head == nil or head.kind notin skLocalVars or head.typ == nil: return
+  var t = head.typ
+  var access = newSymNode(head, info)
+  for i in 1..<parts.len:
+    t = t.skipTypes(abstractInst + {tyVar, tyLent, tyRef, tyPtr})
+    if t.kind notin {tyObject, tyTuple}: return
+    let name = getIdent(c.cache, parts[i])
+    var field: PSym = nil
+    while true:
+      if t.n != nil: field = lookupInRecord(t.n, name)
+      if field != nil or t.kind != tyObject or t.baseClass == nil: break
+      t = t.baseClass.skipTypes(skipPtrs)
+    if field == nil: return
+    t = field.typ
+    access = newTreeI(nkDotExpr, info, access, newIdentNode(name, info))
+  incl(head.flagsImpl, sfUsed)
+  result = c.semExprWithType(c, access, {efTypeAllowed})
+
 proc semAsmOrEmit*(con: PContext, n: PNode, marker: char): PNode =
   case n[1].kind
   of nkStrLit, nkRStrLit, nkTripleStrLit:
@@ -645,7 +671,11 @@ proc semAsmOrEmit*(con: PContext, n: PNode, marker: char): PNode =
           else:
             result.add newSymNode(e)
         else:
-          result.add newStrNode(nkStrLit, sub)
+          let access = semDottedAsmSymbol(con, sub, n.info)
+          if access != nil:
+            result.add access
+          else:
+            result.add newStrNode(nkStrLit, sub)
       else:
         # an empty '``' produces a single '`'
         result.add newStrNode(nkStrLit, $marker)
