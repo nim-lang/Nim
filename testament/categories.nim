@@ -106,6 +106,9 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     testSpec r, makeTest("tests/dll/nimhcr_unhandled.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
     testSpec r, makeTest("tests/dll/nimhcr_compile.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
 
+    when defined(linux):
+      testSpec r, makeTest("tests/dll/nimhcr_rpath.nim", options & " --threads:off --forceBuild --hotCodeReloading:on", cat)
+
     # force build required - see the comments in the .nim file for more details
     var hcri = makeTest("tests/dll/nimhcr_integration.nim",
                                    options & " --threads:off --forceBuild --hotCodeReloading:on" & rpath, cat)
@@ -115,12 +118,11 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     hcri.testArgs = cmd.parseCmdLine
     testSpec r, hcri
 
-    # a reload that changes the type of a global is refused, and one that
-    # changes the type of a threadvar must stop, instead of reading the kept
-    # memory with the new layout; these rebuild themselves like
-    # nimhcr_integration
+    # a reload that changes the type of a global or a threadvar is refused
+    # instead of reading the kept memory with the new layout; these rebuild
+    # themselves like nimhcr_integration
     for name in ["nimhcr_layout", "nimhcr_layout_order", "nimhcr_layout_refuse",
-                 "nimhcr_layout_threadvar"]:
+                 "nimhcr_layout_threadvar", "nimhcr_layout_threadvar_refuse"]:
       var t = makeTest("tests/dll/" & name & ".nim",
                        options & " --threads:off --forceBuild --hotCodeReloading:on" & rpath, cat)
       let tcache = nimcacheDir(t.name, t.options, getTestSpecTarget())

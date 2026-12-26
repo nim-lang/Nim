@@ -193,6 +193,23 @@ It's expected that most projects will implement the reloading with a suitable
 build-system triggered IPC notification mechanism, but a polling solution is
 also possible through the provided `hasAnyModuleChanged()`:idx: API.
 
+A changed initializer of an existing global variable has no effect on a reload,
+since the variable keeps its value. State that has to follow the new code, such
+as a configuration that is read once at startup, can be set again in an
+`afterCodeReload` handler; the version of the handler that runs is the one in the
+newly loaded code:
+
+  ```Nim
+  import std/hotcodereloading
+
+  proc loadConfig(): string = readFile("server.conf")
+
+  var config* = loadConfig()
+
+  afterCodeReload:
+    config = loadConfig()
+  ```
+
 In order to access `beforeCodeReload`, `afterCodeReload`, `hasModuleChanged`
 or `hasAnyModuleChanged` one must import the `hotcodereloading`:idx: module.
 
@@ -228,19 +245,36 @@ the execution of the program, the hot code reloading run-time will load
 only copies of these libraries in order to not interfere with any newly
 issued build commands.
 
-The main module of the program is considered non-reloadable. Please note
+The main module of the program is considered non-reloadable, since it is the
+running executable and not one of these libraries. Please note
 that procs from reloadable modules should not appear in the call stack of
 program while `performCodeReload` is being called. Thus, the main module
 is a suitable place for implementing a program loop capable of calling
-`performCodeReload`.
+`performCodeReload`. A program that runs for a long time, such as a server, keeps
+only that loop in the main module and everything that may change in the modules
+it imports:
+
+  ```nim
+  # server.nim: the main module, not reloadable
+  import std/[os, hotcodereloading]
+  import handlers
+
+  while true:
+    handleRequests()        # in handlers.nim, reloadable
+    if hasAnyModuleChanged():
+      try:
+        performCodeReload() # no proc of handlers.nim is on the call stack here
+      except CodeReloadRefusedError as e:
+        quit e.msg          # a type changed; start the new version instead
+    sleep(10)
+  ```
 
 Please note that reloading won't be possible when any of the type definitions
-in the program has been changed. When the type of a global variable changed,
-`performCodeReload` refuses the reload before any module is re-initialized and
-raises `CodeReloadRefusedError` naming the global, since the memory kept for it
-was laid out for the old type; the program goes on with the old code. When the
-type of a thread-local variable changed, the program stops with a message naming
-the variable at its next use, for the same reason. When closure iterators are used (directly or
+in the program has been changed. When the type of a global or a thread-local
+variable changed, `performCodeReload` refuses the reload before any module is
+re-initialized and raises `CodeReloadRefusedError` naming the variable, since the
+memory kept for it was laid out for the old type; the program goes on with the
+old code. When closure iterators are used (directly or
 through async code), the reloaded definitions will affect only newly created
 instances. Existing iterator instances will execute their original code to
 completion.
@@ -302,8 +336,11 @@ Finding the libraries at run-time
 
 The program loads `nimrtl`, `nimhcr` and the libraries of its modules when it
 starts. `could not load: libnimhcr.so` means the dynamic loader did not find
-them. The two run-time libraries are looked up by name, so their directory
-has to be on the loader's search path:
+them. The two run-time libraries are looked up by name. On Windows and Linux
+they are found when they are next to the executable: on Windows the loader
+searches its directory, and on Linux the compiler records it in the executable
+(as the rpath `$ORIGIN`), where it comes before `LD_LIBRARY_PATH`. Otherwise the
+directory of the libraries has to be on the loader's search path:
 
   ```console
   # Linux and the BSDs
@@ -313,10 +350,8 @@ has to be on the loader's search path:
   $ DYLD_LIBRARY_PATH=$PWD ./myprogram
   ```
 
-On Windows the directory of the executable is searched, so nothing is needed
-when the two DLLs are next to it. Instead of the environment variable, the
-directory can be recorded in the executable when it is linked, for example
-with `--passL:"-Wl,-rpath,\$ORIGIN"`:option: on Linux or
+Instead of the environment variable, the directory can be recorded in the
+executable when it is linked, for example with
 `--passL:-rpath --passL:@loader_path`:option: on macOS.
 
 `nimrtl` and `nimhcr` have to be compiled with the same memory management
