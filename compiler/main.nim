@@ -30,6 +30,9 @@ import ../dist/checksums/src/checksums/sha1
 
 import pipelines
 import icprof
+from trees import whichPragma
+from wordrecg import TSpecialWord
+from renderer import renderTree
 from icconfig import produceIcConfig, ensureIcConfig
 from ic/sharedcounters import releaseSharedCounters
 
@@ -259,6 +262,26 @@ proc setOutFile*(conf: ConfigRef) =
       else: base & platform.OS[conf.target.targetOS].exeExt
     conf.outFile = RelativeFile targetName
 
+proc collectDefines(n: PNode; defs: JsonNode) =
+  case n.kind
+  of nkStmtList, nkConstSection:
+    for child in n: collectDefines(child, defs)
+  of nkWhenStmt:
+    for branch in n: collectDefines(branch.lastSon, defs)
+  of nkConstDef:
+    if n[0].kind != nkPragmaExpr: return
+    let ident = n[0][0]
+    for pragma in n[0][1]:
+      if whichPragma(pragma) in {wDefine, wStrDefine, wBoolDefine, wIntDefine}:
+        let name =
+          if pragma.kind in nkPragmaCallKinds and pragma.len == 2 and
+              pragma[1].kind in {nkStrLit..nkTripleStrLit}: pragma[1].strVal
+          elif ident.kind == nkPostfix: renderTree(ident[1])
+          else: renderTree(ident)
+        defs.add %*{"name": name, "doc": n.comment.strip}
+        break
+  else: discard
+
 proc mainCommand*(graph: ModuleGraph) =
   let conf = graph.config
   let cache = graph.cache
@@ -409,7 +432,15 @@ proc mainCommand*(graph: ModuleGraph) =
   of cmdBuildindex: docLikeCmd commandBuildIndex(conf, $conf.projectFull, conf.outFile)
   of cmdGendepend: commandGenDepend(graph)
   of cmdDump:
-    if getConfigVar(conf, "dump.format") == "json":
+    let format = getConfigVar(conf, "dump.format")
+    if format == "defines":
+      wantMainModule(conf)
+      let tree = parseFile(conf.projectMainIdx, cache, conf)
+      if tree != nil:
+        let defs = newJArray()
+        collectDefines(tree, defs)
+        msgWriteln(conf, $defs, {msgStdout, msgSkipHook, msgNoUnitSep})
+    elif format == "json":
       wantMainModule(conf)
 
       var definedSymbols = newJArray()

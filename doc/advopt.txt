@@ -20,6 +20,8 @@ Advanced commands:
                             module dependency graph
   //dump                    dump all defined conditionals and search paths
                             see also: --dump.format:json (useful with: `| jq`)
+                            --dump.format:defines lists the module's configurable
+                            constants and doc comments as JSON (all when branches)
   //check                   checks the project for syntax and semantics
                             (can be combined with --defusages)
   //track                   goto-definition / find-usages via `nim ic`

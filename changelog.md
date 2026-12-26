@@ -364,6 +364,9 @@ parameter and result types, not just their source-level shape. Use
 
 ## Compiler changes
 
+- `nim dump --dump.format:defines file.nim` lists a module's configurable
+  constants and their doc comments as JSON, including all branches of `when`.
+
 - The new switch `--reportLargeStackObjects:N` makes the C/C++ backends report
   every local variable or compiler temporary that occupies at least `N` bytes
   of stack space, via the new warning `LargeStackObject`. Combined with
