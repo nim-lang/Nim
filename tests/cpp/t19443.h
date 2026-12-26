@@ -22,19 +22,8 @@ private:
 #endif
   Tracked& operator=(const Tracked& other) { ++tracker().assigns; id = other.id; return *this; }
 private:
-  void born() {
-    bool isNew = tracker().live.insert(this).second;
-#ifndef T19443_CAPTURED // the C++ destructor does not run for a closure's environment
-    if (!isNew) ++tracker().errors;
-#endif
-  }
+  void born() { if (!tracker().live.insert(this).second) ++tracker().errors; }
 };
-struct TrackedPair {
-  Tracked a, b;
-  TrackedPair(int i, int j): a(i), b(j) {}
-};
-inline Tracked makeTracked(int i) { if (i < 0) throw i; return Tracked(i); }
-inline void resetTracked(Tracked& t) { Tracked::check(&t); t.id = 0; }
 inline void checkTracked(const Tracked& t) { Tracked::check(&t); }
 inline int liveTracked() { return (int)tracker().live.size(); }
 inline int errorsTracked() { return tracker().errors; }

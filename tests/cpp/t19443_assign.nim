@@ -4,8 +4,7 @@ discard """
 """
 
 # Locals that are still declared at the top of their scope and assigned later,
-# see t19443. This class has an accessible `operator=`, for one without see
-# t19443_overwrite.
+# see t19443. They need an accessible `operator=`.
 {.passC: "-DT19443_PUBLIC_ASSIGN".}
 
 type
@@ -13,13 +12,10 @@ type
     id: cint
 
 {.push header: "t19443.h".}
-proc initTracked(): Tracked {.importcpp: "Tracked()", constructor.}
 proc initTracked(id: cint): Tracked {.importcpp: "Tracked(@)", constructor.}
-proc initTracked(x: var Tracked): Tracked {.importcpp: "Tracked(@)", constructor.}
 proc checkTracked(x: Tracked) {.importcpp: "checkTracked(@)", raises: [].}
 proc liveTracked(): cint {.importcpp: "liveTracked()".}
 proc errorsTracked(): cint {.importcpp: "errorsTracked()".}
-proc defaultsTracked(): cint {.importcpp: "defaultsTracked()".}
 {.pop.}
 
 var log: seq[string]

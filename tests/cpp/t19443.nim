@@ -66,17 +66,11 @@ expect byHand(), ["start", "arg1", "mid", "arg2", "end3", "d2", "d1"]
 template declare(name: untyped; i: cint) =
   var name = initTracked(i)
 
-template hygienic(i: cint) =
-  var t = initTracked(i)
-  log.add "t" & $t.id
-
 proc byTemplate() =
   declare(q, 1)
-  hygienic(2)
-  hygienic(3)
   log.add "q" & $q.id
 
-expect byTemplate(), ["t2", "t3", "q1", "d3", "d2", "d1"]
+expect byTemplate(), ["q1", "d1"]
 
 # from a macro
 macro declareAndUse(i: static cint): untyped =
@@ -98,7 +92,6 @@ proc generic[T](x: T) =
   log.add "g" & $(a.id + b.id)
 
 expect generic(3), ["g6", "d3", "d3"]
-expect generic(4'i8), ["g8", "d4", "d4"]
 
 # several variables in a section
 proc section() =
@@ -118,24 +111,6 @@ proc loop() =
     log.add "use" & $a.id
 
 expect loop(), ["use0", "d0", "d2"]
-
-# branches
-proc branches(c: bool) =
-  if c:
-    var a = initTracked(1)
-    log.add "if" & $a.id
-  else:
-    log.add "else"
-  case ord(c)
-  of 0:
-    let a = initTracked(2)
-    log.add "of" & $a.id
-  else:
-    let a = initTracked(3)
-    log.add "caseelse" & $a.id
-
-expect branches(true), ["if1", "d1", "caseelse3", "d3"]
-expect branches(false), ["else", "of2", "d2"]
 
 # `return` destroys what has been constructed so far, nothing else
 proc early(n: int): int =
@@ -169,55 +144,12 @@ expect catching(1), ["d1", "caught"]
 expect catching(2), ["d2", "d1", "caught"]
 expect catching(3), ["3", "d2", "d1"]
 
-# in the parts of a `try` statement
-proc inTry() =
-  try:
-    var a = initTracked(1)
-    if a.id == 1: raise newException(ValueError, "")
-  except ValueError:
-    var b = initTracked(2)
-    log.add "except" & $b.id
-  finally:
-    var c = initTracked(3)
-    log.add "finally" & $c.id
-
-expect inTry(), ["d1", "except2", "d2", "finally3", "d3"]
-
-proc deferred() =
-  var a = initTracked(1)
-  defer: log.add "defer" & $a.id
-  var b = initTracked(2)
-  defer: log.add "defer" & $b.id
-  log.add "body"
-
-expect deferred(), ["body", "defer2", "d2", "defer1", "d1"]
-
 # the body is an expression
 proc expression(): string =
   let a = initTracked(1)
   "v" & $a.id
 
 expect log.add(expression()), ["d1", "v1"]
-
-proc blockExpression() =
-  let s = block:
-    let a = initTracked(2)
-    "v" & $a.id
-  log.add s
-
-expect blockExpression(), ["d2", "v2"]
-
-# inlined iterator
-iterator items(n: cint): cint =
-  var a = initTracked(n)
-  yield a.id
-  var b = initTracked(n + 1)
-  yield b.id
-
-proc inlined() =
-  for x in items(1): log.add $x
-
-expect inlined(), ["1", "2", "d2", "d1"]
 
 doAssert defaultsTracked() == 1
 

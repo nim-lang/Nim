@@ -296,11 +296,6 @@ proc isImportedCppType*(t: PType): bool =
   result = (t.sym != nil and sfInfixCall in t.sym.flags) or
            (x.sym != nil and sfInfixCall in x.sym.flags)
 
-proc isImportedCppTypePredicate(t: PType): bool = isImportedCppType(t)
-
-proc isOrHasImportedCppType*(typ: PType): bool =
-  searchTypeFor(typ.skipTypes({tyRef}), isImportedCppTypePredicate)
-
 proc isObjectWithTypeFieldPredicate(t: PType): bool =
   result = t.kind == tyObject and t.baseClass == nil and
       not (t.sym != nil and {sfPure, sfInfixCall} * t.sym.flags != {}) and
@@ -1240,10 +1235,6 @@ proc getAlign*(conf: ConfigRef; typ: PType): BiggestInt =
 proc getSize*(conf: ConfigRef; typ: PType): BiggestInt =
   computeSizeAlign(conf, typ)
   result = typ.size
-
-proc isTooLargeToReturn*(conf: ConfigRef; t: PType): bool =
-  ## The code generator passes a pointer to the result to a Nim proc instead.
-  result = getSize(conf, t) > conf.target.floatSize*3
 
 proc setImportedTypeSize*(conf: ConfigRef, t: PType, size: int) =
   t.size = size
