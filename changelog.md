@@ -3,6 +3,13 @@
 
 ## Changes affecting backward compatibility
 
+- With the C and C++ backends, a conversion from a float type to a signed
+  integer type is now range checked under `--rangeChecks:on`: a value whose
+  truncation does not fit the target type, NaN and the infinities raise a
+  `RangeDefect` instead of producing an undefined result. Previously
+  `int8(300.0)` silently wrapped to 44 and `int(1e19)` depended on the CPU.
+  Unsigned conversions remain unchecked.
+
 - Solaris and illumos are now separate targets (`--os:solaris` and
   `--os:illumos`). Both define `sunos`, `posix`, and `unix`; illumos no longer
   defines `solaris`. Use `defined(sunos)` for code shared by both systems.
@@ -42,6 +49,10 @@ rounding guarantees (via the
 errors.
 
 - With `-d:nimPreviewAsmSemSymbol`, backticked symbols are type checked in the `asm/emit` statements.
+
+- `std/selectors`, which `std/asyncdispatch` imports on POSIX systems, is a
+  compile-time error with `--mm:refc --threads:on -d:threadsafe`. `asyncdispatch`
+  crashed at run time with these options.
 
 - The bare `except:` now panics on `Defect`. Use `except Exception:` or `except Defect:` to catch `Defect`. `--legacy:noPanicOnExcept` is provided for a transition period.
 
@@ -148,6 +159,13 @@ parameter and result types, not just their source-level shape. Use
 ## Standard library additions and changes
 
 [//]: # "Additions:"
+
+- `system` defines `/` for two `int64` operands, so `int64` division compiles
+  on the JS backend, where `int` is 32 bits.
+
+- `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
+  keep the bit pattern. It complements `bitops.reverseBits` and is what
+  `endians` only offered through pointer arguments.
 
 - On Windows, `osproc.startProcess` now raises `OSError` when `command` is a
   `.bat` or `.cmd` file and an argument contains a character that `cmd.exe`
@@ -351,16 +369,29 @@ parameter and result types, not just their source-level shape. Use
   of stack space, via the new warning `LargeStackObject`. Combined with
   `--warningAsError:LargeStackObject` it turns an accidental stack copy of a
   huge object into a compile error.
+- The error for a missing lifetime hook (`=copy`, `=sink`, `=dup`, `=wasMoved`) that
+  is marked `{.error.}` now ends with the text of `{.error: "msg".}` when there
+  is one, like the error for a routine does.
 
 - Hot code reloading no longer keeps a global variable's memory when the
   global's type changed: the old memory was read with the new layout. Such a
-  reload now stops the program with a message naming the global.
+  reload is now refused before any module is re-initialized:
+  `performCodeReload` raises `CodeReloadRefusedError` naming the global, and
+  the program goes on with the old code.
 
 - Hot code reloading does the same for a `{.threadvar.}` whose type changed:
   the slot kept for a thread was read with the new layout.
 
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.
+- The new switch `--compileTime:restricted` limits what compiling a project
+  can do: compile-time code runs only the command lines given with
+  `--staticExecWhitelist:"<command line>"`, reads only below the project, `--path`,
+  nimble package and Nim `lib` directories, and cannot write files or change
+  the environment; configuration files of the project and its parent
+  directories are not read. The default, `--compileTime:normal`, is unchanged.
+  `{.passC.}`, `{.passL.}`, `{.compile.}`, `{.link.}` and `getEnv` are not
+  covered. See "Compiling code you have not read" in the compiler user guide.
 
 - An import annotated with `{.cyclic.}` (`import b {.cyclic.}`) makes the
   modules of an import cycle a group whose types and leading routines are
@@ -403,6 +434,18 @@ parameter and result types, not just their source-level shape. Use
   whole module, so the compiler now rejects them inside a routine with an error
   that says so. Before, `localPassC` there stopped a compiler built with
   assertions, and the others were accepted. Move the pragma to module level.
+- The new warning `TupleTypePragma` reports the pragmas `packed`, `bycopy`,
+  `byref`, `union`, `importc`, `importcpp`, `importobjc`, `importjs`, `header`
+  and `nodecl` on a tuple type. Tuple types are structural, so such a pragma
+  applies to only some of the equal tuple types, which then disagree on the
+  representation. Use an object type instead. The warning will become an
+  error in the future.
+- A proc with `.forbids` now warns (`Effect`) when its body has an effect that
+  is a parent of a forbidden one, such as `RootEffect` from a call through a
+  proc variable or a method under `{.forbids: [MyEffect].}`: the call may have
+  the forbidden effect. It is a warning so that such code keeps compiling;
+  assigning that proc to a proc type with the same `.forbids` was already an
+  error.
 
 ## Tool changes
 

@@ -1911,7 +1911,6 @@ template canRaiseImpl*(fnArg: typed): bool =
     let fn = fnArg
     var res: bool
     if fn.kind == nkSym and (fn.sym.magic notin magicsThatCanRaise or
-        {sfImportc, sfInfixCall} * fn.sym.flags == {sfImportc} or
         sfGeneratedOp in fn.sym.flags):
       markCanRaiseBranch 1
       res = false

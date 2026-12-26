@@ -352,6 +352,12 @@ tests/newconfig/bar/mfoo.nims""".splitLines
     var expected = &"Hint: used config file '{filename}' [Conf]\n"
     doAssert outp.endsWith "123" & "\n" & expected
 
+  block: # bug #26944
+    let filename = testsDir / "newconfig/foo2/mfoo2.customext"
+    let cmd = fmt"{nim} e -r --hints:off {filename}"
+    let (outp, exitCode) = execCmdEx(cmd, options = {poStdErrToStdOut})
+    doAssert exitCode != 0, outp
+    doAssert "cannot handle --run" in outp, outp
 
   block: # nim --eval
     let opt = "--hints:off"

@@ -320,6 +320,7 @@ include jstypes
 
 proc gen(p: PProc, n: PNode, r: var TCompRes)
 proc genStmt(p: PProc, n: PNode)
+proc createVar(p: PProc, typ: PType, indirect: bool): Rope
 proc genProc(oldProc: PProc, prc: PSym): Rope
 proc genConstant(p: PProc, c: PSym)
 
@@ -1130,6 +1131,11 @@ proc genCaseJS(p: PProc, n: PNode, r: var TCompRes) =
     lineF(p, "}$n", [])
 
 proc genBlock(p: PProc, n: PNode, r: var TCompRes) =
+  if not isEmptyType(n.typ):
+    # a `break` out of the block leaves the temporary at its default value
+    r.kind = resVal
+    r.res = getTemp(p)
+    lineF(p, "$1 = $2;$n", [r.res, createVar(p, n.typ, false)])
   inc(p.unique)
   let idx = p.blocks.len
   if n[0].kind != nkEmpty:
@@ -1143,7 +1149,12 @@ proc genBlock(p: PProc, n: PNode, r: var TCompRes) =
   lineF(p, "Label$1: {$n", [labl.rope])
   setLen(p.blocks, idx + 1)
   p.blocks[idx].id = - p.unique # negative because it isn't used yet
-  gen(p, n[1], r)
+  # the whole body, including its trailing expression, is evaluated inside
+  # the label scope so that a `break` skips all of it (#22239); a value is
+  # moved into a temporary there, like genIf does
+  var body = default(TCompRes)
+  gen(p, n[1], body)
+  moveInto(p, body, r)
   setLen(p.blocks, idx)
   lineF(p, "};$n", [labl.rope])
 
@@ -1626,10 +1637,21 @@ proc genAddr(p: PProc, n: PNode, r: var TCompRes) =
     of nkHiddenAddr:
       gen(p, n[0], r)
     of nkConv:
-      genAddr(p, n[0], r)
+      # the address of a conversion is the address of its operand
+      let operand = n[0][1]
+      var inner = newNodeIT(n.kind, operand.info, n.typ)
+      inner.add operand
+      genAddr(p, inner, r)
     of nkStmtListExpr:
-      if n.len == 1: gen(p, n[0], r)
-      else: internalError(p.config, n[0].info, "genAddr for complex nkStmtListExpr")
+      # the address of a statement list expression is the address of its last
+      # expression; the preceding statements (e.g. the `var n = c` that
+      # sem puts in front of `n.val`) still have to run first (#16003)
+      let sl = n[0]
+      for i in 0 ..< sl.len - 1:
+        genStmt(p, sl[i])
+      var last = newNodeIT(n.kind, sl.lastSon.info, n.typ)
+      last.add sl.lastSon
+      genAddr(p, last, r)
     of nkCallKinds:
       if n[0].typ.kind == tyOpenArray:
         # 'var openArray' for instance produces an 'addr' but this is harmless:
@@ -1972,7 +1994,6 @@ proc putToSeq(s: string, indirect: bool): Rope =
   result = rope(s)
   if indirect: result = "[$1]" % [result]
 
-proc createVar(p: PProc, typ: PType, indirect: bool): Rope
 proc createRecordVarAux(p: PProc, rec: PNode, excludedFieldIDs: IntSet, output: var Rope) =
   case rec.kind
   of nkRecList:
@@ -2956,6 +2977,10 @@ proc genCast(p: PProc, n: PNode, r: var TCompRes) =
   var dest = skipTypes(n.typ, abstractVarRange)
   var src = skipTypes(n[1].typ, abstractVarRange)
   gen(p, n[1], r)
+  if dest.kind in {tyObject, tyTuple} and src.kind in {tyInt..tyInt64, tyUInt..tyUInt64}:
+    localError(p.config, n.info,
+      "the JS backend cannot reinterpret an integer as an object or tuple")
+    return
   if dest.kind == src.kind:
     # no-op conversion
     return

@@ -150,9 +150,9 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
     if conf.cmd == cmdTcc:
       tccgen.run(conf, conf.arguments)
   if optRun in conf.globalOptions:
-    let output = conf.absOutFile
     case conf.cmd
     of cmdBackends, cmdTcc, cmdIc:
+      let output = conf.absOutFile
       let nimRunExe = getNimRunExe(conf)
       var cmdPrefix = ""
       if nimRunExe.len > 0: cmdPrefix.add nimRunExe.quoteShell
@@ -177,7 +177,7 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
       if conf.arguments.len > 0:
         # reserved for future use
         rawMessage(conf, errGenerated, "'$1 cannot handle arguments" % [$conf.cmd])
-      openDefaultBrowser($output)
+      openDefaultBrowser($conf.absOutFile)
     else:
       # support as needed
       rawMessage(conf, errGenerated, "'$1 cannot handle --run" % [$conf.cmd])

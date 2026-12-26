@@ -1982,7 +1982,7 @@ proc typeSectionRightSidePass(c: PContext, n: PNode) =
       obj.typ = objTy
       objTy.sym = obj
 
-proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
+proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool; isTuple: bool) =
   proc checkMeta(c: PContext; n: PNode; t: PType; hasError: var bool; parent: PType) =
     if t != nil and (t.isMetaType or t.kind == tyNone) and tfGenericTypeParam notin t.flags:
       if t.kind == tyBuiltInTypeClass and t.len == 1 and t.elementType.kind == tyProc:
@@ -1999,11 +1999,12 @@ proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
   if n.isNil: return
   case n.kind
   of nkRecList, nkRecCase:
-    for s in n: checkForMetaFields(c, s, hasError)
+    for s in n: checkForMetaFields(c, s, hasError, isTuple)
   of nkOfBranch, nkElse:
-    checkForMetaFields(c, n.lastSon, hasError)
+    checkForMetaFields(c, n.lastSon, hasError, isTuple)
   of nkSym:
     let t = n.sym.typ
+    if isTuple and t.kind in tyTypeClasses: return
     case t.kind
     of tySequence, tySet, tyArray, tyOpenArray, tyVar, tyLent, tyPtr, tyRef,
        tyProc, tyGenericInvocation, tyGenericInst, tyAlias, tySink, tyOwned:
@@ -2073,6 +2074,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
     # compute the type's size and check for illegal recursions:
     if a[0].kind == nkPragmaExpr:
       let pragmas = a[0][1]
+      let isTuple = s.typ != nil and s.typ.skipTypes({tyGenericBody}).kind == tyTuple
       for i in 0 ..< pragmas.len:
         if pragmas[i].kind == nkExprColonExpr and
             pragmas[i][0].kind == nkIdent and
@@ -2081,6 +2083,14 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
             # EventType* {.size: sizeof(uint32).} = enum
             # AtomicFlag* {.importc: "atomic_flag", header: "<stdatomic.h>", size: 1.} = object
             localError(c.config, pragmas[i].info, "size pragma only allowed for enum types and imported types")
+        elif isTuple:
+          # tuple types are structural: a pragma that changes how the type is
+          # laid out, passed or declared would apply to only some of the equal
+          # types. `final` and `pure` are not listed: they change neither.
+          let k = whichPragma(pragmas[i])
+          if k in {wPacked, wByCopy, wByRef, wUnion, wImportc, wImportCpp,
+                   wImportObjC, wImportJs, wHeader, wNodecl}:
+            message(c.config, pragmas[i].info, warnTupleTypePragma, $k)
 
     if a[1].kind == nkEmpty and s.typ != nil and
         s.typ.kind in {tyOr, tyAnd, tyNot} and typeClassContains(s.typ, s.typ):
@@ -2102,7 +2112,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
           # can enter at this point, see bug #13763
           let baseType = s.typ.safeSkipTypes(abstractPtrs)
           if baseType.kind in {tyObject, tyTuple} and not baseType.n.isNil:
-            checkForMetaFields(c, baseType.n, hasError)
+            checkForMetaFields(c, baseType.n, hasError, isTuple = x.kind == nkTupleTy)
 
         if s.typ.kind in {tySet, tyArray, tySequence, tyUncheckedArray} and s.typ.elementType.kind == tyNone:
           # magic generics are not filled but tyNone is added to its elements by default,
@@ -3174,6 +3184,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       incl(s, sfForward)
       incl(s, sfWasForwarded)
     elif sfBorrow in s.flags: semBorrow(c, n, s)
+    elif sfImportc in s.flags and raisesNothing(effectsOf(s.typ)):
+      incl(s, sfNeverRaises)
   sideEffectsCheck(c, s)
 
   if deferredScope != nil:

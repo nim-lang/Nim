@@ -320,6 +320,20 @@ template implementSetInheritable() {.dirty.} =
 
 when defined(windows) or defined(nimdoc):
   import std/[winlean, sets, hashes, sysatomics]
+
+  proc addOutstanding(memLoc: var int, x: int): int {.inline, stackTrace: off.} =
+    # `outstanding` is shared with a native wait thread even when Nim's
+    # thread support is off, so unlike `atomicInc`/`atomicDec` this must be
+    # atomic regardless of `--threads` (#27045).
+    when declared(atomicAddFetch):
+      result = atomicAddFetch(memLoc.addr, x, ATOMIC_SEQ_CST)
+    elif defined(vcc) or defined(clang_cl):
+      # `_InterlockedExchangeAdd` returns the previous value.
+      result = addAndFetch(memLoc.addr, x) + x
+    else:
+      # No atomics known for this compiler: the plain fallback of
+      # `addAndFetch` already returns the new value (#27056).
+      result = addAndFetch(memLoc.addr, x)
   type
     CompletionKey = ULONG_PTR
 
@@ -909,7 +923,7 @@ when defined(windows) or defined(nimdoc):
     # alive until the last consume after removal. Only an atomic operation
     # is safe here; this runs on a native wait thread with no Nim heap
     # access. Compiler builtins need no DLL import.
-    discard atomicInc(p.outstanding)
+    discard addOutstanding(p.outstanding, 1)
     discard postQueuedCompletionStatus(p.ioPort, timerOrWaitFired.DWORD,
                                        ULONG_PTR(p.handleFd),
                                        cast[pointer](p.ovl))
@@ -1189,7 +1203,7 @@ when defined(windows) or defined(nimdoc):
       # notification, so it is released once, by the last queued notification
       # consumed after removal. While registered, more notifications may still
       # be posted, so it stays alive even when none are outstanding.
-      if atomicDec(pcd.outstanding) == 0 and ev.hWaiter != pcd.waitFd:
+      if addOutstanding(pcd.outstanding, -1) == 0 and ev.hWaiter != pcd.waitFd:
         GC_unref(pcd.ovl)
         deallocShared(cast[pointer](pcd))
 

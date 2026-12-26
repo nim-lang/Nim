@@ -295,8 +295,9 @@ proc isAssignable*(owner: PSym, n: PNode; forVar = false): TAssignableResult =
     if k in {tyOpenArray, tyObject} and not (forVar and isIndirect):
       result = isAssignable(owner, n[1], forVar)
     elif k == tyTuple:
-      # a tuple of ranges viewed as a tuple of integers is not addressable
-      if sameValueSet(n.typ, n[1].typ):
+      # a tuple of ranges viewed as a tuple of integers is not addressable; the
+      # `var` or `lent` of the view itself has no influence on the values:
+      if sameValueSet(skipTypes(n.typ, abstractVar), skipTypes(n[1].typ, abstractVar)):
         result = isAssignable(owner, n[1], forVar)
     elif compareTypes(n.typ, n[1].typ, dcEqIgnoreDistinct):
       # types that are equal modulo distinction preserve l-value; range types

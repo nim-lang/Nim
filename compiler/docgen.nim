@@ -110,6 +110,7 @@ type
     types: TStrTable
     sharedState: PRstSharedState
     standaloneDoc: bool        # is markup (.rst/.md) document?
+    bookPrev, bookNext: string
     conf*: ConfigRef
     cache*: IdentCache
     exampleCounter: int
@@ -1755,6 +1756,10 @@ proc genOutFile(d: PDoc, groupedToc = false): string =
                  elif d.hasToc: "doc.body_toc"
                  else: "doc.body_no_toc"
   let seeSrc = genSeeSrc(d, d.filename, 1)
+  let bookNavigation =
+    if d.bookPrev.len == 0 and d.bookNext.len == 0: ""
+    else: getConfigVar(d.conf, "doc.book.navigation") % [
+      "book_prev", d.bookPrev, "book_next", d.bookNext]
   content = getConfigVar(d.conf, bodyname) % [
       "title", title, "subtitle", subtitle,
       "tableofcontents", toc, "moduledesc", d.modDescFinal, "date", getDateStr(),
@@ -1764,6 +1769,8 @@ proc genOutFile(d: PDoc, groupedToc = false): string =
       "body_toc_globallinks", globalLinks,
       "body_toc_searchbox", searchBox,
       "body_toc_themeselect", themeSelect,
+      "book_prev", d.bookPrev, "book_next", d.bookNext,
+      "book_navigation", bookNavigation,
       "seeSrc", seeSrc]
   if optCompileOnly notin d.conf.globalOptions:
     # XXX what is this hack doing here? 'optCompileOnly' means raw output!?
@@ -1876,7 +1883,8 @@ proc commandDoc*(cache: IdentCache, conf: ConfigRef) =
 
 proc commandRstAux(cache: IdentCache, conf: ConfigRef;
                    filename: AbsoluteFile, outExt: string,
-                   preferMarkdown: bool, hasToc=false, addTxtExt=true) =
+                   preferMarkdown: bool, hasToc=false, addTxtExt=true,
+                   bookPrev="", bookNext="") =
   let filen =
     if addTxtExt:
       filename
@@ -1885,6 +1893,8 @@ proc commandRstAux(cache: IdentCache, conf: ConfigRef;
 
   var d = newDocumentor(filen, cache, conf, outExt, standaloneDoc = true,
                         preferMarkdown = preferMarkdown, hasToc = hasToc)
+  d.bookPrev = bookPrev
+  d.bookNext = bookNext
   try:
     let rst = parseRst(readFile(filen.string),
                       line=LineRstInit, column=ColRstInit,
@@ -2092,27 +2102,36 @@ proc commandBook*(cache: IdentCache, conf: ConfigRef) =
     navLinks &= """</ul>"""
     result = (navLinks, containsCurrent)
 
-  proc generatePage(filename: AbsoluteFile) =
-    ## Generate an HTML page from a Markdown file.
-    conf.outFile = RelativeFile"" # reset to force path re-generation for each page
-    let destFile = getOutFile2(conf, presentationPath(conf, filename), HtmlExt, false)
-    let (navLinks, _) = generateNavLinks(navTree, destFile)
-    setConfigVar(conf, "doc.body_toc_navlinks", navLinks)
-    commandRstAux(cache, conf, filename, HtmlExt,
-                  preferMarkdown=true, hasToc=true, addTxtExt=false)
-
-  proc generatePages(navSubTree: seq[NavItem]) =
-    ## Generate all pages from the Markdown files listed in the summary file.
+  proc collectPages(navSubTree: seq[NavItem]): seq[NavItem] =
+    result = @[]
     for item in navSubTree:
       if item.kind == niLink and not item.dest.isGlobalUri():
         let pageFilePath = bookDir / item.dest
         if fileExists(pageFilePath):
-          let pageFile = AbsoluteFile(pageFilePath)
-          generatePage(pageFile)
+          result.add(item)
         else:
           rawMessage(conf, warnCannotOpenFile, pageFilePath)
-      generatePages(item.sons)
+      result.add(collectPages(item.sons))
+
+  proc pageDest(page: NavItem): AbsoluteFile =
+    let source = AbsoluteFile(bookDir / page.dest)
+    getOutFile2(conf, presentationPath(conf, source), HtmlExt, false)
+
+  proc pageLink(destFile: AbsoluteFile, neighbor: NavItem, configKey: string): string =
+    let href = relLink(conf.outDir, destFile, pageDest(neighbor).relativeTo(conf.outDir))
+    getConfigVar(conf, configKey) % [
+      "href", esc(outHtml, href), "title", esc(outHtml, neighbor.title)]
 
   setConfigVar(conf, "doc.body_toc_groupsection", "") # we don't need "Group by" section in standalone docs
   navTree = parseSummary(rst)
-  generatePages(navTree)
+  let pages = collectPages(navTree)
+  for i, page in pages:
+    conf.outFile = RelativeFile"" # reset to force path re-generation for each page
+    let destFile = pageDest(page)
+    let (navLinks, _) = generateNavLinks(navTree, destFile)
+    setConfigVar(conf, "doc.body_toc_navlinks", navLinks)
+    let prev = if i > 0: pageLink(destFile, pages[i - 1], "doc.book.prev") else: ""
+    let next = if i < pages.high: pageLink(destFile, pages[i + 1], "doc.book.next") else: ""
+    commandRstAux(cache, conf, AbsoluteFile(bookDir / page.dest), HtmlExt,
+                  preferMarkdown=true, hasToc=true, addTxtExt=false,
+                  bookPrev=prev, bookNext=next)

@@ -29,7 +29,8 @@ const
 
   nimEnableCovariance* = defined(nimEnableCovariance)
 
-  icFormatVersion* = "52"
+  icFormatVersion* = "53"
+    ## v53: a field's NIF name escapes `.` and backtick in its ident.
     ## v51: the lowered `.t.bif` carries its module's `(offer)` names.
     ## v49: shared parsing, configuration semantics, and per-entry-point backend caches.
     ## v48: track implementation dependencies for reused generic type instances.
@@ -259,6 +260,19 @@ type
     gcGo = "go"
     # gcRefc and the GCs that follow it use a write barrier,
     # as far as usesWriteBarrier() is concerned
+
+  CompileTimeMode* = enum ## `--compileTime`
+    ctmNormal = "normal"
+    ctmRestricted = "restricted"
+
+  CompileTimeEffects* = enum
+    ## What compile-time code may do to the world outside the compiler: run a
+    ## program, or change files or the environment. See `compileTimeEffects`.
+    cteRun       ## the call runs
+    cteSkip      ## `nim check` and nimsuggest: the call does nothing, so that
+                 ## checking code never changes anything
+    cteRestrict  ## `--compileTime:restricted`: a command runs only when it is
+                 ## on the `--staticExecWhitelist`; any other call is an error
 
   IdeCmd* = enum
     ideNone, ideSug, ideCon, ideDef, ideUse, ideDus, ideChk, ideChkFile, ideMod,
@@ -614,6 +628,8 @@ type
     expandPosition*: TLineInfo
 
     currentConfigDir*: string # used for passPP only; absolute dir
+    compileTimeMode*: CompileTimeMode
+    staticExecWhitelist*: seq[string] # exact command lines (`--staticExecWhitelist`)
     clientProcessId*: int
 
 
@@ -825,11 +841,7 @@ proc isDefined*(conf: ConfigRef; symbol: string): bool =
     of "x8664": result = conf.target.targetCPU == cpuAmd64
     of "wasm": result = conf.target.targetCPU in {cpuWasm32, cpuWasm64}
     of "posix", "unix":
-      result = conf.target.targetOS in {osLinux, osMorphos, osSkyos, osIrix, osPalmos,
-                            osQnx, osAtari, osAix,
-                            osHaiku, osVxWorks, osSolaris, osIllumos, osNetbsd,
-                            osFreebsd, osOpenbsd, osDragonfly, osMacosx, osIos,
-                            osAndroid, osNintendoSwitch, osFreeRTOS, osCrossos, osZephyr, osNuttX}
+      result = ospPosix in platform.OS[conf.target.targetOS].props
     of "linux":
       result = conf.target.targetOS in {osLinux, osAndroid}
     of "bsd":
@@ -837,7 +849,7 @@ proc isDefined*(conf: ConfigRef; symbol: string): bool =
     of "freebsd":
       result = conf.target.targetOS in {osFreebsd, osCrossos}
     of "emulatedthreadvars":
-      result = platform.OS[conf.target.targetOS].props.contains(ospLacksThreadVars)
+      result = ospLacksThreadVars in platform.OS[conf.target.targetOS].props
     of "msdos": result = conf.target.targetOS == osDos
     of "mswindows", "win32": result = conf.target.targetOS == osWindows
     of "macintosh":
@@ -862,6 +874,8 @@ proc isDefined*(conf: ConfigRef; symbol: string): bool =
     of "nimrawsetjmp":
       result = conf.target.targetOS in {osSolaris, osIllumos, osNetbsd, osFreebsd, osOpenbsd,
                             osDragonfly, osMacosx}
+    of "wasi":
+      result = conf.target.targetOS in {osWasiP1} # P2/3 etc will follow
     else: result = false
 
 template quitOrRaise*(conf: ConfigRef, msg = "") =
@@ -881,6 +895,18 @@ proc icReuseSemLowering*(conf: ConfigRef): bool {.inline.} =
   ## Nimbus) depends on the cached lowering being reused, not re-derived. See
   ## doc/ic_backend_simplify.md §6b.
   isDefined(conf, "icReuseSemLowering")
+
+proc compileTimeEffects*(conf: ConfigRef; skippedByCheck = true): CompileTimeEffects =
+  ## The one answer to "may compile-time code (macros, `static`, NimScript) run
+  ## a program or change files or the environment?".
+  ## `skippedByCheck` is false for the calls that `nim check` has always run
+  ## (`putEnv`, `delEnv`, NimScript's `mkDir`); `nim check` keeps doing so.
+  if skippedByCheck and (defined(nimsuggest) or conf.cmd == cmdCheck):
+    cteSkip
+  elif conf.compileTimeMode == ctmRestricted:
+    cteRestrict
+  else:
+    cteRun
 
 proc importantComments*(conf: ConfigRef): bool {.inline.} = conf.ideActive or conf.cmd in cmdDocLike
 proc usesWriteBarrier*(conf: ConfigRef): bool {.inline.} = conf.selectedGC >= gcRefc

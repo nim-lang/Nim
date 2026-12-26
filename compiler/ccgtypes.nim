@@ -333,7 +333,7 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   var isAllowedCall = true
   if isProc:
     rettype = rettype.returnType
-    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
+    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNoInline, ccNimCall}
   if rettype == nil or (isAllowedCall and
                     getSize(conf, rettype) > conf.target.floatSize*3):
     result = true
@@ -482,6 +482,10 @@ proc getTypeForward(m: BModule; typ: PType; sig: SigHash): Rope =
     if not isImportedType(concrete):
       addForwardStructFormat(m, structOrUnion(typ), result)
     else:
+      # an imported type cannot be forward declared: its header declares it,
+      # exactly as for the full description in `getTypeDescAux`
+      if concrete.sym != nil: useHeader(m, concrete.sym)
+      if typ != concrete and typ.sym != nil: useHeader(m, typ.sym)
       pushType(m, concrete)
     doAssert m.forwTypeCache[sig] == result
   else: internalError(m.config, "getTypeForward(" & $typ.kind & ')')
@@ -2051,14 +2055,15 @@ proc genTypeInfoV2OldImpl(m: BModule; t, origType: PType, tiName: Rope; info: TL
       typeEntry.addAssignment(subscript(vTable, $i),
         cCall("hcrGetProc", getModuleDllPath(m, meth), '"' & meth.loc.snippet & '"'))
   elif dispatchMethods.len > 0:
+    # the prototypes first: they give the methods the names the table uses
+    for i in dispatchMethods:
+      genProcPrototype(m, i)
     let vTablePointerName = getTempName(m)
     m.s[cfsVars].addArrayVarWithInitializer(kind = Global,
         name = vTablePointerName,
         elementType = CPointer,
         len = dispatchMethods.len):
       genVTable(m.s[cfsVars], dispatchMethods)
-    for i in dispatchMethods:
-      genProcPrototype(m, i)
     typeEntry.addFieldAssignment(name, "vTable", vTablePointerName)
 
   m.s[cfsTypeInit3].add extract(typeEntry)

@@ -1165,7 +1165,7 @@ proc trackCall(tracked: PEffects; n: PNode) =
     let s = a.sym
     case s.magic
     of mNone:
-      if {sfNeverRaises, sfImportc, sfCompilerProc} * s.flags == {} and
+      if {sfNeverRaises, sfCompilerProc} * s.flags == {} and
           (sfSystemModule notin getModule(s).flags or
            sfSystemRaisesDefect in s.flags):
         tracked.canRaiseDefect = true
@@ -1832,6 +1832,9 @@ proc checkRaisesSpec(g: ModuleGraph; emitWarnings: bool; spec, real: PNode, msg:
   for r in items(real):
     block search:
       var forbidden = false
+      # an effect broader than a forbidden one may be that one: such code is
+      # not valid either, but only a warning so that existing code compiles
+      var parentOf: PNode = nil
       for s in 0..<spec.len:
         if effectPredicate(g, spec[s], r):
           if isForbids:
@@ -1839,7 +1842,9 @@ proc checkRaisesSpec(g: ModuleGraph; emitWarnings: bool; spec, real: PNode, msg:
             break
           used.incl(s)
           break search
-      if isForbids and not forbidden:
+        if isForbids and parentOf == nil and isParentEffect(g.excType(r), spec[s].typ):
+          parentOf = spec[s]
+      if isForbids and not forbidden and parentOf == nil:
         break search
       # XXX call graph analysis would be nice here!
       var rr = if r.kind == nkRaiseStmt: r[0] else: r
@@ -1850,8 +1855,14 @@ proc checkRaisesSpec(g: ModuleGraph; emitWarnings: bool; spec, real: PNode, msg:
         message(g.config, spec.info, hintUser, ".forbids spec declared here")
         for hop in effectOrigin(r):
           message(g.config, hop.info, hintUser, "effect propagated from here")
-        message(g.config, r.info, if emitWarnings: warnEffect else: errGenerated,
-                renderTree(rr) & " " & msg & typeToString(r.typ))
+        if forbidden:
+          message(g.config, r.info, if emitWarnings: warnEffect else: errGenerated,
+                  renderTree(rr) & " " & msg & typeToString(r.typ))
+        else:
+          message(g.config, r.info, warnEffect,
+                  "$1 may have the effect $2 forbidden by `.forbids: $3`: its effect $4 is a parent of $2" %
+                  [(if rr.kind in nkCallKinds: renderTree(rr) else: "this call"),
+                   typeToString(parentOf.typ), renderTree(spec), typeToString(r.typ)])
       else:
         pushInfoContext(g.config, spec.info)
         message(g.config, r.info, if emitWarnings: warnEffect else: errGenerated,
@@ -1956,10 +1967,22 @@ proc initEffects(g: ModuleGraph; effects: PNode; s: PSym; c: PContext): TEffects
     result.currOptions = g.config.options + s.options
   result.guards.beSmart = optStaticBoundsCheck in result.currOptions
 
-proc hasRealBody(s: PSym): bool =
-  ## also handles importc procs with runnableExamples, which requires `=`,
-  ## which is not a real implementation, refs #14314
-  result = {sfForward, sfImportc} * s.flags == {}
+proc hasCode(n: PNode): bool =
+  if n == nil: return false
+  case n.kind
+  of nkEmpty, nkCommentStmt: false
+  of nkStmtList:
+    for it in n:
+      if hasCode(it): return true
+    false
+  of nkCallKinds:
+    n.len == 0 or not isRunnableExamples(n[0])
+  else: true
+
+proc hasRealBody(s: PSym; body: PNode): bool =
+  ## also handles importc procs with doc comments / runnableExamples, which
+  ## require `=`, which is not a real implementation, refs #14314
+  result = sfForward notin s.flags and (sfImportc notin s.flags or hasCode(body))
 
 proc trackProc*(c: PContext; s: PSym, body: PNode) =
   let g = c.graph
@@ -1969,7 +1992,10 @@ proc trackProc*(c: PContext; s: PSym, body: PNode) =
   var effects = s.typ.n[0]
   if effects.kind != nkEffectList: return
   # effects already computed?
-  if not s.hasRealBody: return
+  if not s.hasRealBody(body):
+    if sfImportc in s.flags and raisesNothing(effects):
+      s.incl sfNeverRaises
+    return
   let emitWarnings = tfEffectSystemWorkaround in s.typ.flags
   if effects.len == effectListLen and not emitWarnings: return
 

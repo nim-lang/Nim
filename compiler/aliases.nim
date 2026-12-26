@@ -53,7 +53,7 @@ proc isInertValue*(n: PNode): bool =
   else:
     result = n.isCompileTimeOnlyNode
 
-func sameLocation(a, b: PNode): bool =
+func sameLocation*(a, b: PNode): bool =
   template sameConstIndex(a, b: PNode): bool =
     a.kind in nkLiterals and b.kind in nkLiterals and a.intVal == b.intVal
   var a = a
@@ -388,7 +388,7 @@ proc isPartOf*(a, b: PNode; flags: set[PartFlag] = {}): TAnalysisResult =
   if a.kind == b.kind:
     case a.kind
     of nkSym:
-      const varKinds = {skVar, skTemp, skResult, skProc, skFunc}
+      const varKinds = {skVar, skLet, skTemp, skResult, skProc, skFunc}
       # same symbol: aliasing:
       if a.sym.id == b.sym.id: result = arYes
       elif a.sym.kind in varKinds or b.sym.kind in varKinds:

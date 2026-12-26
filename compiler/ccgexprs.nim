@@ -338,6 +338,19 @@ proc genOpenArrayConv(p: BProc; d: TLoc; a: TLoc; flags: TAssignmentFlags) =
 template cgCall(p: BProc, name: string, args: varargs[untyped]): untyped =
   cCall(cgsymValue(p.module, name), args)
 
+proc rdMType(p: BProc; a: TLoc; nilCheck: var Rope; result: var Snippet; enforceV1 = false)
+
+proc genObjAsgnCheck(p: BProc, dest: PType, src: TLoc) =
+  # bug #7002: the counterpart of the check in the lifted hooks, for the
+  # objects that are assigned without calling a hook.
+  var nilCheck: Rope = ""
+  var r: Snippet = ""
+  rdMType(p, src, nilCheck, r)
+  let ti = genTypeInfoV2(p.module, dest, src.lode.info)
+  p.s(cpsStmts).addSingleIfStmt(cgCall(p, "isObjAsgnSlicing", r, ti)):
+    p.s(cpsStmts).addCallStmt(cgsymValue(p.module, "raiseObjectAssignmentError"))
+    raiseInstr(p, p.s(cpsStmts))
+
 proc genAssignment(p: BProc, dest, src: TLoc, flags: TAssignmentFlags) =
   # This function replaces all other methods for generating
   # the assignment operation in C.
@@ -411,6 +424,8 @@ proc genAssignment(p: BProc, dest, src: TLoc, flags: TAssignmentFlags) =
     if ty.isImportedCppType:
       simpleAsgn(p.s(cpsStmts), dest, src)
     elif not isObjLackingTypeField(ty):
+      if optTinyRtti in p.config.globalOptions and optObjCheck in p.options:
+        genObjAsgnCheck(p, ty, src)
       genGenericAsgn(p, dest, src, flags)
     elif containsGarbageCollectedRef(ty):
       if ty.baseClass.isNil and asgnComplexity(ty.n) <= 4 and
@@ -2683,6 +2698,14 @@ proc genSomeCast(p: BProc, e: PNode, d: var TLoc) =
       let val = rdCharLoc(a)
       # (* (destType*) (&val))
       putIntoDest(p, d, e, cDeref(cCast(ptrType(destTyp), wrapPar(cAddr(val)))), a.storage)
+    elif etyp.kind in {tyChar, tyEnum, tyUInt..tyUInt64} and
+        srcTyp.kind in {tyFloat..tyFloat128}:
+      # a direct C cast is undefined behaviour if the value does not fit the
+      # destination type, so go through a 64 bit integer (bug #18540)
+      let destTyp = getTypeDesc(p.module, e.typ)
+      let val = rdLoc(a)
+      # (destTyp) nimFloatToUInt64(val)
+      putIntoDest(p, d, e, cCast(destTyp, cCall("nimFloatToUInt64", val)), a.storage)
     elif etyp.kind == tyBool and srcTyp.kind in IntegralTypes:
       putIntoDest(p, d, e, cOp(NotEqual, rdCharLoc(a), cIntValue(0)), a.storage)
     elif etyp.kind == tyProc and srcTyp.kind == tyProc and sameBackendType(etyp, srcTyp):
@@ -2742,7 +2765,63 @@ proc genCast(p: BProc, e: PNode, d: var TLoc) =
     # C code; plus it's the right thing to do for closures:
     genSomeCast(p, e, d)
 
+proc floatConvSource(n: PNode): PNode =
+  ## `transf` turns `int8(x)` with `x: float` into
+  ## `chckRange(int8(int64(x)), low(int8), high(int8))`. Returns `x` for such
+  ## a conversion chain, nil otherwise.
+  result = n
+  while result.kind in {nkConv, nkHiddenStdConv, nkHiddenSubConv} and
+      result.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    result = result[1]
+  if result == n or
+      result.typ.skipTypes(abstractVarRange).kind notin {tyFloat..tyFloat128}:
+    result = nil
+
+proc nextFloat(x: float64; up: bool): float64 =
+  # only called for an integral `x` with abs(x) > 2^53, so `x != 0`
+  let bits = cast[uint64](x)
+  if (x > 0) == up: cast[float64](bits + 1) else: cast[float64](bits - 1)
+
+proc floatBoundLit(b: Int128; up: bool): Snippet =
+  ## The exclusive float bound `f` with: trunc(x) <= b iff x < f (`up`), or
+  ## trunc(x) >= b iff x > f (`not up`). `f` is integral, so the C literal
+  ## is exact.
+  let x = if up: b + One else: b - One
+  var f = toFloat64(x)
+  let back = toInt128(f)
+  if (up and back < x) or (not up and x < back):
+    # `x` is not representable and was rounded inwards
+    f = nextFloat(f, up)
+  result = $toInt128(f) & ".0"
+
+proc genFloatToIntRangeChck(p: BProc, n, src: PNode, dest: PType, d: var TLoc) =
+  ## Range check for a float to signed integer conversion. It is done on the
+  ## float so that it covers NaN, infinities and values that do not fit an
+  ## int64: converting those is undefined behaviour in C (bug #20102).
+  var a: TLoc = initLocExpr(p, src)
+  let rca = rdLoc(a)
+  let lo = floatBoundLit(firstOrd(p.config, dest), up = false)
+  let hi = floatBoundLit(lastOrd(p.config, dest), up = true)
+  cgsym(p.module, "raiseRangeErrorF")
+  var first = newBuilder("")
+  genLiteral(p, n.secondSon, dest, first)
+  var last = newBuilder("")
+  genLiteral(p, son(n, 2), dest, last)
+  # `!(lo < x && x < hi)` so that NaN fails the check
+  p.s(cpsStmts).addSingleIfStmt(cOp(Not, cOp(And,
+      cOp(GreaterThan, rca, lo), cOp(LessThan, rca, hi)))):
+    p.s(cpsStmts).addCallStmt("raiseRangeErrorF", rca,
+      cCast(NimFloat, extract(first)), cCast(NimFloat, extract(last)))
+    raiseInstr(p, p.s(cpsStmts))
+  putIntoDest(p, d, n, cCast(getTypeDesc(p.module, dest), wrapPar(rca)), a.storage)
+
 proc genRangeChck(p: BProc, n: PNode, d: var TLoc) =
+  if optRangeCheck in p.options and
+      n.typ.skipTypes(abstractVarRange).kind in {tyInt..tyInt64}:
+    let src = floatConvSource(n.firstSon)
+    if src != nil:
+      genFloatToIntRangeChck(p, n, src, skipTypes(n.typ, abstractVar), d)
+      return
   var a: TLoc = initLocExpr(p, n.firstSon)
   var dest = skipTypes(n.typ, abstractVar)
   if optRangeCheck notin p.options or (dest.kind in {tyUInt..tyUInt64} and
@@ -3358,15 +3437,72 @@ proc genClosure(p: BProc, n: PNode, d: var TLoc) =
       p.s(cpsStmts).addFieldAssignment(dest, "ClE_0", b.rdLoc)
       putLocIntoDest(p, d, tmp)
 
+proc arrayIndexReadsDestination(dest, n: PNode): bool =
+  if n.isCompileTimeOnlyNode: return false
+  # The location comparison follows the base of an indexed access. The
+  # index expression can independently read the assignment destination.
+  if n.kind == nkBracketExpr:
+    for index in sonsFrom(n, 1):
+      if isPartOf(dest, index, {pfStructural, pfBidirectional}) != arNo:
+        return true
+  for child in n:
+    if arrayIndexReadsDestination(dest, child): return true
+  result = false
+
+proc planArrayElementStores(p: BProc; dest, n: PNode; element: PType;
+                            deferred: var seq[bool]): bool =
+  # For plain indexed reads, only the slots read by a later element
+  # need delayed stores. No user code can observe reordering those stores.
+  if element.hasDestructor or containsGarbageCollectedRef(element) or dest.typ == nil:
+    return false
+  let t = dest.typ.skipTypes(abstractVar + {tyLent})
+  if t.kind != tyArray: return false
+  let first = firstOrd(p.config, t.indexType)
+  for i, value in isons(n):
+    if isInertValue(value): continue
+    if value.kind != nkBracketExpr or value.len != 2 or
+        not aliases.sameLocation(dest, value[0]) or
+        value[1].skipConv.kind notin {nkCharLit..nkUInt64Lit}:
+      return false
+    var invalid = false
+    let index = getOrdValueAux(value[1], invalid) - first
+    if invalid or index < toInt128(0) or index >= toInt128(n.len):
+      return false
+    if index < toInt128(i):
+      if deferred.len == 0: deferred.setLen(n.len)
+      deferred[int(toInt64(index))] = true
+  result = true
+
+proc arrayElementLoc(dest: TLoc; element: PType; i: int): TLoc =
+  result = initLoc(locExpr, lodeTyp(element), dest.storage)
+  result.snippet = subscript(rdLoc(dest), cIntLiteral(i))
+
 proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
-  var arr: TLoc
   if not handleConstExpr(p, n, d):
+    let element = elemType(skipTypes(n.typ, abstractInst))
+    var deferred: seq[bool] = @[]
+    let hasOverlap = d.k notin {locNone, locTemp} and d.lode != nil and
+      (isPartOf(d.lode, n, {pfStructural, pfBidirectional}) != arNo or
+       arrayIndexReadsDestination(d.lode, n))
+    let deferAll = hasOverlap and not planArrayElementStores(p, d.lode, n, element, deferred)
+    var hoisted: seq[TLoc] = @[]
+    if deferAll or deferred.len != 0: hoisted.setLen(n.len)
     if d.k == locNone: d = getTemp(p, n.typ)
-    for i, ni in isons(n):
-      arr = initLoc(locExpr, lodeTyp elemType(skipTypes(n.typ, abstractInst)), d.storage)
-      let lit = cIntLiteral(i)
-      arr.snippet = subscript(rdLoc(d), lit)
-      expr(p, ni, arr)
+    for i, value in isons(n):
+      if deferAll or (deferred.len != 0 and deferred[i]):
+        if not isInertValue(value):
+          hoisted[i] = getTemp(p, element)
+          expr(p, value, hoisted[i])
+      else:
+        var arr = arrayElementLoc(d, element, i)
+        expr(p, value, arr)
+    for i in 0..<hoisted.len:
+      if deferAll or deferred[i]:
+        var arr = arrayElementLoc(d, element, i)
+        if hoisted[i].k != locNone:
+          genAssignment(p, arr, hoisted[i], {})
+        else:
+          expr(p, n[i], arr)
 
 proc genComplexConst(p: BProc, sym: PSym, d: var TLoc) =
   requestConstImpl(p, sym)
@@ -3596,7 +3732,8 @@ proc genConstDefinition(q: BModule; p: BProc; sym: PSym) =
         q.initProc.procSec(cpsLocals).addArgument(registerCall):
           q.initProc.procSec(cpsLocals).addSizeof(rdLoc(sym.loc))
         q.initProc.procSec(cpsLocals).addArgument(registerCall):
-          q.initProc.procSec(cpsLocals).add(makeCString($hashTypeLayout(sym.loc.t, q.config)))
+          q.initProc.procSec(cpsLocals).add(hcrLayoutKey(q, sym, sym.loc.t,
+            '"' & sym.loc.snippet & '"', cSizeof(rdLoc(sym.loc))))
         q.initProc.procSec(cpsLocals).addArgument(registerCall):
           q.initProc.procSec(cpsLocals).add(CNil)
         q.initProc.procSec(cpsLocals).addArgument(registerCall):
@@ -3901,7 +4038,10 @@ proc expr(p: BProc, n: PNode, d: var TLoc) =
         if p.module.alive.contains(prc.itemId.item) and
             prc.magic in generatedMagics:
           genProc(p.module, prc)
-      elif prc.skipGenericOwner.kind == skModule and sfCompileTime notin prc.flags:
+      elif sfCompileTime notin prc.flags and
+          (prc.skipGenericOwner.kind == skModule or
+           ({sfExportc, sfCompilerProc} * prc.flags == {sfExportc} and
+            prc.typ.callConv != ccClosure)):
         if ({sfExportc, sfCompilerProc} * prc.flags == {sfExportc}) or
             (sfExportc in prc.flags and lfExportLib in prc.loc.flags) or
             (prc.kind == skMethod):
@@ -4286,6 +4426,10 @@ proc genBracedInit(p: BProc, n: PNode; isConst: bool; optionalType: PType; resul
     else:
       typ = skipTypes(optionalType, abstractInstOwned + {tyStatic})
       ty = typ.kind
+    if n.kind == nkType and ty in {tyArray, tyTuple}:
+      # the default value of the type, see `genObjectInit`
+      getDefaultValue(p, typ, n.info, result)
+      return
     case ty
     of tySet:
       let cs = toBitSet(p.config, n)

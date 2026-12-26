@@ -192,6 +192,7 @@ Book Generator
 ==============
 
 Nim ships with a complete book generator that lets you build sites from Markdown/reST files organized in folders.
+Previous and next page links are generated automatically below the page content.
 
 Powered by `nim doc`:cmd:, `nim book`:cmd: has all its features like built-in admonitions, code inclusion syntax, and checked Nim code references, but also offers `SUMMARY.md`-based source collection and navigation generation that should be familiar to [mdBook](https://rust-lang.github.io/mdBook/) users and simplify migration.
 

@@ -838,6 +838,34 @@ func rotateRightBits*[T: SomeUnsignedInt](value: T, shift: range[0..(sizeof(T) *
     else:
       rotr(value, shift.int32)
 
+func byteSwap*[T: SomeInteger](x: T): T =
+  ## Return the byte-order reversal of `x`.
+  runnableExamples:
+    doAssert byteSwap(0x1234'u16) == 0x3412'u16
+    doAssert byteSwap(0x12345678'u32) == 0x78563412'u32
+    doAssert byteSwap(0x123456789abcdef0'u64) == 0xf0debc9a78563412'u64
+    doAssert byteSwap(-2'i32) == -16777217'i32
+
+  when sizeof(T) == 1:
+    result = x
+  elif sizeof(T) == 2:
+    let u = cast[uint16](x)
+    result = cast[T]((u shl 8) or (u shr 8))
+  elif sizeof(T) == 4:
+    let u = cast[uint32](x)
+    result = cast[T]((u shl 24) or ((u and 0x0000FF00'u32) shl 8) or
+                     ((u shr 8) and 0x0000FF00'u32) or (u shr 24))
+  else:
+    let u = cast[uint64](x)
+    result = cast[T](((u shl 56) and 0xFF00000000000000'u64) or
+                     ((u shl 40) and 0x00FF000000000000'u64) or
+                     ((u shl 24) and 0x0000FF0000000000'u64) or
+                     ((u shl 8)  and 0x000000FF00000000'u64) or
+                     ((u shr 8)  and 0x00000000FF000000'u64) or
+                     ((u shr 24) and 0x0000000000FF0000'u64) or
+                     ((u shr 40) and 0x000000000000FF00'u64) or
+                     ((u shr 56) and 0x00000000000000FF'u64))
+
 func repeatBits[T: SomeUnsignedInt](x: SomeUnsignedInt; retType: type[T]): T  =
   result = x
   var i = 1

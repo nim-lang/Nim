@@ -59,9 +59,10 @@ type
     m: Mangler
     tl: TypeLoader
     sl: SymLoader
-    visited: HashSet[ItemId]  # anonymous object types whose fields are currently
+    visited: HashSet[ItemId]  # anonymous object types whose fields, and generic
+                              # distinct instances whose arguments, are currently
                               # being hashed — a non-mutating guard against endless
-                              # recursion when a field references the type itself.
+                              # recursion when they reference the type itself.
 
 proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef)
 proc symKey(c: var Context; s: PSym; conf: ConfigRef) =
@@ -220,6 +221,16 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
       if t.symImpl != nil: symKey(c, t.symImpl, conf)
       if t.symImpl == nil or tfFromGeneric in t.flagsImpl:
         c.typeKey t.sonsImpl[^1], flags, conf
+        # sym and base do not tell `DB[32]` from `DB[0]` in
+        # `DB[N: static int] = distinct int`: key the arguments too (#27006)
+        let inst = t.typeInstImpl
+        if inst != nil and not containsOrIncl(c.visited, t.bindingId):
+          if inst.state == Partial:
+            assert c.tl != nil
+            c.tl(inst)
+          for i in 1..<inst.sonsImpl.len-1:
+            c.typeKey inst.sonsImpl[i], flags, conf
+          c.visited.excl t.bindingId
     elif CoType in flags or t.symImpl == nil:
       c.typeKey t.sonsImpl[^1], flags, conf
     else:
