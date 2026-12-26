@@ -801,6 +801,10 @@ proc testSpec(r: var TResults, test: TTest, targets: set[TTarget] = {}) =
   # still no target specified at all
   if expected.targets == {}:
     expected.targets = {getTestSpecTarget()}
+  # a `cmd` such as `nim cpp $file` compiles for one backend only (#16344)
+  let hardcoded = cmdTarget(expected.cmd)
+  if hardcoded != {}:
+    expected.targets = hardcoded
   if test.spec.matrix.len > 0:
     for m in test.spec.matrix:
       targetHelper(r, test, expected, m)
