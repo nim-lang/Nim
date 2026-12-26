@@ -160,6 +160,9 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `system` defines `/` for two `int64` operands, so `int64` division compiles
+  on the JS backend, where `int` is 32 bits.
+
 - `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
   keep the bit pattern. It complements `bitops.reverseBits` and is what
   `endians` only offered through pointer arguments.
