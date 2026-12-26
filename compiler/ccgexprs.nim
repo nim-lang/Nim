@@ -4038,7 +4038,10 @@ proc expr(p: BProc, n: PNode, d: var TLoc) =
         if p.module.alive.contains(prc.itemId.item) and
             prc.magic in generatedMagics:
           genProc(p.module, prc)
-      elif prc.skipGenericOwner.kind == skModule and sfCompileTime notin prc.flags:
+      elif sfCompileTime notin prc.flags and
+          (prc.skipGenericOwner.kind == skModule or
+           ({sfExportc, sfCompilerProc} * prc.flags == {sfExportc} and
+            prc.typ.callConv != ccClosure)):
         if ({sfExportc, sfCompilerProc} * prc.flags == {sfExportc}) or
             (sfExportc in prc.flags and lfExportLib in prc.loc.flags) or
             (prc.kind == skMethod):
