@@ -14,6 +14,7 @@
 ##
 ## To use threadsafe version of this module, it needs to be compiled
 ## with both `-d:threadsafe` and `--threads:on` options.
+## This is a compile-time error with `--mm:refc`.
 ##
 ## Supported features: files, sockets, pipes, timers, processes, signals
 ## and user events.
@@ -41,6 +42,11 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 const hasThreadSupport = compileOption("threads") and defined(threadsafe)
+
+when hasThreadSupport and defined(gcRefc):
+  # The selector is in shared memory then, which refc does not trace.
+  {.error: "`-d:threadsafe` is not supported with `--mm:refc`; use `--mm:orc` instead".}
+
 const nimIoselector {.strdefine.} = ""
 
 const ioselSupportedPlatform* =

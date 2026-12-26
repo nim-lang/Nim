@@ -1165,7 +1165,7 @@ proc trackCall(tracked: PEffects; n: PNode) =
     let s = a.sym
     case s.magic
     of mNone:
-      if {sfNeverRaises, sfImportc, sfCompilerProc} * s.flags == {} and
+      if {sfNeverRaises, sfCompilerProc} * s.flags == {} and
           (sfSystemModule notin getModule(s).flags or
            sfSystemRaisesDefect in s.flags):
         tracked.canRaiseDefect = true
@@ -1967,10 +1967,22 @@ proc initEffects(g: ModuleGraph; effects: PNode; s: PSym; c: PContext): TEffects
     result.currOptions = g.config.options + s.options
   result.guards.beSmart = optStaticBoundsCheck in result.currOptions
 
-proc hasRealBody(s: PSym): bool =
-  ## also handles importc procs with runnableExamples, which requires `=`,
-  ## which is not a real implementation, refs #14314
-  result = {sfForward, sfImportc} * s.flags == {}
+proc hasCode(n: PNode): bool =
+  if n == nil: return false
+  case n.kind
+  of nkEmpty, nkCommentStmt: false
+  of nkStmtList:
+    for it in n:
+      if hasCode(it): return true
+    false
+  of nkCallKinds:
+    n.len == 0 or not isRunnableExamples(n[0])
+  else: true
+
+proc hasRealBody(s: PSym; body: PNode): bool =
+  ## also handles importc procs with doc comments / runnableExamples, which
+  ## require `=`, which is not a real implementation, refs #14314
+  result = sfForward notin s.flags and (sfImportc notin s.flags or hasCode(body))
 
 proc trackProc*(c: PContext; s: PSym, body: PNode) =
   let g = c.graph
@@ -1980,7 +1992,10 @@ proc trackProc*(c: PContext; s: PSym, body: PNode) =
   var effects = s.typ.n[0]
   if effects.kind != nkEffectList: return
   # effects already computed?
-  if not s.hasRealBody: return
+  if not s.hasRealBody(body):
+    if sfImportc in s.flags and raisesNothing(effects):
+      s.incl sfNeverRaises
+    return
   let emitWarnings = tfEffectSystemWorkaround in s.typ.flags
   if effects.len == effectListLen and not emitWarnings: return
 

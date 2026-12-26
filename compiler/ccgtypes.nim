@@ -323,7 +323,7 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   var isAllowedCall = true
   if isProc:
     rettype = rettype.returnType
-    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
+    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNoInline, ccNimCall}
   if rettype == nil or (isAllowedCall and
                     getSize(conf, rettype) > conf.target.floatSize*3):
     result = true
@@ -472,6 +472,10 @@ proc getTypeForward(m: BModule; typ: PType; sig: SigHash): Rope =
     if not isImportedType(concrete):
       addForwardStructFormat(m, structOrUnion(typ), result)
     else:
+      # an imported type cannot be forward declared: its header declares it,
+      # exactly as for the full description in `getTypeDescAux`
+      if concrete.sym != nil: useHeader(m, concrete.sym)
+      if typ != concrete and typ.sym != nil: useHeader(m, typ.sym)
       pushType(m, concrete)
     doAssert m.forwTypeCache[sig] == result
   else: internalError(m.config, "getTypeForward(" & $typ.kind & ')')

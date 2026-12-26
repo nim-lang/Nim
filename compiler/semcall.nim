@@ -709,9 +709,7 @@ proc bracketNotFoundError(c: PContext; n: PNode; flags: TExprFlags) =
     notFoundError(c, n, errors)
 
 proc instGenericConvertersArg*(c: PContext, a: PNode, x: TCandidate) =
-  var a = if a.kind == nkHiddenDeref: a[0] else: a
-  # converter result passed to an openArray (#2652)
-  if a.kind == nkHiddenStdConv and a[1].kind == nkHiddenCallConv: a = a[1]
+  let a = skipHiddenConvAndDeref(a)
   if a.kind == nkHiddenCallConv and a[0].kind == nkSym:
     let s = a[0].sym
     if s.isGenericRoutineStrict:

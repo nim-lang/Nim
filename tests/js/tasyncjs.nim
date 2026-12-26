@@ -92,6 +92,43 @@ proc main() {.async.} =
     doAssert reason != nil
     doAssert reason.name == "Error"
     doAssert "foobar: 7" in $reason.message
+
+  block: # bug #25716
+    proc assigned(): Future[int] {.async.} =
+      result = 123
+      return
+
+    proc find(n: int): Future[string] {.async.} =
+      result = "none"
+      if n < 0:
+        return
+      for i in 0..3:
+        try:
+          if i == n:
+            result = "found " & $i
+            return
+        finally:
+          witness.add $i
+      result = "end"
+
+    doAssert (await assigned()) == 123
+    doAssert (await find(-1)) == "none"
+    witness.setLen 0
+    doAssert (await find(1)) == "found 1"
+    doAssert witness == @["0", "1"]
+    doAssert (await find(9)) == "end"
+
+    var reached = false
+    proc noValue(stop: bool) {.async.} =
+      if stop:
+        return
+      reached = true
+
+    await noValue(true)
+    doAssert not reached
+    await noValue(false)
+    doAssert reached
+
   echo "done" # justified here to make sure we're running this, since it's inside `async`
 
 block asyncPragmaInType:

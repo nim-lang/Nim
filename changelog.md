@@ -3,6 +3,13 @@
 
 ## Changes affecting backward compatibility
 
+- `system.min` and `system.max` for floats now follow IEEE 754-2019
+  `minimum`/`maximum`: a NaN operand propagates (the result is NaN; previously
+  the other operand won) and the zero tie is signed (`min(0.0, -0.0)` is
+  `-0.0`, `max(0.0, -0.0)` is `+0.0`, both regardless of argument order;
+  previously the first operand was returned). Use `-d:nimLegacyMinNum` to
+  restore the old behaviour for one release cycle.
+
 - With the C and C++ backends, a conversion from a float type to a signed
   integer type is now range checked under `--rangeChecks:on`: a value whose
   truncation does not fit the target type, NaN and the infinities raise a
@@ -49,6 +56,10 @@ rounding guarantees (via the
 errors.
 
 - With `-d:nimPreviewAsmSemSymbol`, backticked symbols are type checked in the `asm/emit` statements.
+
+- `std/selectors`, which `std/asyncdispatch` imports on POSIX systems, is a
+  compile-time error with `--mm:refc --threads:on -d:threadsafe`. `asyncdispatch`
+  crashed at run time with these options.
 
 - The bare `except:` now panics on `Defect`. Use `except Exception:` or `except Defect:` to catch `Defect`. `--legacy:noPanicOnExcept` is provided for a transition period.
 
@@ -155,6 +166,9 @@ parameter and result types, not just their source-level shape. Use
 ## Standard library additions and changes
 
 [//]: # "Additions:"
+
+- `system` defines `/` for two `int64` operands, so `int64` division compiles
+  on the JS backend, where `int` is 32 bits.
 
 - `bitops.byteSwap` reverses the byte order of an integer; the signed overloads
   keep the bit pattern. It complements `bitops.reverseBits` and is what

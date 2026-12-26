@@ -1173,28 +1173,31 @@ proc semForVars(c: PContext, n: PNode; flags: TExprFlags): PNode =
       if n[i].kind == nkVarTuple:
         var mutable = false
         var isLent = false
-        case iter[i].kind
+        # do not modify the iterator's return type here, it is shared by all the
+        # loops that use the iterator (bug #25911):
+        var tup = iter[i]
+        case tup.kind
         of tyVar:
           mutable = true
-          iter[i] = iter[i].skipTypes({tyVar})
+          tup = tup.skipTypes({tyVar})
         of tyLent:
           isLent = true
-          iter[i] = iter[i].skipTypes({tyLent})
+          tup = tup.skipTypes({tyLent})
         else: discard
 
-        if n[i].len-1 != iter[i].len:
+        if n[i].len-1 != tup.len:
           localError(c.config, n[i].info, errWrongNumberOfVariables)
         for j in 0..<n[i].len-1:
           var v = symForVar(c, n[i][j])
           if getCurrOwner(c).kind == skModule: incl(v, sfGlobal)
           if mutable:
             v.typ = newTypeS(tyVar, c)
-            v.typ.add iter[i][j]
+            v.typ.add tup[j]
           elif isLent:
             v.typ = newTypeS(tyLent, c)
-            v.typ.add iter[i][j]
+            v.typ.add tup[j]
           else:
-            v.typ = iter[i][j]
+            v.typ = tup[j]
           n[i][j] = newSymNode(v)
           if not isDiscardUnderscore(v): addDecl(c, v)
           elif v.owner == nil: setOwner(v, getCurrOwner(c))
@@ -1982,7 +1985,7 @@ proc typeSectionRightSidePass(c: PContext, n: PNode) =
       obj.typ = objTy
       objTy.sym = obj
 
-proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
+proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool; isTuple: bool) =
   proc checkMeta(c: PContext; n: PNode; t: PType; hasError: var bool; parent: PType) =
     if t != nil and (t.isMetaType or t.kind == tyNone) and tfGenericTypeParam notin t.flags:
       if t.kind == tyBuiltInTypeClass and t.len == 1 and t.elementType.kind == tyProc:
@@ -1999,11 +2002,12 @@ proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
   if n.isNil: return
   case n.kind
   of nkRecList, nkRecCase:
-    for s in n: checkForMetaFields(c, s, hasError)
+    for s in n: checkForMetaFields(c, s, hasError, isTuple)
   of nkOfBranch, nkElse:
-    checkForMetaFields(c, n.lastSon, hasError)
+    checkForMetaFields(c, n.lastSon, hasError, isTuple)
   of nkSym:
     let t = n.sym.typ
+    if isTuple and t.kind in tyTypeClasses: return
     case t.kind
     of tySequence, tySet, tyArray, tyOpenArray, tyVar, tyLent, tyPtr, tyRef,
        tyProc, tyGenericInvocation, tyGenericInst, tyAlias, tySink, tyOwned:
@@ -2111,7 +2115,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
           # can enter at this point, see bug #13763
           let baseType = s.typ.safeSkipTypes(abstractPtrs)
           if baseType.kind in {tyObject, tyTuple} and not baseType.n.isNil:
-            checkForMetaFields(c, baseType.n, hasError)
+            checkForMetaFields(c, baseType.n, hasError, isTuple = x.kind == nkTupleTy)
 
         if s.typ.kind in {tySet, tyArray, tySequence, tyUncheckedArray} and s.typ.elementType.kind == tyNone:
           # magic generics are not filled but tyNone is added to its elements by default,
@@ -3183,6 +3187,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       incl(s, sfForward)
       incl(s, sfWasForwarded)
     elif sfBorrow in s.flags: semBorrow(c, n, s)
+    elif sfImportc in s.flags and raisesNothing(effectsOf(s.typ)):
+      incl(s, sfNeverRaises)
   sideEffectsCheck(c, s)
 
   if deferredScope != nil:
