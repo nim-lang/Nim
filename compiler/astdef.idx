@@ -1,0 +1,750 @@
+nimTitle	astdef	astdef.html	module astdef		0
+nim	nifcBackendActive	astdef.html#nifcBackendActive	var nifcBackendActive		20
+nim	ccNimCall	astdef.html#ccNimCall	TCallingConvention.ccNimCall		36
+nim	ccStdCall	astdef.html#ccStdCall	TCallingConvention.ccStdCall		36
+nim	ccCDecl	astdef.html#ccCDecl	TCallingConvention.ccCDecl		36
+nim	ccSafeCall	astdef.html#ccSafeCall	TCallingConvention.ccSafeCall		36
+nim	ccSysCall	astdef.html#ccSysCall	TCallingConvention.ccSysCall		36
+nim	ccInline	astdef.html#ccInline	TCallingConvention.ccInline		36
+nim	ccNoInline	astdef.html#ccNoInline	TCallingConvention.ccNoInline		36
+nim	ccFastCall	astdef.html#ccFastCall	TCallingConvention.ccFastCall		36
+nim	ccThisCall	astdef.html#ccThisCall	TCallingConvention.ccThisCall		36
+nim	ccClosure	astdef.html#ccClosure	TCallingConvention.ccClosure		36
+nim	ccNoConvention	astdef.html#ccNoConvention	TCallingConvention.ccNoConvention		36
+nim	ccMember	astdef.html#ccMember	TCallingConvention.ccMember		36
+nim	TCallingConvention	astdef.html#TCallingConvention	enum TCallingConvention		36
+nim	TNodeKinds	astdef.html#TNodeKinds	type TNodeKinds		50
+nim	sfUsed	astdef.html#sfUsed	TSymFlag.sfUsed		53
+nim	sfExported	astdef.html#sfExported	TSymFlag.sfExported		53
+nim	sfFromGeneric	astdef.html#sfFromGeneric	TSymFlag.sfFromGeneric		53
+nim	sfGlobal	astdef.html#sfGlobal	TSymFlag.sfGlobal		53
+nim	sfForward	astdef.html#sfForward	TSymFlag.sfForward		53
+nim	sfWasForwarded	astdef.html#sfWasForwarded	TSymFlag.sfWasForwarded		53
+nim	sfImportc	astdef.html#sfImportc	TSymFlag.sfImportc		53
+nim	sfExportc	astdef.html#sfExportc	TSymFlag.sfExportc		53
+nim	sfMangleCpp	astdef.html#sfMangleCpp	TSymFlag.sfMangleCpp		53
+nim	sfVolatile	astdef.html#sfVolatile	TSymFlag.sfVolatile		53
+nim	sfRegister	astdef.html#sfRegister	TSymFlag.sfRegister		53
+nim	sfPure	astdef.html#sfPure	TSymFlag.sfPure		53
+nim	sfNoSideEffect	astdef.html#sfNoSideEffect	TSymFlag.sfNoSideEffect		53
+nim	sfSideEffect	astdef.html#sfSideEffect	TSymFlag.sfSideEffect		53
+nim	sfMainModule	astdef.html#sfMainModule	TSymFlag.sfMainModule		53
+nim	sfSystemModule	astdef.html#sfSystemModule	TSymFlag.sfSystemModule		53
+nim	sfNoReturn	astdef.html#sfNoReturn	TSymFlag.sfNoReturn		53
+nim	sfAddrTaken	astdef.html#sfAddrTaken	TSymFlag.sfAddrTaken		53
+nim	sfCompilerProc	astdef.html#sfCompilerProc	TSymFlag.sfCompilerProc		53
+nim	sfEscapes	astdef.html#sfEscapes	TSymFlag.sfEscapes		53
+nim	sfDiscriminant	astdef.html#sfDiscriminant	TSymFlag.sfDiscriminant		53
+nim	sfRequiresInit	astdef.html#sfRequiresInit	TSymFlag.sfRequiresInit		53
+nim	sfDeprecated	astdef.html#sfDeprecated	TSymFlag.sfDeprecated		53
+nim	sfExplain	astdef.html#sfExplain	TSymFlag.sfExplain		53
+nim	sfError	astdef.html#sfError	TSymFlag.sfError		53
+nim	sfShadowed	astdef.html#sfShadowed	TSymFlag.sfShadowed		53
+nim	sfThread	astdef.html#sfThread	TSymFlag.sfThread		53
+nim	sfCppNonPod	astdef.html#sfCppNonPod	TSymFlag.sfCppNonPod		53
+nim	sfCompileTime	astdef.html#sfCompileTime	TSymFlag.sfCompileTime		53
+nim	sfConstructor	astdef.html#sfConstructor	TSymFlag.sfConstructor		53
+nim	sfDispatcher	astdef.html#sfDispatcher	TSymFlag.sfDispatcher		53
+nim	sfBorrow	astdef.html#sfBorrow	TSymFlag.sfBorrow		53
+nim	sfInfixCall	astdef.html#sfInfixCall	TSymFlag.sfInfixCall		53
+nim	sfNamedParamCall	astdef.html#sfNamedParamCall	TSymFlag.sfNamedParamCall		53
+nim	sfDiscardable	astdef.html#sfDiscardable	TSymFlag.sfDiscardable		53
+nim	sfOverridden	astdef.html#sfOverridden	TSymFlag.sfOverridden		53
+nim	sfCallsite	astdef.html#sfCallsite	TSymFlag.sfCallsite		53
+nim	sfGenSym	astdef.html#sfGenSym	TSymFlag.sfGenSym		53
+nim	sfNonReloadable	astdef.html#sfNonReloadable	TSymFlag.sfNonReloadable		53
+nim	sfGeneratedOp	astdef.html#sfGeneratedOp	TSymFlag.sfGeneratedOp		53
+nim	sfTemplateParam	astdef.html#sfTemplateParam	TSymFlag.sfTemplateParam		53
+nim	sfCursor	astdef.html#sfCursor	TSymFlag.sfCursor		53
+nim	sfInjectDestructors	astdef.html#sfInjectDestructors	TSymFlag.sfInjectDestructors		53
+nim	sfNeverRaises	astdef.html#sfNeverRaises	TSymFlag.sfNeverRaises		53
+nim	sfSystemRaisesDefect	astdef.html#sfSystemRaisesDefect	TSymFlag.sfSystemRaisesDefect		53
+nim	sfUsedInFinallyOrExcept	astdef.html#sfUsedInFinallyOrExcept	TSymFlag.sfUsedInFinallyOrExcept		53
+nim	sfSingleUsedTemp	astdef.html#sfSingleUsedTemp	TSymFlag.sfSingleUsedTemp		53
+nim	sfNoalias	astdef.html#sfNoalias	TSymFlag.sfNoalias		53
+nim	sfEffectsDelayed	astdef.html#sfEffectsDelayed	TSymFlag.sfEffectsDelayed		53
+nim	sfGeneratedType	astdef.html#sfGeneratedType	TSymFlag.sfGeneratedType		53
+nim	sfVirtual	astdef.html#sfVirtual	TSymFlag.sfVirtual		53
+nim	sfByCopy	astdef.html#sfByCopy	TSymFlag.sfByCopy		53
+nim	sfMember	astdef.html#sfMember	TSymFlag.sfMember		53
+nim	sfCodegenDecl	astdef.html#sfCodegenDecl	TSymFlag.sfCodegenDecl		53
+nim	sfWasGenSym	astdef.html#sfWasGenSym	TSymFlag.sfWasGenSym		53
+nim	sfForceLift	astdef.html#sfForceLift	TSymFlag.sfForceLift		53
+nim	sfDirty	astdef.html#sfDirty	TSymFlag.sfDirty		53
+nim	sfCustomPragma	astdef.html#sfCustomPragma	TSymFlag.sfCustomPragma		53
+nim	sfBase	astdef.html#sfBase	TSymFlag.sfBase		53
+nim	sfGoto	astdef.html#sfGoto	TSymFlag.sfGoto		53
+nim	sfAnon	astdef.html#sfAnon	TSymFlag.sfAnon		53
+nim	sfAllUntyped	astdef.html#sfAllUntyped	TSymFlag.sfAllUntyped		53
+nim	sfTemplateRedefinition	astdef.html#sfTemplateRedefinition	TSymFlag.sfTemplateRedefinition		53
+nim	TSymFlag	astdef.html#TSymFlag	enum TSymFlag		53
+nim	TSymFlags	astdef.html#TSymFlags	type TSymFlags		152
+nim	sfNoInit	astdef.html#sfNoInit	const sfNoInit		155
+nim	sfCapturedLocal	astdef.html#sfCapturedLocal	const sfCapturedLocal		156
+nim	sfNoForward	astdef.html#sfNoForward	const sfNoForward		161
+nim	sfReorder	astdef.html#sfReorder	const sfReorder		163
+nim	sfCompileToCpp	astdef.html#sfCompileToCpp	const sfCompileToCpp		166
+nim	sfCompileToObjc	astdef.html#sfCompileToObjc	const sfCompileToObjc		167
+nim	sfExperimental	astdef.html#sfExperimental	const sfExperimental		168
+nim	sfWrittenTo	astdef.html#sfWrittenTo	const sfWrittenTo		169
+nim	sfCppMember	astdef.html#sfCppMember	const sfCppMember		171
+nim	nkWhen	astdef.html#nkWhen	const nkWhen		175
+nim	nkWhenExpr	astdef.html#nkWhenExpr	const nkWhenExpr		176
+nim	nkEffectList	astdef.html#nkEffectList	const nkEffectList		177
+nim	exceptionEffects	astdef.html#exceptionEffects	const exceptionEffects		179
+nim	requiresEffects	astdef.html#requiresEffects	const requiresEffects		180
+nim	ensuresEffects	astdef.html#ensuresEffects	const ensuresEffects		181
+nim	tagEffects	astdef.html#tagEffects	const tagEffects		182
+nim	pragmasEffects	astdef.html#pragmasEffects	const pragmasEffects		183
+nim	forbiddenEffects	astdef.html#forbiddenEffects	const forbiddenEffects		184
+nim	effectListLen	astdef.html#effectListLen	const effectListLen		185
+nim	nkLastBlockStmts	astdef.html#nkLastBlockStmts	const nkLastBlockStmts		186
+nim	tyNone	astdef.html#tyNone	TTypeKind.tyNone		190
+nim	tyBool	astdef.html#tyBool	TTypeKind.tyBool		190
+nim	tyChar	astdef.html#tyChar	TTypeKind.tyChar		190
+nim	tyEmpty	astdef.html#tyEmpty	TTypeKind.tyEmpty		190
+nim	tyAlias	astdef.html#tyAlias	TTypeKind.tyAlias		190
+nim	tyNil	astdef.html#tyNil	TTypeKind.tyNil		190
+nim	tyUntyped	astdef.html#tyUntyped	TTypeKind.tyUntyped		190
+nim	tyTyped	astdef.html#tyTyped	TTypeKind.tyTyped		190
+nim	tyTypeDesc	astdef.html#tyTypeDesc	TTypeKind.tyTypeDesc		190
+nim	tyGenericInvocation	astdef.html#tyGenericInvocation	TTypeKind.tyGenericInvocation		190
+nim	tyGenericBody	astdef.html#tyGenericBody	TTypeKind.tyGenericBody		190
+nim	tyGenericInst	astdef.html#tyGenericInst	TTypeKind.tyGenericInst		190
+nim	tyGenericParam	astdef.html#tyGenericParam	TTypeKind.tyGenericParam		190
+nim	tyDistinct	astdef.html#tyDistinct	TTypeKind.tyDistinct		190
+nim	tyEnum	astdef.html#tyEnum	TTypeKind.tyEnum		190
+nim	tyOrdinal	astdef.html#tyOrdinal	TTypeKind.tyOrdinal		190
+nim	tyArray	astdef.html#tyArray	TTypeKind.tyArray		190
+nim	tyObject	astdef.html#tyObject	TTypeKind.tyObject		190
+nim	tyTuple	astdef.html#tyTuple	TTypeKind.tyTuple		190
+nim	tySet	astdef.html#tySet	TTypeKind.tySet		190
+nim	tyRange	astdef.html#tyRange	TTypeKind.tyRange		190
+nim	tyPtr	astdef.html#tyPtr	TTypeKind.tyPtr		190
+nim	tyRef	astdef.html#tyRef	TTypeKind.tyRef		190
+nim	tyVar	astdef.html#tyVar	TTypeKind.tyVar		190
+nim	tySequence	astdef.html#tySequence	TTypeKind.tySequence		190
+nim	tyProc	astdef.html#tyProc	TTypeKind.tyProc		190
+nim	tyPointer	astdef.html#tyPointer	TTypeKind.tyPointer		190
+nim	tyOpenArray	astdef.html#tyOpenArray	TTypeKind.tyOpenArray		190
+nim	tyString	astdef.html#tyString	TTypeKind.tyString		190
+nim	tyCstring	astdef.html#tyCstring	TTypeKind.tyCstring		190
+nim	tyForward	astdef.html#tyForward	TTypeKind.tyForward		190
+nim	tyInt	astdef.html#tyInt	TTypeKind.tyInt		190
+nim	tyInt8	astdef.html#tyInt8	TTypeKind.tyInt8		190
+nim	tyInt16	astdef.html#tyInt16	TTypeKind.tyInt16		190
+nim	tyInt32	astdef.html#tyInt32	TTypeKind.tyInt32		190
+nim	tyInt64	astdef.html#tyInt64	TTypeKind.tyInt64		190
+nim	tyFloat	astdef.html#tyFloat	TTypeKind.tyFloat		190
+nim	tyFloat32	astdef.html#tyFloat32	TTypeKind.tyFloat32		190
+nim	tyFloat64	astdef.html#tyFloat64	TTypeKind.tyFloat64		190
+nim	tyFloat128	astdef.html#tyFloat128	TTypeKind.tyFloat128		190
+nim	tyUInt	astdef.html#tyUInt	TTypeKind.tyUInt		190
+nim	tyUInt8	astdef.html#tyUInt8	TTypeKind.tyUInt8		190
+nim	tyUInt16	astdef.html#tyUInt16	TTypeKind.tyUInt16		190
+nim	tyUInt32	astdef.html#tyUInt32	TTypeKind.tyUInt32		190
+nim	tyUInt64	astdef.html#tyUInt64	TTypeKind.tyUInt64		190
+nim	tyOwned	astdef.html#tyOwned	TTypeKind.tyOwned		190
+nim	tySink	astdef.html#tySink	TTypeKind.tySink		190
+nim	tyLent	astdef.html#tyLent	TTypeKind.tyLent		190
+nim	tyVarargs	astdef.html#tyVarargs	TTypeKind.tyVarargs		190
+nim	tyUncheckedArray	astdef.html#tyUncheckedArray	TTypeKind.tyUncheckedArray		190
+nim	tyError	astdef.html#tyError	TTypeKind.tyError		190
+nim	tyBuiltInTypeClass	astdef.html#tyBuiltInTypeClass	TTypeKind.tyBuiltInTypeClass		190
+nim	tyUserTypeClass	astdef.html#tyUserTypeClass	TTypeKind.tyUserTypeClass		190
+nim	tyUserTypeClassInst	astdef.html#tyUserTypeClassInst	TTypeKind.tyUserTypeClassInst		190
+nim	tyCompositeTypeClass	astdef.html#tyCompositeTypeClass	TTypeKind.tyCompositeTypeClass		190
+nim	tyInferred	astdef.html#tyInferred	TTypeKind.tyInferred		190
+nim	tyAnd	astdef.html#tyAnd	TTypeKind.tyAnd		190
+nim	tyOr	astdef.html#tyOr	TTypeKind.tyOr		190
+nim	tyNot	astdef.html#tyNot	TTypeKind.tyNot		190
+nim	tyAnything	astdef.html#tyAnything	TTypeKind.tyAnything		190
+nim	tyStatic	astdef.html#tyStatic	TTypeKind.tyStatic		190
+nim	tyFromExpr	astdef.html#tyFromExpr	TTypeKind.tyFromExpr		190
+nim	tyConcept	astdef.html#tyConcept	TTypeKind.tyConcept		190
+nim	tyVoid	astdef.html#tyVoid	TTypeKind.tyVoid		190
+nim	tyIterable	astdef.html#tyIterable	TTypeKind.tyIterable		190
+nim	TTypeKind	astdef.html#TTypeKind	enum TTypeKind		190
+nim	tyPureObject	astdef.html#tyPureObject	const tyPureObject		295
+nim	GcTypeKinds	astdef.html#GcTypeKinds	const GcTypeKinds		296
+nim	tyTypeClasses	astdef.html#tyTypeClasses	const tyTypeClasses		298
+nim	tyMetaTypes	astdef.html#tyMetaTypes	const tyMetaTypes		302
+nim	tyUserTypeClasses	astdef.html#tyUserTypeClasses	const tyUserTypeClasses		303
+nim	abstractVarRange	astdef.html#abstractVarRange	const abstractVarRange		305
+nim	abstractInst	astdef.html#abstractInst	const abstractInst		307
+nim	TTypeKinds	astdef.html#TTypeKinds	type TTypeKinds		311
+nim	nfNone	astdef.html#nfNone	TNodeFlag.nfNone		313
+nim	nfBase2	astdef.html#nfBase2	TNodeFlag.nfBase2		313
+nim	nfBase8	astdef.html#nfBase8	TNodeFlag.nfBase8		313
+nim	nfBase16	astdef.html#nfBase16	TNodeFlag.nfBase16		313
+nim	nfAllConst	astdef.html#nfAllConst	TNodeFlag.nfAllConst		313
+nim	nfTransf	astdef.html#nfTransf	TNodeFlag.nfTransf		313
+nim	nfNoRewrite	astdef.html#nfNoRewrite	TNodeFlag.nfNoRewrite		313
+nim	nfSem	astdef.html#nfSem	TNodeFlag.nfSem		313
+nim	nfLL	astdef.html#nfLL	TNodeFlag.nfLL		313
+nim	nfDotField	astdef.html#nfDotField	TNodeFlag.nfDotField		313
+nim	nfDotSetter	astdef.html#nfDotSetter	TNodeFlag.nfDotSetter		313
+nim	nfExplicitCall	astdef.html#nfExplicitCall	TNodeFlag.nfExplicitCall		313
+nim	nfExprCall	astdef.html#nfExprCall	TNodeFlag.nfExprCall		313
+nim	nfIsRef	astdef.html#nfIsRef	TNodeFlag.nfIsRef		313
+nim	nfIsPtr	astdef.html#nfIsPtr	TNodeFlag.nfIsPtr		313
+nim	nfPreventCg	astdef.html#nfPreventCg	TNodeFlag.nfPreventCg		313
+nim	nfBlockArg	astdef.html#nfBlockArg	TNodeFlag.nfBlockArg		313
+nim	nfFromTemplate	astdef.html#nfFromTemplate	TNodeFlag.nfFromTemplate		313
+nim	nfDefaultParam	astdef.html#nfDefaultParam	TNodeFlag.nfDefaultParam		313
+nim	nfDefaultRefsParam	astdef.html#nfDefaultRefsParam	TNodeFlag.nfDefaultRefsParam		313
+nim	nfExecuteOnReload	astdef.html#nfExecuteOnReload	TNodeFlag.nfExecuteOnReload		313
+nim	nfLastRead	astdef.html#nfLastRead	TNodeFlag.nfLastRead		313
+nim	nfFirstWrite	astdef.html#nfFirstWrite	TNodeFlag.nfFirstWrite		313
+nim	nfHasComment	astdef.html#nfHasComment	TNodeFlag.nfHasComment		313
+nim	nfSkipFieldChecking	astdef.html#nfSkipFieldChecking	TNodeFlag.nfSkipFieldChecking		313
+nim	nfDisabledOpenSym	astdef.html#nfDisabledOpenSym	TNodeFlag.nfDisabledOpenSym		313
+nim	nfLazyType	astdef.html#nfLazyType	TNodeFlag.nfLazyType		313
+nim	nfLazyBody	astdef.html#nfLazyBody	TNodeFlag.nfLazyBody		313
+nim	nfBroadcast	astdef.html#nfBroadcast	TNodeFlag.nfBroadcast		313
+nim	nfFreshDeref	astdef.html#nfFreshDeref	TNodeFlag.nfFreshDeref		313
+nim	TNodeFlag	astdef.html#TNodeFlag	enum TNodeFlag		313
+nim	TNodeFlags	astdef.html#TNodeFlags	type TNodeFlags		357
+nim	tfVarargs	astdef.html#tfVarargs	TTypeFlag.tfVarargs		358
+nim	tfNoSideEffect	astdef.html#tfNoSideEffect	TTypeFlag.tfNoSideEffect		358
+nim	tfFinal	astdef.html#tfFinal	TTypeFlag.tfFinal		358
+nim	tfInheritable	astdef.html#tfInheritable	TTypeFlag.tfInheritable		358
+nim	tfHasOwned	astdef.html#tfHasOwned	TTypeFlag.tfHasOwned		358
+nim	tfEnumHasHoles	astdef.html#tfEnumHasHoles	TTypeFlag.tfEnumHasHoles		358
+nim	tfShallow	astdef.html#tfShallow	TTypeFlag.tfShallow		358
+nim	tfThread	astdef.html#tfThread	TTypeFlag.tfThread		358
+nim	tfFromGeneric	astdef.html#tfFromGeneric	TTypeFlag.tfFromGeneric		358
+nim	tfUnresolved	astdef.html#tfUnresolved	TTypeFlag.tfUnresolved		358
+nim	tfResolved	astdef.html#tfResolved	TTypeFlag.tfResolved		358
+nim	tfRetType	astdef.html#tfRetType	TTypeFlag.tfRetType		358
+nim	tfCapturesEnv	astdef.html#tfCapturesEnv	TTypeFlag.tfCapturesEnv		358
+nim	tfByCopy	astdef.html#tfByCopy	TTypeFlag.tfByCopy		358
+nim	tfByRef	astdef.html#tfByRef	TTypeFlag.tfByRef		358
+nim	tfIterator	astdef.html#tfIterator	TTypeFlag.tfIterator		358
+nim	tfPartial	astdef.html#tfPartial	TTypeFlag.tfPartial		358
+nim	tfNotNil	astdef.html#tfNotNil	TTypeFlag.tfNotNil		358
+nim	tfRequiresInit	astdef.html#tfRequiresInit	TTypeFlag.tfRequiresInit		358
+nim	tfNeedsFullInit	astdef.html#tfNeedsFullInit	TTypeFlag.tfNeedsFullInit		358
+nim	tfVarIsPtr	astdef.html#tfVarIsPtr	TTypeFlag.tfVarIsPtr		358
+nim	tfHasMeta	astdef.html#tfHasMeta	TTypeFlag.tfHasMeta		358
+nim	tfHasGCedMem	astdef.html#tfHasGCedMem	TTypeFlag.tfHasGCedMem		358
+nim	tfPacked	astdef.html#tfPacked	TTypeFlag.tfPacked		358
+nim	tfHasStatic	astdef.html#tfHasStatic	TTypeFlag.tfHasStatic		358
+nim	tfGenericTypeParam	astdef.html#tfGenericTypeParam	TTypeFlag.tfGenericTypeParam		358
+nim	tfImplicitTypeParam	astdef.html#tfImplicitTypeParam	TTypeFlag.tfImplicitTypeParam		358
+nim	tfInferrableStatic	astdef.html#tfInferrableStatic	TTypeFlag.tfInferrableStatic		358
+nim	tfConceptMatchedTypeSym	astdef.html#tfConceptMatchedTypeSym	TTypeFlag.tfConceptMatchedTypeSym		358
+nim	tfExplicit	astdef.html#tfExplicit	TTypeFlag.tfExplicit		358
+nim	tfWildcard	astdef.html#tfWildcard	TTypeFlag.tfWildcard		358
+nim	tfHasAsgn	astdef.html#tfHasAsgn	TTypeFlag.tfHasAsgn		358
+nim	tfBorrowDot	astdef.html#tfBorrowDot	TTypeFlag.tfBorrowDot		358
+nim	tfTriggersCompileTime	astdef.html#tfTriggersCompileTime	TTypeFlag.tfTriggersCompileTime		358
+nim	tfRefsAnonObj	astdef.html#tfRefsAnonObj	TTypeFlag.tfRefsAnonObj		358
+nim	tfCovariant	astdef.html#tfCovariant	TTypeFlag.tfCovariant		358
+nim	tfWeakCovariant	astdef.html#tfWeakCovariant	TTypeFlag.tfWeakCovariant		358
+nim	tfContravariant	astdef.html#tfContravariant	TTypeFlag.tfContravariant		358
+nim	tfCheckedForDestructor	astdef.html#tfCheckedForDestructor	TTypeFlag.tfCheckedForDestructor		358
+nim	tfAcyclic	astdef.html#tfAcyclic	TTypeFlag.tfAcyclic		358
+nim	tfIncompleteStruct	astdef.html#tfIncompleteStruct	TTypeFlag.tfIncompleteStruct		358
+nim	tfCompleteStruct	astdef.html#tfCompleteStruct	TTypeFlag.tfCompleteStruct		358
+nim	tfExplicitCallConv	astdef.html#tfExplicitCallConv	TTypeFlag.tfExplicitCallConv		358
+nim	tfIsConstructor	astdef.html#tfIsConstructor	TTypeFlag.tfIsConstructor		358
+nim	tfEffectSystemWorkaround	astdef.html#tfEffectSystemWorkaround	TTypeFlag.tfEffectSystemWorkaround		358
+nim	tfIsOutParam	astdef.html#tfIsOutParam	TTypeFlag.tfIsOutParam		358
+nim	tfSendable	astdef.html#tfSendable	TTypeFlag.tfSendable		358
+nim	tfImplicitStatic	astdef.html#tfImplicitStatic	TTypeFlag.tfImplicitStatic		358
+nim	tfSumType	astdef.html#tfSumType	TTypeFlag.tfSumType		358
+nim	TTypeFlag	astdef.html#TTypeFlag	enum TTypeFlag		358
+nim	TTypeFlags	astdef.html#TTypeFlags	type TTypeFlags		433
+nim	skUnknown	astdef.html#skUnknown	TSymKind.skUnknown		435
+nim	skConditional	astdef.html#skConditional	TSymKind.skConditional		435
+nim	skDynLib	astdef.html#skDynLib	TSymKind.skDynLib		435
+nim	skParam	astdef.html#skParam	TSymKind.skParam		435
+nim	skGenericParam	astdef.html#skGenericParam	TSymKind.skGenericParam		435
+nim	skTemp	astdef.html#skTemp	TSymKind.skTemp		435
+nim	skModule	astdef.html#skModule	TSymKind.skModule		435
+nim	skType	astdef.html#skType	TSymKind.skType		435
+nim	skVar	astdef.html#skVar	TSymKind.skVar		435
+nim	skLet	astdef.html#skLet	TSymKind.skLet		435
+nim	skConst	astdef.html#skConst	TSymKind.skConst		435
+nim	skResult	astdef.html#skResult	TSymKind.skResult		435
+nim	skProc	astdef.html#skProc	TSymKind.skProc		435
+nim	skFunc	astdef.html#skFunc	TSymKind.skFunc		435
+nim	skMethod	astdef.html#skMethod	TSymKind.skMethod		435
+nim	skIterator	astdef.html#skIterator	TSymKind.skIterator		435
+nim	skConverter	astdef.html#skConverter	TSymKind.skConverter		435
+nim	skMacro	astdef.html#skMacro	TSymKind.skMacro		435
+nim	skTemplate	astdef.html#skTemplate	TSymKind.skTemplate		435
+nim	skField	astdef.html#skField	TSymKind.skField		435
+nim	skEnumField	astdef.html#skEnumField	TSymKind.skEnumField		435
+nim	skForVar	astdef.html#skForVar	TSymKind.skForVar		435
+nim	skLabel	astdef.html#skLabel	TSymKind.skLabel		435
+nim	skStub	astdef.html#skStub	TSymKind.skStub		435
+nim	skPackage	astdef.html#skPackage	TSymKind.skPackage		435
+nim	TSymKind	astdef.html#TSymKind	enum TSymKind		435
+nim	TSymKinds	astdef.html#TSymKinds	type TSymKinds		467
+nim	routineKinds	astdef.html#routineKinds	const routineKinds		470
+nim	ExportableSymKinds	astdef.html#ExportableSymKinds	const ExportableSymKinds		472
+nim	tfUnion	astdef.html#tfUnion	const tfUnion		474
+nim	tfGcSafe	astdef.html#tfGcSafe	const tfGcSafe		475
+nim	tfObjHasKids	astdef.html#tfObjHasKids	const tfObjHasKids		476
+nim	tfReturnsNew	astdef.html#tfReturnsNew	const tfReturnsNew		477
+nim	tfNonConstExpr	astdef.html#tfNonConstExpr	const tfNonConstExpr		478
+nim	tfGenericHasDestructor	astdef.html#tfGenericHasDestructor	const tfGenericHasDestructor		480
+nim	skError	astdef.html#skError	const skError		482
+nim	derivedTypeFlags	astdef.html#derivedTypeFlags	const derivedTypeFlags		485
+nim	eqTypeFlags	astdef.html#eqTypeFlags	var eqTypeFlags		505
+nim	mNone	astdef.html#mNone	TMagic.mNone		511
+nim	mDefined	astdef.html#mDefined	TMagic.mDefined		511
+nim	mDeclared	astdef.html#mDeclared	TMagic.mDeclared		511
+nim	mDeclaredInScope	astdef.html#mDeclaredInScope	TMagic.mDeclaredInScope		511
+nim	mCompiles	astdef.html#mCompiles	TMagic.mCompiles		511
+nim	mArrGet	astdef.html#mArrGet	TMagic.mArrGet		511
+nim	mArrPut	astdef.html#mArrPut	TMagic.mArrPut		511
+nim	mAsgn	astdef.html#mAsgn	TMagic.mAsgn		511
+nim	mLow	astdef.html#mLow	TMagic.mLow		511
+nim	mHigh	astdef.html#mHigh	TMagic.mHigh		511
+nim	mSizeOf	astdef.html#mSizeOf	TMagic.mSizeOf		511
+nim	mAlignOf	astdef.html#mAlignOf	TMagic.mAlignOf		511
+nim	mOffsetOf	astdef.html#mOffsetOf	TMagic.mOffsetOf		511
+nim	mTypeTrait	astdef.html#mTypeTrait	TMagic.mTypeTrait		511
+nim	mIs	astdef.html#mIs	TMagic.mIs		511
+nim	mOf	astdef.html#mOf	TMagic.mOf		511
+nim	mAddr	astdef.html#mAddr	TMagic.mAddr		511
+nim	mType	astdef.html#mType	TMagic.mType		511
+nim	mTypeOf	astdef.html#mTypeOf	TMagic.mTypeOf		511
+nim	mPlugin	astdef.html#mPlugin	TMagic.mPlugin		511
+nim	mEcho	astdef.html#mEcho	TMagic.mEcho		511
+nim	mShallowCopy	astdef.html#mShallowCopy	TMagic.mShallowCopy		511
+nim	mSlurp	astdef.html#mSlurp	TMagic.mSlurp		511
+nim	mStaticExec	astdef.html#mStaticExec	TMagic.mStaticExec		511
+nim	mStatic	astdef.html#mStatic	TMagic.mStatic		511
+nim	mParseExprToAst	astdef.html#mParseExprToAst	TMagic.mParseExprToAst		511
+nim	mParseStmtToAst	astdef.html#mParseStmtToAst	TMagic.mParseStmtToAst		511
+nim	mExpandToAst	astdef.html#mExpandToAst	TMagic.mExpandToAst		511
+nim	mQuoteAst	astdef.html#mQuoteAst	TMagic.mQuoteAst		511
+nim	mInc	astdef.html#mInc	TMagic.mInc		511
+nim	mDec	astdef.html#mDec	TMagic.mDec		511
+nim	mOrd	astdef.html#mOrd	TMagic.mOrd		511
+nim	mNew	astdef.html#mNew	TMagic.mNew		511
+nim	mNewFinalize	astdef.html#mNewFinalize	TMagic.mNewFinalize		511
+nim	mNewSeq	astdef.html#mNewSeq	TMagic.mNewSeq		511
+nim	mNewSeqOfCap	astdef.html#mNewSeqOfCap	TMagic.mNewSeqOfCap		511
+nim	mLengthOpenArray	astdef.html#mLengthOpenArray	TMagic.mLengthOpenArray		511
+nim	mLengthStr	astdef.html#mLengthStr	TMagic.mLengthStr		511
+nim	mLengthArray	astdef.html#mLengthArray	TMagic.mLengthArray		511
+nim	mLengthSeq	astdef.html#mLengthSeq	TMagic.mLengthSeq		511
+nim	mIncl	astdef.html#mIncl	TMagic.mIncl		511
+nim	mExcl	astdef.html#mExcl	TMagic.mExcl		511
+nim	mCard	astdef.html#mCard	TMagic.mCard		511
+nim	mChr	astdef.html#mChr	TMagic.mChr		511
+nim	mGCref	astdef.html#mGCref	TMagic.mGCref		511
+nim	mGCunref	astdef.html#mGCunref	TMagic.mGCunref		511
+nim	mAddI	astdef.html#mAddI	TMagic.mAddI		511
+nim	mSubI	astdef.html#mSubI	TMagic.mSubI		511
+nim	mMulI	astdef.html#mMulI	TMagic.mMulI		511
+nim	mDivI	astdef.html#mDivI	TMagic.mDivI		511
+nim	mModI	astdef.html#mModI	TMagic.mModI		511
+nim	mSucc	astdef.html#mSucc	TMagic.mSucc		511
+nim	mPred	astdef.html#mPred	TMagic.mPred		511
+nim	mAddF64	astdef.html#mAddF64	TMagic.mAddF64		511
+nim	mSubF64	astdef.html#mSubF64	TMagic.mSubF64		511
+nim	mMulF64	astdef.html#mMulF64	TMagic.mMulF64		511
+nim	mDivF64	astdef.html#mDivF64	TMagic.mDivF64		511
+nim	mShrI	astdef.html#mShrI	TMagic.mShrI		511
+nim	mShlI	astdef.html#mShlI	TMagic.mShlI		511
+nim	mAshrI	astdef.html#mAshrI	TMagic.mAshrI		511
+nim	mBitandI	astdef.html#mBitandI	TMagic.mBitandI		511
+nim	mBitorI	astdef.html#mBitorI	TMagic.mBitorI		511
+nim	mBitxorI	astdef.html#mBitxorI	TMagic.mBitxorI		511
+nim	mMinI	astdef.html#mMinI	TMagic.mMinI		511
+nim	mMaxI	astdef.html#mMaxI	TMagic.mMaxI		511
+nim	mAddU	astdef.html#mAddU	TMagic.mAddU		511
+nim	mSubU	astdef.html#mSubU	TMagic.mSubU		511
+nim	mMulU	astdef.html#mMulU	TMagic.mMulU		511
+nim	mDivU	astdef.html#mDivU	TMagic.mDivU		511
+nim	mModU	astdef.html#mModU	TMagic.mModU		511
+nim	mEqI	astdef.html#mEqI	TMagic.mEqI		511
+nim	mLeI	astdef.html#mLeI	TMagic.mLeI		511
+nim	mLtI	astdef.html#mLtI	TMagic.mLtI		511
+nim	mEqF64	astdef.html#mEqF64	TMagic.mEqF64		511
+nim	mLeF64	astdef.html#mLeF64	TMagic.mLeF64		511
+nim	mLtF64	astdef.html#mLtF64	TMagic.mLtF64		511
+nim	mLeU	astdef.html#mLeU	TMagic.mLeU		511
+nim	mLtU	astdef.html#mLtU	TMagic.mLtU		511
+nim	mEqEnum	astdef.html#mEqEnum	TMagic.mEqEnum		511
+nim	mLeEnum	astdef.html#mLeEnum	TMagic.mLeEnum		511
+nim	mLtEnum	astdef.html#mLtEnum	TMagic.mLtEnum		511
+nim	mEqCh	astdef.html#mEqCh	TMagic.mEqCh		511
+nim	mLeCh	astdef.html#mLeCh	TMagic.mLeCh		511
+nim	mLtCh	astdef.html#mLtCh	TMagic.mLtCh		511
+nim	mEqB	astdef.html#mEqB	TMagic.mEqB		511
+nim	mLeB	astdef.html#mLeB	TMagic.mLeB		511
+nim	mLtB	astdef.html#mLtB	TMagic.mLtB		511
+nim	mEqRef	astdef.html#mEqRef	TMagic.mEqRef		511
+nim	mLePtr	astdef.html#mLePtr	TMagic.mLePtr		511
+nim	mLtPtr	astdef.html#mLtPtr	TMagic.mLtPtr		511
+nim	mXor	astdef.html#mXor	TMagic.mXor		511
+nim	mEqCString	astdef.html#mEqCString	TMagic.mEqCString		511
+nim	mEqProc	astdef.html#mEqProc	TMagic.mEqProc		511
+nim	mUnaryMinusI	astdef.html#mUnaryMinusI	TMagic.mUnaryMinusI		511
+nim	mUnaryMinusI64	astdef.html#mUnaryMinusI64	TMagic.mUnaryMinusI64		511
+nim	mAbsI	astdef.html#mAbsI	TMagic.mAbsI		511
+nim	mNot	astdef.html#mNot	TMagic.mNot		511
+nim	mUnaryPlusI	astdef.html#mUnaryPlusI	TMagic.mUnaryPlusI		511
+nim	mBitnotI	astdef.html#mBitnotI	TMagic.mBitnotI		511
+nim	mUnaryPlusF64	astdef.html#mUnaryPlusF64	TMagic.mUnaryPlusF64		511
+nim	mUnaryMinusF64	astdef.html#mUnaryMinusF64	TMagic.mUnaryMinusF64		511
+nim	mCharToStr	astdef.html#mCharToStr	TMagic.mCharToStr		511
+nim	mBoolToStr	astdef.html#mBoolToStr	TMagic.mBoolToStr		511
+nim	mCStrToStr	astdef.html#mCStrToStr	TMagic.mCStrToStr		511
+nim	mStrToStr	astdef.html#mStrToStr	TMagic.mStrToStr		511
+nim	mEnumToStr	astdef.html#mEnumToStr	TMagic.mEnumToStr		511
+nim	mAnd	astdef.html#mAnd	TMagic.mAnd		511
+nim	mOr	astdef.html#mOr	TMagic.mOr		511
+nim	mImplies	astdef.html#mImplies	TMagic.mImplies		511
+nim	mIff	astdef.html#mIff	TMagic.mIff		511
+nim	mExists	astdef.html#mExists	TMagic.mExists		511
+nim	mForall	astdef.html#mForall	TMagic.mForall		511
+nim	mOld	astdef.html#mOld	TMagic.mOld		511
+nim	mEqStr	astdef.html#mEqStr	TMagic.mEqStr		511
+nim	mLeStr	astdef.html#mLeStr	TMagic.mLeStr		511
+nim	mLtStr	astdef.html#mLtStr	TMagic.mLtStr		511
+nim	mEqSet	astdef.html#mEqSet	TMagic.mEqSet		511
+nim	mLeSet	astdef.html#mLeSet	TMagic.mLeSet		511
+nim	mLtSet	astdef.html#mLtSet	TMagic.mLtSet		511
+nim	mMulSet	astdef.html#mMulSet	TMagic.mMulSet		511
+nim	mPlusSet	astdef.html#mPlusSet	TMagic.mPlusSet		511
+nim	mMinusSet	astdef.html#mMinusSet	TMagic.mMinusSet		511
+nim	mXorSet	astdef.html#mXorSet	TMagic.mXorSet		511
+nim	mConStrStr	astdef.html#mConStrStr	TMagic.mConStrStr		511
+nim	mSlice	astdef.html#mSlice	TMagic.mSlice		511
+nim	mDotDot	astdef.html#mDotDot	TMagic.mDotDot		511
+nim	mFields	astdef.html#mFields	TMagic.mFields		511
+nim	mFieldPairs	astdef.html#mFieldPairs	TMagic.mFieldPairs		511
+nim	mOmpParFor	astdef.html#mOmpParFor	TMagic.mOmpParFor		511
+nim	mAppendStrCh	astdef.html#mAppendStrCh	TMagic.mAppendStrCh		511
+nim	mAppendStrStr	astdef.html#mAppendStrStr	TMagic.mAppendStrStr		511
+nim	mAppendSeqElem	astdef.html#mAppendSeqElem	TMagic.mAppendSeqElem		511
+nim	mInSet	astdef.html#mInSet	TMagic.mInSet		511
+nim	mRepr	astdef.html#mRepr	TMagic.mRepr		511
+nim	mExit	astdef.html#mExit	TMagic.mExit		511
+nim	mSetLengthStr	astdef.html#mSetLengthStr	TMagic.mSetLengthStr		511
+nim	mSetLengthSeq	astdef.html#mSetLengthSeq	TMagic.mSetLengthSeq		511
+nim	mSetLengthSeqUninit	astdef.html#mSetLengthSeqUninit	TMagic.mSetLengthSeqUninit		511
+nim	mIsPartOf	astdef.html#mIsPartOf	TMagic.mIsPartOf		511
+nim	mAstToStr	astdef.html#mAstToStr	TMagic.mAstToStr		511
+nim	mParallel	astdef.html#mParallel	TMagic.mParallel		511
+nim	mSwap	astdef.html#mSwap	TMagic.mSwap		511
+nim	mIsNil	astdef.html#mIsNil	TMagic.mIsNil		511
+nim	mArrToSeq	astdef.html#mArrToSeq	TMagic.mArrToSeq		511
+nim	mOpenArrayToSeq	astdef.html#mOpenArrayToSeq	TMagic.mOpenArrayToSeq		511
+nim	mNewString	astdef.html#mNewString	TMagic.mNewString		511
+nim	mNewStringOfCap	astdef.html#mNewStringOfCap	TMagic.mNewStringOfCap		511
+nim	mParseBiggestFloat	astdef.html#mParseBiggestFloat	TMagic.mParseBiggestFloat		511
+nim	mMove	astdef.html#mMove	TMagic.mMove		511
+nim	mEnsureMove	astdef.html#mEnsureMove	TMagic.mEnsureMove		511
+nim	mWasMoved	astdef.html#mWasMoved	TMagic.mWasMoved		511
+nim	mDup	astdef.html#mDup	TMagic.mDup		511
+nim	mDestroy	astdef.html#mDestroy	TMagic.mDestroy		511
+nim	mTrace	astdef.html#mTrace	TMagic.mTrace		511
+nim	mDefault	astdef.html#mDefault	TMagic.mDefault		511
+nim	mUnown	astdef.html#mUnown	TMagic.mUnown		511
+nim	mFinished	astdef.html#mFinished	TMagic.mFinished		511
+nim	mIsolate	astdef.html#mIsolate	TMagic.mIsolate		511
+nim	mAccessEnv	astdef.html#mAccessEnv	TMagic.mAccessEnv		511
+nim	mAccessTypeField	astdef.html#mAccessTypeField	TMagic.mAccessTypeField		511
+nim	mArray	astdef.html#mArray	TMagic.mArray		511
+nim	mOpenArray	astdef.html#mOpenArray	TMagic.mOpenArray		511
+nim	mRange	astdef.html#mRange	TMagic.mRange		511
+nim	mSet	astdef.html#mSet	TMagic.mSet		511
+nim	mSeq	astdef.html#mSeq	TMagic.mSeq		511
+nim	mVarargs	astdef.html#mVarargs	TMagic.mVarargs		511
+nim	mRef	astdef.html#mRef	TMagic.mRef		511
+nim	mPtr	astdef.html#mPtr	TMagic.mPtr		511
+nim	mVar	astdef.html#mVar	TMagic.mVar		511
+nim	mDistinct	astdef.html#mDistinct	TMagic.mDistinct		511
+nim	mVoid	astdef.html#mVoid	TMagic.mVoid		511
+nim	mTuple	astdef.html#mTuple	TMagic.mTuple		511
+nim	mOrdinal	astdef.html#mOrdinal	TMagic.mOrdinal		511
+nim	mIterableType	astdef.html#mIterableType	TMagic.mIterableType		511
+nim	mInt	astdef.html#mInt	TMagic.mInt		511
+nim	mInt8	astdef.html#mInt8	TMagic.mInt8		511
+nim	mInt16	astdef.html#mInt16	TMagic.mInt16		511
+nim	mInt32	astdef.html#mInt32	TMagic.mInt32		511
+nim	mInt64	astdef.html#mInt64	TMagic.mInt64		511
+nim	mUInt	astdef.html#mUInt	TMagic.mUInt		511
+nim	mUInt8	astdef.html#mUInt8	TMagic.mUInt8		511
+nim	mUInt16	astdef.html#mUInt16	TMagic.mUInt16		511
+nim	mUInt32	astdef.html#mUInt32	TMagic.mUInt32		511
+nim	mUInt64	astdef.html#mUInt64	TMagic.mUInt64		511
+nim	mFloat	astdef.html#mFloat	TMagic.mFloat		511
+nim	mFloat32	astdef.html#mFloat32	TMagic.mFloat32		511
+nim	mFloat64	astdef.html#mFloat64	TMagic.mFloat64		511
+nim	mFloat128	astdef.html#mFloat128	TMagic.mFloat128		511
+nim	mBool	astdef.html#mBool	TMagic.mBool		511
+nim	mChar	astdef.html#mChar	TMagic.mChar		511
+nim	mString	astdef.html#mString	TMagic.mString		511
+nim	mCstring	astdef.html#mCstring	TMagic.mCstring		511
+nim	mPointer	astdef.html#mPointer	TMagic.mPointer		511
+nim	mNil	astdef.html#mNil	TMagic.mNil		511
+nim	mExpr	astdef.html#mExpr	TMagic.mExpr		511
+nim	mStmt	astdef.html#mStmt	TMagic.mStmt		511
+nim	mTypeDesc	astdef.html#mTypeDesc	TMagic.mTypeDesc		511
+nim	mVoidType	astdef.html#mVoidType	TMagic.mVoidType		511
+nim	mPNimrodNode	astdef.html#mPNimrodNode	TMagic.mPNimrodNode		511
+nim	mSpawn	astdef.html#mSpawn	TMagic.mSpawn		511
+nim	mDeepCopy	astdef.html#mDeepCopy	TMagic.mDeepCopy		511
+nim	mIsMainModule	astdef.html#mIsMainModule	TMagic.mIsMainModule		511
+nim	mCompileDate	astdef.html#mCompileDate	TMagic.mCompileDate		511
+nim	mCompileTime	astdef.html#mCompileTime	TMagic.mCompileTime		511
+nim	mProcCall	astdef.html#mProcCall	TMagic.mProcCall		511
+nim	mCpuEndian	astdef.html#mCpuEndian	TMagic.mCpuEndian		511
+nim	mHostOS	astdef.html#mHostOS	TMagic.mHostOS		511
+nim	mHostCPU	astdef.html#mHostCPU	TMagic.mHostCPU		511
+nim	mBuildOS	astdef.html#mBuildOS	TMagic.mBuildOS		511
+nim	mBuildCPU	astdef.html#mBuildCPU	TMagic.mBuildCPU		511
+nim	mAppType	astdef.html#mAppType	TMagic.mAppType		511
+nim	mCompileOption	astdef.html#mCompileOption	TMagic.mCompileOption		511
+nim	mCompileOptionArg	astdef.html#mCompileOptionArg	TMagic.mCompileOptionArg		511
+nim	mNLen	astdef.html#mNLen	TMagic.mNLen		511
+nim	mNChild	astdef.html#mNChild	TMagic.mNChild		511
+nim	mNSetChild	astdef.html#mNSetChild	TMagic.mNSetChild		511
+nim	mNAdd	astdef.html#mNAdd	TMagic.mNAdd		511
+nim	mNAddMultiple	astdef.html#mNAddMultiple	TMagic.mNAddMultiple		511
+nim	mNDel	astdef.html#mNDel	TMagic.mNDel		511
+nim	mNKind	astdef.html#mNKind	TMagic.mNKind		511
+nim	mNSymKind	astdef.html#mNSymKind	TMagic.mNSymKind		511
+nim	mNccValue	astdef.html#mNccValue	TMagic.mNccValue		511
+nim	mNccInc	astdef.html#mNccInc	TMagic.mNccInc		511
+nim	mNcsAdd	astdef.html#mNcsAdd	TMagic.mNcsAdd		511
+nim	mNcsIncl	astdef.html#mNcsIncl	TMagic.mNcsIncl		511
+nim	mNcsLen	astdef.html#mNcsLen	TMagic.mNcsLen		511
+nim	mNcsAt	astdef.html#mNcsAt	TMagic.mNcsAt		511
+nim	mNctPut	astdef.html#mNctPut	TMagic.mNctPut		511
+nim	mNctLen	astdef.html#mNctLen	TMagic.mNctLen		511
+nim	mNctGet	astdef.html#mNctGet	TMagic.mNctGet		511
+nim	mNctHasNext	astdef.html#mNctHasNext	TMagic.mNctHasNext		511
+nim	mNctNext	astdef.html#mNctNext	TMagic.mNctNext		511
+nim	mNIntVal	astdef.html#mNIntVal	TMagic.mNIntVal		511
+nim	mNFloatVal	astdef.html#mNFloatVal	TMagic.mNFloatVal		511
+nim	mNSymbol	astdef.html#mNSymbol	TMagic.mNSymbol		511
+nim	mNIdent	astdef.html#mNIdent	TMagic.mNIdent		511
+nim	mNGetType	astdef.html#mNGetType	TMagic.mNGetType		511
+nim	mNStrVal	astdef.html#mNStrVal	TMagic.mNStrVal		511
+nim	mNSetIntVal	astdef.html#mNSetIntVal	TMagic.mNSetIntVal		511
+nim	mNSetFloatVal	astdef.html#mNSetFloatVal	TMagic.mNSetFloatVal		511
+nim	mNSetSymbol	astdef.html#mNSetSymbol	TMagic.mNSetSymbol		511
+nim	mNSetIdent	astdef.html#mNSetIdent	TMagic.mNSetIdent		511
+nim	mNSetStrVal	astdef.html#mNSetStrVal	TMagic.mNSetStrVal		511
+nim	mNLineInfo	astdef.html#mNLineInfo	TMagic.mNLineInfo		511
+nim	mNNewNimNode	astdef.html#mNNewNimNode	TMagic.mNNewNimNode		511
+nim	mNCopyNimNode	astdef.html#mNCopyNimNode	TMagic.mNCopyNimNode		511
+nim	mNCopyNimTree	astdef.html#mNCopyNimTree	TMagic.mNCopyNimTree		511
+nim	mStrToIdent	astdef.html#mStrToIdent	TMagic.mStrToIdent		511
+nim	mNSigHash	astdef.html#mNSigHash	TMagic.mNSigHash		511
+nim	mNSizeOf	astdef.html#mNSizeOf	TMagic.mNSizeOf		511
+nim	mNBindSym	astdef.html#mNBindSym	TMagic.mNBindSym		511
+nim	mNCallSite	astdef.html#mNCallSite	TMagic.mNCallSite		511
+nim	mEqIdent	astdef.html#mEqIdent	TMagic.mEqIdent		511
+nim	mEqNimrodNode	astdef.html#mEqNimrodNode	TMagic.mEqNimrodNode		511
+nim	mSameNodeType	astdef.html#mSameNodeType	TMagic.mSameNodeType		511
+nim	mGetImpl	astdef.html#mGetImpl	TMagic.mGetImpl		511
+nim	mNGenSym	astdef.html#mNGenSym	TMagic.mNGenSym		511
+nim	mNHint	astdef.html#mNHint	TMagic.mNHint		511
+nim	mNWarning	astdef.html#mNWarning	TMagic.mNWarning		511
+nim	mNError	astdef.html#mNError	TMagic.mNError		511
+nim	mInstantiationInfo	astdef.html#mInstantiationInfo	TMagic.mInstantiationInfo		511
+nim	mGetTypeInfo	astdef.html#mGetTypeInfo	TMagic.mGetTypeInfo		511
+nim	mGetTypeInfoV2	astdef.html#mGetTypeInfoV2	TMagic.mGetTypeInfoV2		511
+nim	mNimvm	astdef.html#mNimvm	TMagic.mNimvm		511
+nim	mIntDefine	astdef.html#mIntDefine	TMagic.mIntDefine		511
+nim	mStrDefine	astdef.html#mStrDefine	TMagic.mStrDefine		511
+nim	mBoolDefine	astdef.html#mBoolDefine	TMagic.mBoolDefine		511
+nim	mGenericDefine	astdef.html#mGenericDefine	TMagic.mGenericDefine		511
+nim	mRunnableExamples	astdef.html#mRunnableExamples	TMagic.mRunnableExamples		511
+nim	mException	astdef.html#mException	TMagic.mException		511
+nim	mBuiltinType	astdef.html#mBuiltinType	TMagic.mBuiltinType		511
+nim	mSymOwner	astdef.html#mSymOwner	TMagic.mSymOwner		511
+nim	mUncheckedArray	astdef.html#mUncheckedArray	TMagic.mUncheckedArray		511
+nim	mGetImplTransf	astdef.html#mGetImplTransf	TMagic.mGetImplTransf		511
+nim	mSymIsInstantiationOf	astdef.html#mSymIsInstantiationOf	TMagic.mSymIsInstantiationOf		511
+nim	mNodeId	astdef.html#mNodeId	TMagic.mNodeId		511
+nim	mPrivateAccess	astdef.html#mPrivateAccess	TMagic.mPrivateAccess		511
+nim	mZeroDefault	astdef.html#mZeroDefault	TMagic.mZeroDefault		511
+nim	mSymCustomPragmas	astdef.html#mSymCustomPragmas	TMagic.mSymCustomPragmas		511
+nim	TMagic	astdef.html#TMagic	enum TMagic		511
+nim	ctfeWhitelist	astdef.html#ctfeWhitelist	const ctfeWhitelist		592
+nim	generatedMagics	astdef.html#generatedMagics	const generatedMagics		620
+nim	PNode	astdef.html#PNode	type PNode		624
+nim	TNodeSeq	astdef.html#TNodeSeq	type TNodeSeq		625
+nim	PType	astdef.html#PType	type PType		626
+nim	PSym	astdef.html#PSym	type PSym		627
+nim	TNode	astdef.html#TNode	object TNode		628
+nim	TStrTable	astdef.html#TStrTable	object TStrTable		650
+nim	locNone	astdef.html#locNone	TLocKind.locNone		678
+nim	locTemp	astdef.html#locTemp	TLocKind.locTemp		678
+nim	locLocalVar	astdef.html#locLocalVar	TLocKind.locLocalVar		678
+nim	locGlobalVar	astdef.html#locGlobalVar	TLocKind.locGlobalVar		678
+nim	locParam	astdef.html#locParam	TLocKind.locParam		678
+nim	locField	astdef.html#locField	TLocKind.locField		678
+nim	locExpr	astdef.html#locExpr	TLocKind.locExpr		678
+nim	locProc	astdef.html#locProc	TLocKind.locProc		678
+nim	locData	astdef.html#locData	TLocKind.locData		678
+nim	locCall	astdef.html#locCall	TLocKind.locCall		678
+nim	locOther	astdef.html#locOther	TLocKind.locOther		678
+nim	TLocKind	astdef.html#TLocKind	enum TLocKind		678
+nim	lfIndirect	astdef.html#lfIndirect	TLocFlag.lfIndirect		690
+nim	lfNoDeepCopy	astdef.html#lfNoDeepCopy	TLocFlag.lfNoDeepCopy		690
+nim	lfNoDecl	astdef.html#lfNoDecl	TLocFlag.lfNoDecl		690
+nim	lfDynamicLib	astdef.html#lfDynamicLib	TLocFlag.lfDynamicLib		690
+nim	lfExportLib	astdef.html#lfExportLib	TLocFlag.lfExportLib		690
+nim	lfHeader	astdef.html#lfHeader	TLocFlag.lfHeader		690
+nim	lfImportCompilerProc	astdef.html#lfImportCompilerProc	TLocFlag.lfImportCompilerProc		690
+nim	lfSingleUse	astdef.html#lfSingleUse	TLocFlag.lfSingleUse		690
+nim	lfEnforceDeref	astdef.html#lfEnforceDeref	TLocFlag.lfEnforceDeref		690
+nim	lfPrepareForMutation	astdef.html#lfPrepareForMutation	TLocFlag.lfPrepareForMutation		690
+nim	TLocFlag	astdef.html#TLocFlag	enum TLocFlag		690
+nim	OnUnknown	astdef.html#OnUnknown	TStorageLoc.OnUnknown		703
+nim	OnStatic	astdef.html#OnStatic	TStorageLoc.OnStatic		703
+nim	OnStack	astdef.html#OnStack	TStorageLoc.OnStack		703
+nim	OnHeap	astdef.html#OnHeap	TStorageLoc.OnHeap		703
+nim	TStorageLoc	astdef.html#TStorageLoc	enum TStorageLoc		703
+nim	TLocFlags	astdef.html#TLocFlags	type TLocFlags		709
+nim	TLoc	astdef.html#TLoc	object TLoc		710
+nim	libHeader	astdef.html#libHeader	TLibKind.libHeader		719
+nim	libDynamic	astdef.html#libDynamic	TLibKind.libDynamic		719
+nim	TLibKind	astdef.html#TLibKind	enum TLibKind		719
+nim	TLib	astdef.html#TLib	object TLib		722
+nim	CompilesId	astdef.html#CompilesId	type CompilesId		731
+nim	TInstantiation	astdef.html#TInstantiation	object TInstantiation		733
+nim	PInstantiation	astdef.html#PInstantiation	type PInstantiation		745
+nim	TScope	astdef.html#TScope	object TScope		747
+nim	PScope	astdef.html#PScope	type PScope		754
+nim	Complete	astdef.html#Complete	ItemState.Complete		756
+nim	Partial	astdef.html#Partial	ItemState.Partial		756
+nim	Sealed	astdef.html#Sealed	ItemState.Sealed		756
+nim	ItemState	astdef.html#ItemState	enum ItemState		756
+nim	PLib	astdef.html#PLib	type PLib		761
+nim	TSym	astdef.html#TSym	object TSym		762
+nim	TTypeSeq	astdef.html#TTypeSeq	type TTypeSeq		826
+nim	attachedWasMoved	astdef.html#attachedWasMoved	TTypeAttachedOp.attachedWasMoved		828
+nim	attachedDestructor	astdef.html#attachedDestructor	TTypeAttachedOp.attachedDestructor		828
+nim	attachedAsgn	astdef.html#attachedAsgn	TTypeAttachedOp.attachedAsgn		828
+nim	attachedDup	astdef.html#attachedDup	TTypeAttachedOp.attachedDup		828
+nim	attachedSink	astdef.html#attachedSink	TTypeAttachedOp.attachedSink		828
+nim	attachedTrace	astdef.html#attachedTrace	TTypeAttachedOp.attachedTrace		828
+nim	attachedDeepCopy	astdef.html#attachedDeepCopy	TTypeAttachedOp.attachedDeepCopy		828
+nim	TTypeAttachedOp	astdef.html#TTypeAttachedOp	enum TTypeAttachedOp		828
+nim	TType	astdef.html#TType	object TType		837
+nim	TPair	astdef.html#TPair	object TPair		875
+nim	TPairSeq	astdef.html#TPairSeq	type TPairSeq		878
+nim	TIdPair	astdef.html#TIdPair	object TIdPair		880
+nim	TIdPairSeq	astdef.html#TIdPairSeq	type TIdPairSeq		884
+nim	TIdTable	astdef.html#TIdTable	object TIdTable		885
+nim	TNodePair	astdef.html#TNodePair	object TNodePair		889
+nim	TNodePairSeq	astdef.html#TNodePairSeq	type TNodePairSeq		894
+nim	TNodeTable	astdef.html#TNodeTable	object TNodeTable		895
+nim	TObjectSeq	astdef.html#TObjectSeq	type TObjectSeq		901
+nim	TObjectSet	astdef.html#TObjectSet	object TObjectSet		902
+nim	impUnknown	astdef.html#impUnknown	TImplication.impUnknown		906
+nim	impNo	astdef.html#impNo	TImplication.impNo		906
+nim	impYes	astdef.html#impYes	TImplication.impYes		906
+nim	TImplication	astdef.html#TImplication	enum TImplication		906
+nim	OverloadableSyms	astdef.html#OverloadableSyms	const OverloadableSyms		911
+nim	GenericTypes	astdef.html#GenericTypes	const GenericTypes		914
+nim	StructuralEquivTypes	astdef.html#StructuralEquivTypes	const StructuralEquivTypes		917
+nim	ConcreteTypes	astdef.html#ConcreteTypes	const ConcreteTypes		921
+nim	IntegralTypes	astdef.html#IntegralTypes	const IntegralTypes		928
+nim	ConstantDataTypes	astdef.html#ConstantDataTypes	const ConstantDataTypes		930
+nim	NilableTypes	astdef.html#NilableTypes	const NilableTypes		932
+nim	PtrLikeKinds	astdef.html#PtrLikeKinds	const PtrLikeKinds		934
+nim	PersistentNodeFlags	astdef.html#PersistentNodeFlags	const PersistentNodeFlags		935
+nim	namePos	astdef.html#namePos	const namePos		943
+nim	patternPos	astdef.html#patternPos	const patternPos		944
+nim	genericParamsPos	astdef.html#genericParamsPos	const genericParamsPos		945
+nim	paramsPos	astdef.html#paramsPos	const paramsPos		946
+nim	pragmasPos	astdef.html#pragmasPos	const pragmasPos		947
+nim	miscPos	astdef.html#miscPos	const miscPos		948
+nim	bodyPos	astdef.html#bodyPos	const bodyPos		949
+nim	resultPos	astdef.html#resultPos	const resultPos		950
+nim	dispatcherPos	astdef.html#dispatcherPos	const dispatcherPos		951
+nim	nfAllFieldsSet	astdef.html#nfAllFieldsSet	const nfAllFieldsSet		953
+nim	nkIdentKinds	astdef.html#nkIdentKinds	const nkIdentKinds		955
+nim	nkPragmaCallKinds	astdef.html#nkPragmaCallKinds	const nkPragmaCallKinds		958
+nim	nkLiterals	astdef.html#nkLiterals	const nkLiterals		959
+nim	nkFloatLiterals	astdef.html#nkFloatLiterals	const nkFloatLiterals		960
+nim	nkSignedIntLiterals	astdef.html#nkSignedIntLiterals	const nkSignedIntLiterals		961
+nim	nkUnsignedIntLiterals	astdef.html#nkUnsignedIntLiterals	const nkUnsignedIntLiterals		962
+nim	nkLambdaKinds	astdef.html#nkLambdaKinds	const nkLambdaKinds		963
+nim	declarativeDefs	astdef.html#declarativeDefs	const declarativeDefs		964
+nim	routineDefs	astdef.html#routineDefs	const routineDefs		965
+nim	procDefs	astdef.html#procDefs	const procDefs		966
+nim	callableDefs	astdef.html#callableDefs	const callableDefs		967
+nim	nkSymChoices	astdef.html#nkSymChoices	const nkSymChoices		969
+nim	nkStrKinds	astdef.html#nkStrKinds	const nkStrKinds		970
+nim	skLocalVars	astdef.html#skLocalVars	const skLocalVars		972
+nim	skProcKinds	astdef.html#skProcKinds	const skProcKinds		973
+nim	defaultSize	astdef.html#defaultSize	const defaultSize		976
+nim	defaultAlignment	astdef.html#defaultAlignment	const defaultAlignment		977
+nim	defaultOffset	astdef.html#defaultOffset	const defaultOffset		978
+nim	forceLazyBodyHook	astdef.html#forceLazyBodyHook	var forceLazyBodyHook		981
+nim	len	astdef.html#len,PNode	proc len(n: PNode): int		996
+nim	safeLen	astdef.html#safeLen,PNode	proc safeLen(n: PNode): int		1001
+nim	`[]`	astdef.html#[].t,PNode,int	template `[]`(n: PNode; i: int): PNode		1006
+nim	`[]=`	astdef.html#[]=.t,PNode,int,PNode	template `[]=`(n: PNode; i: int; x: PNode)		1007
+nim	`[]`	astdef.html#[].t,PNode,BackwardsIndex	template `[]`(n: PNode; i: BackwardsIndex): PNode		1009
+nim	`[]=`	astdef.html#[]=.t,PNode,BackwardsIndex,PNode	template `[]=`(n: PNode; i: BackwardsIndex; x: PNode)		1010
+nim	items	astdef.html#items.i,PNode	iterator items(n: PNode): PNode		1012
+nim	sons	astdef.html#sons.i,PNode	iterator sons(n: PNode): PNode		1015
+nim	isons	astdef.html#isons.i,PNode,int	iterator isons(n: PNode; start = 0): tuple[i: int, n: PNode]		1023
+nim	sonsFrom	astdef.html#sonsFrom.i,PNode,int	iterator sonsFrom(n: PNode; start: int): PNode		1033
+nim	sonsButLast	astdef.html#sonsButLast.i,PNode,int	iterator sonsButLast(n: PNode; count = 1): PNode		1040
+nim	isonsButLast	astdef.html#isonsButLast.i,PNode,int	iterator isonsButLast(n: PNode; count = 1): tuple[i: int, n: PNode]		1052
+nim	son	astdef.html#son.t,PNode,int	template son(n: PNode; i: int): PNode		1057
+nim	hasSons	astdef.html#hasSons.t,PNode	template hasSons(n: PNode): bool		1062
+nim	newNode	astdef.html#newNode,TNodeKind	proc newNode(kind: TNodeKind): PNode		1088
+nim	newNodeI	astdef.html#newNodeI,TNodeKind,TLineInfo	proc newNodeI(kind: TNodeKind; info: TLineInfo): PNode		1093
+nim	newNodeI	astdef.html#newNodeI,TNodeKind,TLineInfo,int	proc newNodeI(kind: TNodeKind; info: TLineInfo; children: int): PNode		1098
+nim	newNodeIT	astdef.html#newNodeIT,TNodeKind,TLineInfo,PType	proc newNodeIT(kind: TNodeKind; info: TLineInfo; typ: PType): PNode		1105
+nim	newNode	astdef.html#newNode,TNodeKind,TLineInfo	proc newNode(kind: TNodeKind; info: TLineInfo): PNode		1111
+nim	newIdentNode	astdef.html#newIdentNode,PIdent,TLineInfo	proc newIdentNode(ident: PIdent; info: TLineInfo): PNode		1116
+nim	newSymNode	astdef.html#newSymNode,PSym,TLineInfo	proc newSymNode(sym: PSym; info: TLineInfo): PNode		1121
+nim	newStrNode	astdef.html#newStrNode,TNodeKind,string	proc newStrNode(kind: TNodeKind; strVal: string): PNode		1135
+nim	newStrNode	astdef.html#newStrNode,string,TLineInfo	proc newStrNode(strVal: string; info: TLineInfo): PNode		1139
+nim	InstanceDisambBit	astdef.html#InstanceDisambBit	const InstanceDisambBit		1148
+nim	HookDisambBit	astdef.html#HookDisambBit	const HookDisambBit		1153
+nim	backendMintedDisamb	astdef.html#backendMintedDisamb,PSym	proc backendMintedDisamb(s: PSym): int32		1161
+nim	HookEntry	astdef.html#HookEntry	LogEntryKind.HookEntry		1194
+nim	ConverterEntry	astdef.html#ConverterEntry	LogEntryKind.ConverterEntry		1194
+nim	MethodEntry	astdef.html#MethodEntry	LogEntryKind.MethodEntry		1194
+nim	EnumToStrEntry	astdef.html#EnumToStrEntry	LogEntryKind.EnumToStrEntry		1194
+nim	GenericInstEntry	astdef.html#GenericInstEntry	LogEntryKind.GenericInstEntry		1194
+nim	PureEnumEntry	astdef.html#PureEnumEntry	LogEntryKind.PureEnumEntry		1194
+nim	CppMemberEntry	astdef.html#CppMemberEntry	LogEntryKind.CppMemberEntry		1194
+nim	LogEntryKind	astdef.html#LogEntryKind	enum LogEntryKind		1194
+nim	LogEntry	astdef.html#LogEntry	object LogEntry		1197
+nim	forcePartial	astdef.html#forcePartial,PSym	proc forcePartial(s: PSym)		1206
+nim	forcePartial	astdef.html#forcePartial,PType	proc forcePartial(t: PType)		1242
+nim	GrowthFactor	astdef.html#GrowthFactor	const GrowthFactor		1260
+nim	StartSize	astdef.html#StartSize	const StartSize		1261
+nim	nextTry	astdef.html#nextTry,Hash,Hash	proc nextTry(h, maxHash: Hash): Hash		1264
+nim	mustRehash	astdef.html#mustRehash,int,int	proc mustRehash(length, counter: int): bool		1272
+nim	strTableChainOfName	astdef.html#strTableChainOfName,TStrTable,PIdent	proc strTableChainOfName(t: TStrTable; name: PIdent): (int32, int32)		1290
+nim	strTableContains	astdef.html#strTableContains,TStrTable,PSym	proc strTableContains(t: TStrTable; n: PSym): bool		1336
+nim	initStrTable	astdef.html#initStrTable,int	proc initStrTable(symbols: int): TStrTable		1369
+nim	symTabReplace	astdef.html#symTabReplace,TStrTable,PSym,PSym	proc symTabReplace(t: var TStrTable; prevSym: PSym; newSym: PSym)		1388
+nim	strTableAdd	astdef.html#strTableAdd,TStrTable,PSym	proc strTableAdd(t: var TStrTable; n: PSym)		1399
+nim	strTableInclReportConflict	astdef.html#strTableInclReportConflict,TStrTable,PSym	proc strTableInclReportConflict(t: var TStrTable; n: PSym; onConflictKeepOld = false): PSym		1411
+nim	strTableIncl	astdef.html#strTableIncl,TStrTable,PSym	proc strTableIncl(t: var TStrTable; n: PSym; onConflictKeepOld = false): bool		1431
+nim	strTableGet	astdef.html#strTableGet,TStrTable,PIdent	proc strTableGet(t: TStrTable; name: PIdent): PSym		1435
+nim	nodeCommentReader	astdef.html#nodeCommentReader	var nodeCommentReader		1445
+nim	nodeCommentWriter	astdef.html#nodeCommentWriter	var nodeCommentWriter		1446
+nim	closureEnvParamName	astdef.html#closureEnvParamName	const closureEnvParamName		1448
+nim	isClosureEnvParam	astdef.html#isClosureEnvParam,PType,PSym	proc isClosureEnvParam(procType: PType; param: PSym): bool		1451
+nimgrp	newnodei	astdef.html#newNodeI-procs-all	proc		1093
+nimgrp	newstrnode	astdef.html#newStrNode-procs-all	proc		1135
+nimgrp	newnode	astdef.html#newNode-procs-all	proc		1088
+nimgrp	forcepartial	astdef.html#forcePartial-procs-all	proc		1206
+nimgrp	[]=	astdef.html#[]=-templates-all	template		1007
+nimgrp	[]	astdef.html#[]-templates-all	template		1006
