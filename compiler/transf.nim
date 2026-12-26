@@ -18,7 +18,7 @@
 # * performs lambda lifting for closure support
 # * transforms 'defer' into a 'try finally' statement
 
-import std / tables
+import std / [tables, intsets]
 
 import
   options, ast, astalgo, trees, msgs,
@@ -53,6 +53,7 @@ type
     module: PSym
     transCon: PTransCon      # top of a TransCon stack
     inlining: int            # > 0 if we are in inlining context (copy vars)
+    declared: IntSet         # the locals that have a definition already
     contSyms, breakSyms: seq[PSym]  # to transform 'continue' and 'break'
     deferDetected, tooEarly: bool
     isIntroducingNewLocalVars: bool  # true if we are in `introducingNewLocalVars` (don't transform yields)
@@ -242,6 +243,16 @@ proc copyRoutineTypeHeader(c: PTransf; oldProc, newProc: PSym) =
           c.transCon.mapping[oldParam.itemId] = newParam
         doAssert newParam.kind == nkSym
         newProc.typ.addParam newParam.sym
+
+proc definedBefore(c: PTransf; v: PNode): bool =
+  result = false
+  for it in v:
+    if it.kind in {nkIdentDefs, nkVarTuple}:
+      for j in 0..<it.len-2:
+        let n = if it[j].kind == nkPragmaExpr: it[j][0] else: it[j]
+        if n.kind == nkSym and sfGlobal notin n.sym.flags and
+            c.declared.containsOrIncl(n.sym.id):
+          result = true
 
 proc transformVarSection(c: PTransf, v: PNode): PNode =
   result = newTransNode(v)
@@ -1367,8 +1378,9 @@ proc transform(c: PTransf, n: PNode, noConstFold = false): PNode =
         let impl = n[i].sym.ast  # triggers lazy load if Partial
         if impl != nil and impl.kind == nkIdentDefs:
           n[i] = impl
-    if c.inlining > 0:
-      # we need to copy the variables for multiple yield statements:
+    if c.inlining > 0 or definedBefore(c, n):
+      # we need to copy the variables for multiple yield statements and
+      # for a template argument that is used more than once:
       result = transformVarSection(c, n)
     else:
       result = transformSons(c, n)

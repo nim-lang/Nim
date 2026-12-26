@@ -10,6 +10,8 @@ is
 7
 3
 2
+7
+7
 '''
 """
 
@@ -103,4 +105,15 @@ block: # both copies are statements of one scope
     discard e
     discard e
   proc main() = twice(mk())
+  main()
+
+block: # the first use is folded away, and the name is used after the template
+  template mk(): int =
+    let m {.inject.} = 7
+    m
+  template whenIs(e: int) =
+    when e is int: echo e
+  proc main() =
+    whenIs(mk())
+    echo m
   main()
