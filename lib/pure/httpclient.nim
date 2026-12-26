@@ -199,6 +199,16 @@
 ##   let client = newHttpClient(timeout = 42)
 ##   ```
 ##
+## The `timeout` does not apply while the connection is being made, which can
+## take more than a minute if the server is down. Use `connectTimeout` to limit
+## that:
+##
+##   ```Nim
+##   import std/httpclient
+##
+##   let client = newHttpClient(timeout = 42, connectTimeout = 42)
+##   ```
+##
 ## Proxy
 ## =====
 ##
@@ -654,6 +664,8 @@ type
     maxRedirects: Natural ## Maximum redirects, set to `0` to disable.
     userAgent: string
     timeout*: int         ## Only used for blocking HttpClient for now.
+    when SocketType is Socket:
+      connectTimeout*: int ## Milliseconds to allow for the connection to be made.
     proxy: Proxy
     ## `nil` or the callback to call when request progress changes.
     when SocketType is Socket:
@@ -683,7 +695,7 @@ type
 proc newHttpClient*(userAgent = defUserAgent, maxRedirects = 5,
                     sslContext = getDefaultSSL(), proxy: Proxy = nil,
                     timeout = -1, headers = newHttpHeaders(),
-                    maxBodySize = -1): HttpClient =
+                    maxBodySize = -1, connectTimeout = -1): HttpClient =
   ## Creates a new HttpClient instance.
   ##
   ## `userAgent` specifies the user agent that will be used when making
@@ -706,6 +718,12 @@ proc newHttpClient*(userAgent = defUserAgent, maxRedirects = 5,
   ## `maxBodySize` limits how many bytes of a response body are accepted;
   ## a larger body raises `ProtocolError`. The default `-1` means no limit,
   ## so set it when talking to servers you do not trust.
+  ##
+  ## `connectTimeout` specifies the number of milliseconds to allow for the
+  ## connection to the server, or to the proxy. If the host has several
+  ## addresses, each of them gets this time. A `TimeoutError` is raised if it
+  ## was too short for the last one. Resolving the host name and the TLS
+  ## handshake are not limited by it.
   runnableExamples:
     import std/strutils
 
@@ -719,6 +737,7 @@ proc newHttpClient*(userAgent = defUserAgent, maxRedirects = 5,
   result.maxRedirects = maxRedirects
   result.proxy = proxy
   result.timeout = timeout
+  result.connectTimeout = connectTimeout
   result.onProgressChanged = nil
   result.bodyStream = newStringStream()
   result.getBody = true
@@ -1125,7 +1144,8 @@ proc newConnection(client: HttpClient | AsyncHttpClient,
       else: nativesockets.Port(connectionUrl.port.parseInt)
 
     when client is HttpClient:
-      client.socket = net.dial(connectionUrl.hostname, port)
+      client.socket = net.dial(connectionUrl.hostname, port,
+                               timeout = client.connectTimeout)
     elif client is AsyncHttpClient:
       client.socket = await asyncnet.dial(connectionUrl.hostname, port)
     else: {.fatal: "Unsupported client type".}
