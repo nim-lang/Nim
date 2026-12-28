@@ -51,7 +51,6 @@ type
     data: TrunkSeq
     a: array[0..33, A]   # profiling shows that 34 elements are enough
 
-# not `ord`: it returns an `int`, which can be narrower than `A`
 template trunkKey[A](x: A): int64 = int64(uint64(x) shr TrunkShift)
 template trunkOffset[A](x: A): int = int(uint64(x) and TrunkMask)
 
