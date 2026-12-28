@@ -1052,6 +1052,24 @@ proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   if lhs.kind in nkCallKinds and lhs[0].kind == nkSym:
     case lhs[0].sym.magic
     of mAddI, mAddU, mInc, mSucc:
+      if lhs[0].sym.magic == mSucc and c.c.matchedConcept == nil and
+          lhs[1].kind == nkSym and lhs[1].typ != nil and
+          lhs[1].typ.kind == tyStatic and lhs[1].typ.elementType.kind == tyEnum and
+          lhs[2].kind == nkIntLit:
+        let typ = lhs[1].typ
+        let binding = lookup(c.bindings, typ)
+        let known = if binding != nil: binding.n else: typ.n
+        if known != nil:
+          var value: Int128
+          case known.kind
+          of nkIntLit: value = getInt(known)
+          of nkSym:
+            if known.sym.kind != skEnumField: return false
+            value = toInt128(known.sym.position)
+          else: return false
+          let successor = value + getInt(lhs[2])
+          return successor == toInt128(rhs) and
+              successor in firstOrd(c.c.config, typ.elementType)..lastOrd(c.c.config, typ.elementType)
       if lhs[1].kind == nkIntLit:
         return inferStaticParam(c, lhs[2], rhs - lhs[1].intVal)
       elif lhs[2].kind == nkIntLit:
