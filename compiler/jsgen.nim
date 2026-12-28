@@ -190,8 +190,11 @@ proc mapType(typ: PType): TJSTypeKind =
   of tyPointer:
     # treat a tyPointer like a typed pointer to an array of bytes
     result = etyBaseIndex
-  of tyRange, tyDistinct, tyOrdinal, tyError, tyLent:
-    # tyLent is no-op as JS has pass-by-reference semantics
+  of tyLent:
+    # Preserve the borrowed location when returning a scalar lent value.
+    let inner = mapType(skipModifier t)
+    result = if inner in {etyBool, etyInt, etyFloat}: etyBaseIndex else: inner
+  of tyRange, tyDistinct, tyOrdinal, tyError:
     result = mapType(skipModifier t)
   of tyInt..tyInt64, tyUInt..tyUInt64, tyEnum, tyChar: result = etyInt
   of tyBool: result = etyBool
@@ -1759,7 +1762,8 @@ proc genSym(p: PProc, n: PNode, r: var TCompRes) =
 proc genDeref(p: PProc, n: PNode, r: var TCompRes) =
   let it = n[0]
   let t = mapType(p, it.typ)
-  if t == etyObject or it.typ.kind == tyLent:
+  if t == etyObject or (it.typ.kind == tyLent and
+      mapType(skipModifier it.typ) notin {etyBool, etyInt, etyFloat}):
     gen(p, it, r)
   else:
     var a: TCompRes = default(TCompRes)
