@@ -128,14 +128,21 @@ proc genericDeepCopyAux(dest, src: pointer, mt: PNimType; tab: var PtrTable) =
   of tyObject:
     # we need to copy m_type field for tyObject, as it could be empty for
     # sequence reallocations:
-    if mt.base != nil:
-      genericDeepCopyAux(dest, src, mt.base, tab)
+    if mt.copyImpl != nil:
+      cast[ptr pointer](dest)[] = cast[ptr pointer](src)[]
+      mt.copyImpl(dest, src)
     else:
-      var pint = cast[ptr PNimType](dest)
-      pint[] = cast[ptr PNimType](src)[]
-    genericDeepCopyAux(dest, src, mt.node, tab)
+      if mt.base != nil:
+        genericDeepCopyAux(dest, src, mt.base, tab)
+      else:
+        var pint = cast[ptr PNimType](dest)
+        pint[] = cast[ptr PNimType](src)[]
+      genericDeepCopyAux(dest, src, mt.node, tab)
   of tyTuple:
-    genericDeepCopyAux(dest, src, mt.node, tab)
+    if mt.copyImpl != nil:
+      mt.copyImpl(dest, src)
+    else:
+      genericDeepCopyAux(dest, src, mt.node, tab)
   of tyArray, tyArrayConstr:
     for i in 0..(mt.size div mt.base.size)-1:
       genericDeepCopyAux(cast[pointer](d +% i *% mt.base.size),
