@@ -134,7 +134,9 @@ proc main =
   for kind, key, val in getopt():
     case kind
     of cmdArgument:
-      if dirExists(key):
+      if key == "-":
+        isStdin = true
+      elif dirExists(key):
         for file in walkDirRec(key, skipSpecial = true):
           if file.endsWith(".nim") or file.endsWith(".nimble"):
             infiles.add(file)
@@ -150,8 +152,7 @@ proc main =
       of "outDir", "outdir": outdir = val
       of "indent": opt.indWidth = parseInt(val)
       of "maxlinelen": opt.maxLineLen = parseInt(val)
-      # "" is equal to '-' as input
-      of "stdin", "": isStdin = true
+      of "stdin", "": isStdin = true # `--` parses as an empty long option key
       else: writeHelp()
     of cmdEnd: assert(false) # cannot happen
 
