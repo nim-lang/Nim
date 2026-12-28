@@ -3477,6 +3477,106 @@ proc arrayElementLoc(dest: TLoc; element: PType; i: int): TLoc =
   result = initLoc(locExpr, lodeTyp(element), dest.storage)
   result.snippet = subscript(rdLoc(dest), cIntLiteral(i))
 
+proc directGlobalArrayRoot(n: PNode): PSym =
+  # Follow only value-object fields, never an indirection.
+  var root = n
+  while root != nil and root.kind == nkDotExpr:
+    if root[0].typ == nil or root[0].typ.skipTypes(abstractInst).kind != tyObject:
+      return nil
+    root = root[0]
+  if root != nil and root.kind == nkSym and sfGlobal in root.sym.flags:
+    return root.sym
+  return nil
+
+proc plainGlobalForReadProof(s: PSym): bool =
+  s.kind in {skVar, skLet} and sfGlobal in s.flags and
+    {sfImportc, sfExportc, sfVolatile, sfThread} * s.flags == {}
+
+proc disjointIntGetterBody(n: PNode; routine, dest: PSym): bool =
+  ## A deliberately small read-only grammar. Anything we cannot prove is
+  ## treated as possibly observing the destination; no general effect set.
+  result = false
+  if n == nil: return false
+  case n.kind
+  of nkEmpty, nkIntLit..nkUInt64Lit:
+    result = true
+  of nkSym:
+    let s = n.sym
+    if s.typ == nil: return false
+    let t = s.typ.skipTypes(abstractInst)
+    if s.kind in {skParam, skResult} and s.owner == routine:
+      result = t.kind == tyInt
+    elif plainGlobalForReadProof(s) and s.id != dest.id:
+      result = t.kind == tyInt or
+        (t.kind == tyArray and t.elementType.skipTypes(abstractInst).kind == tyInt)
+  of nkStmtList, nkStmtListExpr, nkReturnStmt:
+    for child in sons(n):
+      if not disjointIntGetterBody(child, routine, dest): return false
+    result = true
+  of nkAsgn, nkFastAsgn:
+    result = n.len == 2 and n[0].kind == nkSym and
+      n[0].sym.kind == skResult and n[0].sym.owner == routine and
+      disjointIntGetterBody(n[1], routine, dest)
+  of nkBracketExpr:
+    # Only a direct ordinary global integer array and constant subscript.
+    result = n.len == 2 and n[0].kind == nkSym and
+      plainGlobalForReadProof(n[0].sym) and n[0].sym.id != dest.id and
+      n[0].typ != nil and n[0].typ.skipTypes(abstractInst).kind == tyArray and
+      n[0].typ.skipTypes(abstractInst).elementType.skipTypes(abstractInst).kind == tyInt and
+      n[1].skipConv.kind in {nkIntLit..nkUInt64Lit}
+  of nkCallKinds:
+    # Integer arithmetic only; never inspect arbitrary callees here.
+    if getMagic(n) notin {mAddI, mSubI, mMulI}:
+      return false
+    for child in sonsFrom(n, 1):
+      if not disjointIntGetterBody(child, routine, dest): return false
+    result = true
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    result = n.len == 2 and n.typ != nil and
+      n.typ.skipTypes(abstractInst + {tyRange}).kind == tyInt and
+      disjointIntGetterBody(n[1], routine, dest)
+  else:
+    discard
+
+proc provablyDisjointIntGetter(p: BProc; s, dest: PSym): bool =
+  if not plainGlobalForReadProof(dest) or s.kind notin {skProc, skFunc} or
+      s.owner == nil or s.owner.kind != skModule or s.owner != dest.owner or
+      {sfImportc, sfExportc, sfForward} * s.flags != {} or
+      s.typ == nil or s.typ.kind != tyProc or s.typ[0] == nil or
+      s.typ[0].skipTypes(abstractInst).kind != tyInt or
+      s.ast == nil or s.ast.len <= bodyPos or s.ast[bodyPos] == nil:
+    return false
+  # No reference, var, lent, pointer or other non-scalar parameters.
+  for i in 1..<s.typ.signatureLen:
+    if s.typ[i].skipTypes(abstractInst).kind != tyInt: return false
+  let body = getBody(p.module.g.graph, s)
+  result = body.kind != nkEmpty and disjointIntGetterBody(body, s, dest)
+
+proc hasPotentiallyAliasingValueCall(p: BProc; n: PNode; dest: PSym): bool =
+  if n.isCompileTimeOnlyNode: return false
+  case n.kind
+  of nkCallKinds:
+    let callee = n[0]
+    if callee.typ != nil:
+      let typ = callee.typ.skipTypes(abstractInst)
+      if typ.kind == tyProc and tfNoSideEffect notin typ.flags and
+          getMagic(n) == mNone and
+          (callee.kind != nkSym or not provablyDisjointIntGetter(p, callee.sym, dest)):
+        return true
+  of nkIfExpr, nkIfStmt, nkElifExpr, nkElseExpr, nkElifBranch, nkElse,
+      nkBracketExpr, nkDotExpr, nkStmtListExpr, nkStmtList, nkAsgn, nkFastAsgn,
+      nkVarSection, nkLetSection, nkIdentDefs:
+    discard
+  of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+    return n.len > 1 and hasPotentiallyAliasingValueCall(p, n[1], dest)
+  else:
+    return false
+  # Visit the callee and arguments as well as lowered conditional expressions.
+  # Normal codegen still determines which branch runs.
+  for child in n:
+    if hasPotentiallyAliasingValueCall(p, child, dest): return true
+  return false
+
 proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
   if not handleConstExpr(p, n, d):
     let element = elemType(skipTypes(n.typ, abstractInst))
@@ -3484,7 +3584,16 @@ proc genArrayConstr(p: BProc, n: PNode, d: var TLoc) =
     let hasOverlap = d.k notin {locNone, locTemp} and d.lode != nil and
       (isPartOf(d.lode, n, {pfStructural, pfBidirectional}) != arNo or
        arrayIndexReadsDestination(d.lode, n))
-    let deferAll = hasOverlap and not planArrayElementStores(p, d.lode, n, element, deferred)
+    var observesGlobal = false
+    if d.k != locNone and element.skipTypes(abstractInst).kind == tyInt:
+      let root = directGlobalArrayRoot(d.lode)
+      if root != nil:
+        for i, value in isons(n):
+          if i > 0 and hasPotentiallyAliasingValueCall(p, value, root):
+            observesGlobal = true
+            break
+    let deferAll = observesGlobal or
+      (hasOverlap and not planArrayElementStores(p, d.lode, n, element, deferred))
     var hoisted: seq[TLoc] = @[]
     if deferAll or deferred.len != 0: hoisted.setLen(n.len)
     if d.k == locNone: d = getTemp(p, n.typ)
