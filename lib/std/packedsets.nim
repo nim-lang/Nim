@@ -38,7 +38,7 @@ const
 type
   Trunk {.acyclic.} = ref object
     next: Trunk                                 # all nodes are connected with this pointer
-    key: int64                                  # element shr TrunkShift; fits for every ordinal
+    key: int64                                  # start address at bit 0
     bits: array[0..IntsPerTrunk - 1, BitScalar] # a bit vector
 
   TrunkSeq = seq[Trunk]
@@ -49,10 +49,9 @@ type
     counter, max: int
     head: Trunk
     data: TrunkSeq
-    a: array[0..33, A]   # profiling shows that 34 elements are enough
+    a: array[0..33, int64] # profiling shows that 34 elements are enough
 
-template trunkKey[A](x: A): int64 = int64(uint64(x) shr TrunkShift)
-template trunkOffset[A](x: A): int = int(uint64(x) and TrunkMask)
+template toInt64[A](x: A): int64 = cast[int64](uint64(x))
 
 proc mustRehash[T](t: T): bool {.inline.} =
   let length = t.max + 1
@@ -114,23 +113,23 @@ proc intSetPut[A](t: var PackedSet[A], key: int64): Trunk =
   t.head = result
   t.data[h] = result
 
-proc bitincl[A](s: var PackedSet[A], key: A) {.inline.} =
-  var t = intSetPut(s, trunkKey(key))
-  var u = trunkOffset(key)
+proc bitincl[A](s: var PackedSet[A], key: int64) {.inline.} =
+  var t = intSetPut(s, key shr TrunkShift)
+  var u = int(key and TrunkMask)
   t.bits[u shr IntShift] = t.bits[u shr IntShift] or
       (BitScalar(1) shl (u and IntMask))
 
-proc exclImpl[A](s: var PackedSet[A], key: A) =
+proc exclImpl[A](s: var PackedSet[A], key: int64) =
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      if uint64(s.a[i]) == uint64(key):
+      if s.a[i] == key:
         s.a[i] = s.a[s.elems - 1]
         dec(s.elems)
         return
   else:
-    var t = packedSetGet(s, trunkKey(key))
+    var t = packedSetGet(s, key shr TrunkShift)
     if t != nil:
-      var u = trunkOffset(key)
+      var u = int(key and TrunkMask)
       t.bits[u shr IntShift] = t.bits[u shr IntShift] and
           not(BitScalar(1) shl (u and IntMask))
 
@@ -145,7 +144,7 @@ iterator items*[A](s: PackedSet[A]): A {.inline.} =
   ## Iterates over any included element of `s`.
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      yield s.a[i]
+      yield A(s.a[i])
   else:
     var r = s.head
     while r != nil:
@@ -206,11 +205,11 @@ proc contains*[A](s: PackedSet[A], key: A): bool =
   if s.elems <= s.a.len:
     result = false
     for i in 0..<s.elems:
-      if uint64(s.a[i]) == uint64(key): return true
+      if s.a[i] == toInt64(key): return true
   else:
-    var t = packedSetGet(s, trunkKey(key))
+    var t = packedSetGet(s, toInt64(key) shr TrunkShift)
     if t != nil:
-      var u = trunkOffset(key)
+      var u = int(toInt64(key) and TrunkMask)
       result = (t.bits[u shr IntShift] and
                 (BitScalar(1) shl (u and IntMask))) != 0
     else:
@@ -233,9 +232,9 @@ proc incl*[A](s: var PackedSet[A], key: A) =
 
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      if uint64(s.a[i]) == uint64(key): return
+      if s.a[i] == toInt64(key): return
     if s.elems < s.a.len:
-      s.a[s.elems] = key
+      s.a[s.elems] = toInt64(key)
       inc(s.elems)
       return
     newSeq(s.data, InitIntSetSize)
@@ -244,7 +243,7 @@ proc incl*[A](s: var PackedSet[A], key: A) =
       bitincl(s, s.a[i])
     s.elems = s.a.len + 1
     # fall through:
-  bitincl(s, key)
+  bitincl(s, toInt64(key))
 
 proc incl*[A](s: var PackedSet[A], other: PackedSet[A]) =
   ## Includes all elements from `other` into `s`.
@@ -298,18 +297,18 @@ proc containsOrIncl*[A](s: var PackedSet[A], key: A): bool =
 
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      if uint64(s.a[i]) == uint64(key):
+      if s.a[i] == toInt64(key):
         return true
     if s.elems < s.a.len:
-      s.a[s.elems] = key
+      s.a[s.elems] = toInt64(key)
       inc(s.elems)
     else:
       incl(s, key)
     result = false
   else:
-    var t = packedSetGet(s, trunkKey(key))
+    var t = packedSetGet(s, toInt64(key) shr TrunkShift)
     if t != nil:
-      var u = trunkOffset(key)
+      var u = int(toInt64(key) and TrunkMask)
       result = (t.bits[u shr IntShift] and BitScalar(1) shl (u and IntMask)) != 0
       if not result:
         t.bits[u shr IntShift] = t.bits[u shr IntShift] or
@@ -334,7 +333,7 @@ proc excl*[A](s: var PackedSet[A], key: A) =
     a.excl(99)
     assert len(a) == 0
 
-  exclImpl[A](s, key)
+  exclImpl[A](s, toInt64(key))
 
 proc excl*[A](s: var PackedSet[A], other: PackedSet[A]) =
   ## Excludes all elements from `other` from `s`.
@@ -386,7 +385,7 @@ proc missingOrExcl*[A](s: var PackedSet[A], key: A): bool =
     assert a.missingOrExcl(5) == true
 
   var count = s.len
-  exclImpl(s, key)
+  exclImpl(s, toInt64(key))
   result = count == s.len
 
 proc clear*[A](result: var PackedSet[A]) =
