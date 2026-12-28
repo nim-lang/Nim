@@ -647,10 +647,19 @@ proc merge*[T](result: var seq[T], x, y: openArray[T]) {.inline, since: (1, 5, 1
 proc product*[T](x: openArray[seq[T]]): seq[seq[T]] =
   ## Produces the Cartesian product of the array.
   ## Every element of the result is a combination of one element from each seq in `x`,
-  ## with the ith element coming from `x[i]`.
+  ## with the ith element coming from `x[i]`, except for the following special cases:
+  ##
+  ## * If `x` is empty, returns an empty sequence.
+  ## * If `x` contains exactly one sequence, returns `@x` unchanged.
+  ##   This includes a single empty sequence.
+  ##
+  ## These cases do not in general follow the mathematical definition.
   ##
   ## .. warning:: complexity may explode.
   runnableExamples:
+    assert product(newSeq[seq[int]]()) == newSeq[seq[int]]()
+    assert product(@[@[1, 2]]) == @[@[1, 2]]
+    assert product(@[newSeq[int]()]) == @[newSeq[int]()]
     assert product(@[@[1], @[2]]) == @[@[1, 2]]
     assert product(@[@["A", "K"], @["Q"]]) == @[@["K", "Q"], @["A", "Q"]]
   let xLen = x.len
