@@ -679,6 +679,13 @@ block: # ttimes
     doAssert initDuration(hours = 2, seconds = 10).inMinutes == 120
     doAssert initDuration(seconds = -2).inMicroseconds == -2_000_000
 
+  block: # toSecondsFloat
+    doAssert initDuration(seconds = 1, milliseconds = 500).toSecondsFloat == 1.5
+    doAssert initDuration(milliseconds = -500).toSecondsFloat == -0.5
+    doAssert initDuration(nanoseconds = -1).toSecondsFloat < 0.0
+    doAssert initDuration(nanoseconds = -1).toSecondsFloat > -2e-9
+    doAssert initDuration(seconds = -1, nanoseconds = 1).toSecondsFloat > -1.0
+
   block: # getIsoWeekAndYear
     doAssert getIsoWeekAndYear(initDateTime(04, mNov, 2019, 00, 00, 00)) == (isoweek: 45.IsoWeekRange, isoyear: 2019.IsoYear)
     doAssert initDateTime(dMon, 45, 2019.IsoYear, 00, 00, 00) == initDateTime(04, mNov, 2019, 00, 00, 00)
