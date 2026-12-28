@@ -108,7 +108,7 @@ proc intSetEnlarge[A](t: var PackedSet[A]) =
   t.max = ((t.max + 1) * 2) - 1
   newSeq(n, t.max + 1)
   for i in countup(0, oldMax):
-    if t.data[i] != nil: intSetRawInsert[A](t, n, t.data[i])
+    if t.data[i] != nil: intSetRawInsert(t, n, t.data[i])
   swap(t.data, n)
 
 proc intSetPut[A](t: var PackedSet[A], key: PsInt[A]): Trunk[PsInt[A]] =
@@ -132,7 +132,7 @@ proc intSetPut[A](t: var PackedSet[A], key: PsInt[A]): Trunk[PsInt[A]] =
 
 proc bitincl[A](s: var PackedSet[A], key: PsInt[A]) {.inline.} =
   var t = intSetPut[A](s, key shr TrunkShift)
-  var u = int(key and TrunkMask)
+  var u = key and TrunkMask
   t.bits[u shr IntShift] = t.bits[u shr IntShift] or
       (BitScalar(1) shl (u and IntMask))
 
@@ -146,7 +146,7 @@ proc exclImpl[A](s: var PackedSet[A], key: PsInt[A]) =
   else:
     var t = packedSetGet[A](s, key shr TrunkShift)
     if t != nil:
-      var u = int(key and TrunkMask)
+      var u = key and TrunkMask
       t.bits[u shr IntShift] = t.bits[u shr IntShift] and
           not(BitScalar(1) shl (u and IntMask))
 
@@ -226,7 +226,7 @@ proc contains*[A](s: PackedSet[A], key: A): bool =
   else:
     var t = packedSetGet[A](s, toRaw(key) shr TrunkShift)
     if t != nil:
-      var u = int(toRaw(key) and TrunkMask)
+      var u = toRaw(key) and TrunkMask
       result = (t.bits[u shr IntShift] and
                 (BitScalar(1) shl (u and IntMask))) != 0
     else:
@@ -325,7 +325,7 @@ proc containsOrIncl*[A](s: var PackedSet[A], key: A): bool =
   else:
     var t = packedSetGet[A](s, toRaw(key) shr TrunkShift)
     if t != nil:
-      var u = int(toRaw(key) and TrunkMask)
+      var u = toRaw(key) and TrunkMask
       result = (t.bits[u shr IntShift] and BitScalar(1) shl (u and IntMask)) != 0
       if not result:
         t.bits[u shr IntShift] = t.bits[u shr IntShift] or
