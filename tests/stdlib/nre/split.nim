@@ -18,6 +18,16 @@ block: # string splitting
     check("123".split(re"", maxsplit = 1) == @["123"])
     check("123".split(re"", maxsplit = -1) == @["1", "2", "3"])
 
+    # bug #22018: a limit of one means no splits, including captures.
+    check("1.2.3".split(re"\.", maxsplit = 1) == @["1.2.3"])
+    check("1.2.3".split(re"\.", maxsplit = 2) == @["1", "2.3"])
+    check("1.2.3".split(re"(\.)", maxsplit = 1) == @["1.2.3"])
+    check("1.2.3".split(re"(\.)", maxsplit = 2) == @["1", ".", "2.3"])
+    check("abc".split(re"x", maxsplit = 1) == @["abc"])
+    check("".split(re"x", maxsplit = 1) == @[""])
+    check("1.2.3".split(re"\.", maxsplit = 1, start = 2) == @["2.3"])
+    check("abc".split(re"", maxsplit = 1, start = 1) == @["bc"])
+
   block: # split with 0-length match
     check("12345".split(re("")) == @["1", "2", "3", "4", "5"])
     check("".split(re"") == newSeq[string]())

@@ -659,6 +659,10 @@ proc split*(str: string, pattern: Regex, maxSplit = -1, start = 0): seq[string] 
     #    `maxsplit - 1` times. This means that there will be `maxsplit`
     #    strings in the output seq.
     assert "1.2.3".split(re"\.", maxsplit = 2) == @["1", "2.3"]
+    assert "1.2.3".split(re"\.", maxsplit = 1) == @["1.2.3"]
+
+  if maxSplit == 1:
+    return @[str.substr(start)]
 
   result = @[]
   var lastIdx = start
