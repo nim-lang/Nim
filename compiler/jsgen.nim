@@ -361,6 +361,47 @@ proc getTemp(p: PProc, defineInLocals: bool = true): Rope =
   if defineInLocals:
     p.locals.add(p.indentLine("var $1;$n" % [result]))
 
+proc isOrderedScalar(t: PType): bool =
+  t != nil and t.skipTypes(abstractInst + {tyRange}).kind in
+    {tyBool, tyChar, tyEnum, tyInt..tyUInt64, tyFloat..tyFloat128}
+
+proc mayEmitOrderStatements(n: PNode): bool =
+  if n.typ != nil and n.typ.isCompileTimeOnly: return false
+  case n.kind
+  of nkIfExpr, nkIfStmt, nkCaseStmt, nkTryStmt, nkHiddenTryStmt, nkBlockExpr, nkBlockStmt:
+    return true
+  of nkStmtListExpr:
+    for i in 0..<n.len-1:
+      if n[i].kind notin {nkCommentStmt, nkEmpty}: return true
+  else:
+    discard
+  for child in n:
+    if mayEmitOrderStatements(child): return true
+  return false
+
+proc orderedValue(n: PNode): PNode =
+  if n.kind == nkExprColonExpr: n[1] else: n
+
+proc lastOrderedStatement(n: PNode; start: int): int =
+  ## Limit this prototype to scalar value lists. Mixed reference/value
+  ## lists need separate handling of copy and location semantics.
+  result = -1
+  for i in start..<n.len:
+    let val = orderedValue(n[i])
+    if not isOrderedScalar(val.typ): return -1
+    if mayEmitOrderStatements(val): result = i
+
+proc genOrderedScalar(p: PProc, n: PNode, r: var TCompRes; beforeStatements: bool) =
+  gen(p, n, r)
+  if beforeStatements and isOrderedScalar(n.typ) and
+      n.kind notin {nkCharLit..nkNilLit, nkIfExpr, nkIfStmt, nkCaseStmt,
+                    nkTryStmt, nkHiddenTryStmt} and r.typ != etyBaseIndex:
+    let tmp = getTemp(p)
+    lineF(p, "$1 = $2;$n", [tmp, r.rdLoc])
+    r.res = tmp
+    r.kind = resVal
+    r.tmpLoc = ""
+
 proc genAnd(p: PProc, a, b: PNode, r: var TCompRes) =
   assert r.kind == resNone
   var x, y: TCompRes = default(TCompRes)
@@ -575,7 +616,8 @@ proc signedTrimmer(size: BiggestInt): string =
 proc binaryUintExpr(p: PProc, n: PNode, r: var TCompRes, op: string,
                     reassign: static[bool] = false) =
   var x, y: TCompRes = default(TCompRes)
-  gen(p, n[1], x)
+  genOrderedScalar(p, n[1], x, not reassign and
+    isOrderedScalar(n[2].typ) and mayEmitOrderStatements(n[2]))
   gen(p, n[2], y)
   let size = n[1].typ.skipTypes(abstractRange).size
   # Math.imul is needed for 32-bit multiplication, as the exact product can
@@ -627,7 +669,8 @@ proc arithAux(p: PProc, n: PNode, r: var TCompRes, op: TMagic) =
   let i = ord(optOverflowCheck notin p.options)
   useMagic(p, jsMagics[op][i])
   if n.len > 2:
-    gen(p, n[1], x)
+    genOrderedScalar(p, n[1], x, op notin {mSucc, mPred} and
+      isOrderedScalar(n[2].typ) and mayEmitOrderStatements(n[2]))
     gen(p, n[2], y)
     xLoc = x.rdLoc
     yLoc = y.rdLoc
@@ -1823,7 +1866,8 @@ proc genVarOpenArrayArg(p: PProc, n: PNode, r: var TCompRes) =
   r.kind = resExpr
 
 proc genArg(p: PProc, n: PNode, param: PSym, r: var TCompRes;
-            emitted: ptr int = nil; skipVarOpenArray = false) =
+            emitted: ptr int = nil; skipVarOpenArray = false;
+            beforeStatements = false) =
   var a: TCompRes = default(TCompRes)
   if (not skipVarOpenArray) and param.typ != nil and param.typ.kind == tyVar and
       param.typ[0].kind == tyOpenArray:
@@ -1831,7 +1875,7 @@ proc genArg(p: PProc, n: PNode, param: PSym, r: var TCompRes;
     genVarOpenArrayArg(p, n, a)
     r.res.add(a.rdLoc)
     return
-  gen(p, n, a)
+  genOrderedScalar(p, n, a, beforeStatements)
   if skipTypes(param.typ, abstractVar).kind in {tyOpenArray, tyVarargs} and
       a.typ == etyBaseIndex:
     r.res.add("$1[$2]" % [a.address, a.res])
@@ -1864,6 +1908,16 @@ proc genArgs(p: PProc, n: PNode, r: var TCompRes; start=1) =
   assert(typ.kind == tyProc)
   assert(typ.len == typ.n.len)
   var emitted = start-1
+  var lastStmt = -1
+  if start == 1 and n[0].kind == nkSym and
+      n[0].sym.kind in {skProc, skFunc} and
+      {sfImportc, sfInfixCall} * n[0].sym.flags == {} and n.len == typ.len:
+    lastStmt = lastOrderedStatement(n, start)
+    if lastStmt >= 0:
+      for i in start..<n.len:
+        if not isOrderedScalar(typ[i]):
+          lastStmt = -1
+          break
 
   for i in start..<n.len:
     let it = n[i]
@@ -1877,7 +1931,7 @@ proc genArgs(p: PProc, n: PNode, r: var TCompRes; start=1) =
     if paramType.isNil:
       genArgNoParam(p, it, r)
     else:
-      genArg(p, it, paramType.sym, r, addr emitted)
+      genArg(p, it, paramType.sym, r, addr emitted, beforeStatements = i < lastStmt)
     inc emitted
     hasArgs = true
   r.res.add(")")
@@ -2400,9 +2454,10 @@ proc genJSArrayConstr(p: PProc, n: PNode, r: var TCompRes) =
   var a: TCompRes = default(TCompRes)
   r.res = rope("[")
   r.kind = resExpr
+  let lastStmt = lastOrderedStatement(n, 0)
   for i in 0 ..< n.len:
     if i > 0: r.res.add(", ")
-    gen(p, n[i], a)
+    genOrderedScalar(p, n[i], a, i < lastStmt)
     if a.typ == etyBaseIndex:
       r.res.addf("[$1, $2]", [a.address, a.res])
     else:
@@ -2666,9 +2721,10 @@ proc genArrayConstr(p: PProc, n: PNode, r: var TCompRes) =
     var a: TCompRes = default(TCompRes)
     r.res = "new $1([" % [rope(jsTyp)]
     r.kind = resExpr
+    let lastStmt = lastOrderedStatement(n, 0)
     for i in 0 ..< n.len:
       if i > 0: r.res.add(", ")
-      gen(p, n[i], a)
+      genOrderedScalar(p, n[i], a, i < lastStmt)
       r.res.add(a.res)
     r.res.add("])")
   else:
@@ -2678,11 +2734,12 @@ proc genTupleConstr(p: PProc, n: PNode, r: var TCompRes) =
   var a: TCompRes = default(TCompRes)
   r.res = rope("{")
   r.kind = resExpr
+  let lastStmt = lastOrderedStatement(n, 0)
   for i in 0..<n.len:
     if i > 0: r.res.add(", ")
     var it = n[i]
     if it.kind == nkExprColonExpr: it = it[1]
-    gen(p, it, a)
+    genOrderedScalar(p, it, a, i < lastStmt)
     let typ = it.typ.skipTypes(abstractInst)
     if a.typ == etyBaseIndex:
       r.res.addf("Field$#: [$#, $#]", [i.rope, a.address, a.res])
@@ -2698,12 +2755,13 @@ proc genObjConstr(p: PProc, n: PNode, r: var TCompRes) =
   r.kind = resExpr
   var initList : Rope = ""
   var fieldIDs = initIntSet()
+  let lastStmt = lastOrderedStatement(n, 1)
   for i in 1..<n.len:
     if i > 1: initList.add(", ")
     var it = n[i]
     internalAssert p.config, it.kind == nkExprColonExpr
     let val = it[1]
-    gen(p, val, a)
+    genOrderedScalar(p, val, a, i < lastStmt)
     var f = it[0].sym
     if f.loc.snippet == "": 
       ensureMutable f
