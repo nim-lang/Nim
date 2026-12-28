@@ -883,6 +883,20 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
     result = t
 
   of tyStatic:
+    # A resolved string length can still refer to the alias's parameter.
+    # Substitute it while the alias's type map is in scope.
+    let n = t.n
+    if cl.allowMetaTypes and n != nil and n.kind in nkCallKinds and n.len == 2 and
+        n[0].kind == nkSym and n[0].sym.magic == mLengthStr and
+        n[1].typ != nil and n[1].typ.kind == tyStatic and
+        n[1].typ.elementType.kind == tyString and cl.typeMap.lookup(n[1].typ) != nil:
+      result = instCopyType(cl, t)
+      result.n = prepareNode(cl, n)
+      let argument = result.n[1]
+      if argument.kind in {nkStrLit..nkTripleStrLit}:
+        result.n = newIntNode(nkIntLit, argument.strVal.len)
+        result.n.typ = t.base
+      return
     if cl.c.matchedConcept != nil:
       # allow concepts to not instantiate statics for now
       # they can't always infer them
