@@ -415,6 +415,23 @@ proc introduceNewLocalVars(c: PTransf, n: PNode): PNode =
 
 proc transformAsgn(c: PTransf, n: PNode): PNode =
   let rhs = n[1]
+  let lhs = n[0]
+
+  # Control-flow expressions can emit statements before the final
+  # assignment. Evaluate the index of a fixed array first so those statements
+  # cannot reorder or repeat its evaluation.
+  if lhs.kind == nkBracketExpr and lhs[0].kind == nkSym and
+      lhs[0].typ.skipTypes(abstractVar).kind == tyArray and
+      rhs.kind in {nkStmtListExpr, nkBlockExpr, nkIfExpr, nkCaseStmt,
+                   nkTryStmt, nkPragmaBlock} and not isConstExpr(lhs[1]):
+    let idx = newTemp(c, lhs[1].typ, lhs[1].info)
+    let def = newTree(nkIdentDefs, idx, newNodeI(nkEmpty, idx.info),
+                      transform(c, lhs[1]))
+    let dest = newTransNode(lhs)
+    dest[0] = transform(c, lhs[0])
+    dest[1] = idx
+    let asgn = newTreeI(nkAsgn, n.info, dest, transform(c, rhs))
+    return newTreeI(nkStmtList, n.info, newTree(nkLetSection, def), asgn)
 
   if rhs.kind != nkTupleConstr:
     return transformSons(c, n)
