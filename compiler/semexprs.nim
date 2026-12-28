@@ -3309,6 +3309,15 @@ proc isTypeTupleField(n: PNode): bool {.inline.} =
     # maybe check if `n` is an ident to ensure this is not a value with the generic param type?
 
 proc semTupleConstr(c: PContext, n: PNode, flags: TExprFlags; expectedType: PType = nil): PNode =
+  # The VM also represents a constant closure as a proc-typed tuple node.
+  # Rechecking a static argument must not reinterpret this as a tuple type.
+  let typ = n.typ.skipTypesOrNil(abstractInst)
+  if typ != nil and typ.kind == tyProc and typ.callConv == ccClosure and
+      n.len == 2 and n[0].kind == nkSym and n[1].kind == nkNilLit:
+    result = newNodeIT(nkClosure, n.info, n.typ)
+    result.add n[0]
+    result.add n[1]
+    return
   result = semTuplePositionsConstr(c, n, flags, expectedType)
   if result.typ.kind == tyFromExpr:
     # tyFromExpr is already ambivalent between types and values
