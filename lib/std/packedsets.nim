@@ -430,6 +430,9 @@ proc `=copy`*[A](dest: var PackedSet[A], src: PackedSet[A]) =
     dest.elems = src.elems
     newSeq(dest.data, src.data.len)
 
+    # `dest.head` is set last: it still has the old trunks, or those of `src`
+    # in a self-assignment.
+    var head: Trunk = nil
     var it = src.head
     while it != nil:
       var h = it.key and dest.max
@@ -438,12 +441,13 @@ proc `=copy`*[A](dest: var PackedSet[A], src: PackedSet[A]) =
       assert dest.data[h] == nil
       var n: Trunk
       new(n)
-      n.next = dest.head
+      n.next = head
       n.key = it.key
       n.bits = it.bits
-      dest.head = n
+      head = n
       dest.data[h] = n
       it = it.next
+    dest.head = head
 
 proc assign*[A](dest: var PackedSet[A], src: PackedSet[A]) {.inline, deprecated.} =
   ## Copies `src` to `dest`.

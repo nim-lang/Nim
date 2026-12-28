@@ -415,3 +415,21 @@ block packedSetModel:
     for t in 0 ..< 50: doAssert (2 * t + 1) * 512 in s
     doAssert s.len == 450
     doAssert 7 * 512 + 3 notin s
+
+  block assignmentReplacesTheOldElements: # bug #27145
+    var a = initPackedSet[int]()
+    for i in 1000 .. 1100: a.incl i
+    var b = initPackedSet[int]()
+    for i in 5000 .. 5100: b.incl i
+    a = b
+    doAssert a.len == 101
+    doAssert a == b
+    doAssert 1000 notin a
+    for x in a: doAssert x in 5000 .. 5100
+    a.incl 1
+    doAssert 1 notin b
+    # self-assignment
+    let p = addr a
+    p[] = a
+    doAssert a.len == 102
+    for i in 5000 .. 5100: doAssert i in a
