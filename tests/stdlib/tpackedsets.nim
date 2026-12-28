@@ -415,3 +415,86 @@ block packedSetModel:
     for t in 0 ..< 50: doAssert (2 * t + 1) * 512 in s
     doAssert s.len == 450
     doAssert 7 * 512 + 3 notin s
+
+block: # elements wider than `int` (32 bit targets) must not be truncated
+  proc check[T](base, distance: T) =
+    # the elements differ only by multiples of `distance`; 100 of them do not
+    # fit into the array that small sets use
+    for n in [3, 100]:
+      var s = initPackedSet[T]()
+      for i in 0..<n:
+        let x = base + T(i) * distance
+        doAssert x notin s
+        doAssert not s.containsOrIncl(x)
+        doAssert s.containsOrIncl(x)
+      doAssert s.len == n
+      let copy = s
+      for i in 0..<n:
+        let x = base + T(i) * distance
+        doAssert x in copy
+        doAssert not s.missingOrExcl(x)
+        doAssert x notin s
+      doAssert s.len == 0
+      var sum = T(0)
+      for x in copy: sum += (x - base) div distance
+      doAssert sum == T(n * (n - 1) div 2)
+
+  check(5'i64, 1'i64 shl 32)
+  check(-5'i64, -(1'i64 shl 32))
+  check(5'i64, 1'i64 shl 41)
+  check(7'i64, 3'i64)
+  check(5'u64, 1'u64 shl 32)
+  check(high(uint64) - (200'u64 shl 32), 1'u64 shl 32)
+  check(5, 1024)
+
+  type
+    WideId = distinct int64
+    WideRange = range[1'i64 shl 40 .. 1'i64 shl 50]
+  var ids = initPackedSet[WideId]()
+  var ranges = initPackedSet[WideRange]()
+  for i in 0'i64..<100:
+    doAssert not ids.containsOrIncl(WideId(5 + i shl 32))
+    doAssert WideId(5 + i shl 32) in ids
+    doAssert not ranges.containsOrIncl(WideRange((i + 1) shl 40))
+  type UnsignedId = distinct uint64
+  var uids = initPackedSet[UnsignedId]()
+  for i in 0'u64..<100:
+    doAssert not uids.containsOrIncl(UnsignedId(high(uint64) - i shl 32))
+    doAssert UnsignedId(high(uint64) - i shl 32) in uids
+  doAssert uids.len == 100
+  doAssert ids.len == 100
+  doAssert ranges.len == 100
+
+block: # integers narrower than `int`, over their whole range
+  proc check[T]() =
+    # 3 elements fit into the array that small sets use, 200 do not
+    for n in [3, 200]:
+      let step = (int64(high(T)) - int64(low(T))) div int64(n - 1)
+      var elems: seq[T] = @[]
+      for i in 0..<n: elems.add T(int64(low(T)) + int64(i) * step)
+      elems[^1] = high(T)
+
+      var s = initPackedSet[T]()
+      for x in elems:
+        doAssert x notin s
+        doAssert not s.containsOrIncl(x)
+        doAssert s.containsOrIncl(x)
+      doAssert s.len == n
+      doAssert low(T) in s
+      doAssert high(T) in s
+      doAssert sorted(toSeq(s.items)) == elems
+
+      let copy = s
+      for x in elems:
+        doAssert not s.missingOrExcl(x)
+        doAssert x notin s
+        doAssert x in copy
+      doAssert s.len == 0
+      doAssert copy.len == n
+
+  check[int8]()
+  check[int16]()
+  check[int32]()
+  check[uint8]()
+  check[uint16]()
+  check[uint32]()
