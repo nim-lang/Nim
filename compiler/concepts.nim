@@ -53,7 +53,8 @@ proc semConceptDecl(c: PContext; n: PNode): PNode =
   of nkCommentStmt:
     result = n
   else:
-    localError(c.config, n.info, "unexpected construct in the new-styled concept: " & renderTree(n))
+    localError(c.config, n.info,
+      "routine declaration expected in the new-styled concept, but found: " & renderTree(n))
     result = n
 
 proc semConceptDeclaration*(c: PContext; n: PNode): PNode =
