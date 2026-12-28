@@ -165,7 +165,6 @@ iterator items*[A](s: PackedSet[A]): A {.inline.} =
   else:
     var r = s.head
     while r != nil:
-      let start = r.key shl TrunkShift
       var i = 0
       while i <= high(r.bits):
         var w: uint = r.bits[i]
@@ -174,7 +173,7 @@ iterator items*[A](s: PackedSet[A]): A {.inline.} =
         var j = 0
         while w != 0: # test all remaining bits for zero
           if (w and 1) != 0: # the bit is set!
-            yield A(start or (i shl IntShift +% j))
+            yield A((r.key shl TrunkShift) or (i shl IntShift +% j))
           inc(j)
           w = w shr 1
         inc(i)
