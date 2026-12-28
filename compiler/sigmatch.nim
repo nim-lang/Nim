@@ -13,7 +13,7 @@
 import
   ast, astalgo, semdata, types, msgs, renderer, lookups, semtypinst,
   magicsys, idents, lexer, options, parampatterns, trees,
-  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable
+  linter, lineinfos, lowerings, modulegraphs, concepts, layeredtable, semfold
 
 import std/[intsets, strutils, tables]
 
@@ -1014,6 +1014,40 @@ proc shouldSkipDistinct(m: TCandidate; rules: PNode, callIdent: PIdent): bool =
       if considerQuotedIdent(m.c, r) == callIdent: return false
     return true
 
+proc foldKnownStatic(c: TCandidate, n: PNode): tuple[complete: bool, value: PNode] =
+  # A complete but invalid expression must not enter inverse inference.
+  const strings = {nkStrLit..nkTripleStrLit}
+  if n == nil or n.typ == nil: return
+  let typ = n.typ.skipTypes({tyStatic})
+  if n.kind == nkSym and n.typ.kind == tyStatic:
+    let bound = lookup(c.bindings, n.typ)
+    let value = if bound != nil: bound.n else: n.typ.n
+    if value != nil and value.kind in {nkIntLit} + strings: return (true, value)
+  if (n.kind == nkIntLit and typ.kind in {tyInt, tyEnum, tyBool}) or
+      (n.kind in strings and typ.kind == tyString): return (true, n)
+  let magic = n.getMagic
+  let accepted = case magic
+    of mAddI, mSubI, mMulI, mDivI, mShlI, mShrI, mAshrI: n.len == 3 and typ.kind == tyInt
+    of mSucc, mPred: n.len == 3 and typ.kind in {tyInt, tyEnum}
+    of mUnaryMinusI, mUnaryPlusI, mLengthStr: n.len == 2 and typ.kind == tyInt
+    of mNot: n.len == 2 and typ.kind == tyBool
+    of mConStrStr: n.len == 3 and typ.kind == tyString
+    else: false
+  if not accepted: return
+  let a = foldKnownStatic(c, n[1])
+  if not a.complete: return
+  let b = if n.len == 3: foldKnownStatic(c, n[2]) else: (complete: true, value: PNode(nil))
+  if not b.complete: return
+  if a.value == nil or (n.len == 3 and b.value == nil): return (true, nil)
+  let stringOp = magic in {mConStrStr, mLengthStr}
+  let kinds = if stringOp: strings else: {nkIntLit}
+  if a.value.kind notin kinds or (n.len == 3 and b.value.kind notin kinds):
+    return (stringOp, nil)
+  let call = copyNode(n)
+  call.typ = typ
+  discard getSize(c.c.config, typ)
+  result = (true, evalOp(magic, call, a.value, b.value, nil, c.c.idgen, c.c.graph))
+
 proc tryResolvingStaticExpr(c: var TCandidate, n: PNode,
                             allowUnresolved = false,
                             allowCalls = false,
@@ -1049,6 +1083,10 @@ proc inferStaticParam*(c: var TCandidate, lhs: PNode, rhs: BiggestInt): bool =
   #   inferred. The result will be bound to the original static type
   #   in the TCandidate.
   #
+  let known = foldKnownStatic(c, lhs)
+  if known.complete:
+    return known.value != nil and known.value.kind == nkIntLit and known.value.intVal == rhs
+
   if lhs.kind in nkCallKinds and lhs[0].kind == nkSym:
     case lhs[0].sym.magic
     of mAddI, mAddU, mInc, mSucc:
@@ -2177,10 +2215,13 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
           result = typeRel(c, f.base, a, flags)
           if result != isNone and f.n != nil:
             var r = tryResolvingStaticExpr(c, f.n)
-            if r == nil: r = f.n
+            if r == nil:
+              let known = foldKnownStatic(c, prepareTypesInBody(c.c, c.bindings, f.n))
+              r = if known.complete: known.value else: f.n
+              if r == nil: return isNone
             if not staticValueEquivalent(r, aOrig.n) and
-                not (aOrig.n != nil and aOrig.n.kind == nkIntLit and
-                  inferStaticParam(c, r, aOrig.n.intVal)):
+                not (r.kind in nkCallKinds + {nkSym} and aOrig.n != nil and
+                  aOrig.n.kind == nkIntLit and inferStaticParam(c, r, aOrig.n.intVal)):
               result = isNone
         elif f.base.kind == tyGenericParam:
           # Handling things like `type A[T; Y: static T] = object`
@@ -2277,6 +2318,11 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
   of tyFromExpr:
     # fix the expression, so it contains the already instantiated types
     if f.n == nil or f.n.kind == nkEmpty: return isGeneric
+    if aOrig.kind == tyStatic and a.kind == tyBool and aOrig.n != nil and
+        f.n.getMagic == mNot:
+      let known = foldKnownStatic(c, prepareTypesInBody(c.c, c.bindings, f.n))
+      if known.complete:
+        return if known.value != nil and staticValueEquivalent(known.value, aOrig.n): isGeneric else: isNone
     if c.c.inGenericContext > 0:
       # need to delay until instantiation
       # also prevent infinite recursion below
@@ -2289,6 +2335,9 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
     if reevaluated == nil:
       # the expression has no type, e.g. a proc returning `typedesc` (#25152)
       return isNone
+    if aOrig.kind == tyStatic and aOrig.n != nil and reevaluated.n == nil:
+      let known = foldKnownStatic(c, instantiated)
+      if known.complete and known.value == nil: return isNone
     case reevaluated.kind
     of tyFromExpr:
       # not resolved
