@@ -2286,6 +2286,7 @@ proc parseTypeClass(p: var Parser): PNode =
   #| conceptDecl = 'concept' COMMENT? (conceptParam ^* ',')? pragma? ('of' typeDesc ^* ',')?
   #|               COMMENT? (&IND{>} stmt)?
   result = newNodeP(nkTypeClassTy, p)
+  let conceptTok = p.tok
   getTok(p)
   if p.tok.tokType == tkComment:
     skipComment(p, result)
@@ -2323,8 +2324,13 @@ proc parseTypeClass(p: var Parser): PNode =
   if not realInd(p):
     let hasParents = result[2].kind != nkEmpty
     if result.isNewStyleConcept and not hasParents:
-      parMessage(p, "routine expected, but found '$1' (empty new-styled concepts are not allowed)", p.tok)
-    result.add(p.emptyNode)
+      lexMessageTok(p.lex, errGenerated, conceptTok,
+        "empty new-styled concept: expected at least one routine declaration")
+      # The parser has already diagnosed the missing body. Recover with an
+      # empty statement list rather than another invalid construct.
+      result.add(newNodeI(nkStmtList, result.info))
+    else:
+      result.add(p.emptyNode)
   else:
     result.add(parseStmt(p))
   setEndInfo()
