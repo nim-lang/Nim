@@ -183,6 +183,8 @@ template clearImpl() {.dirty.} =
       if t.data[i].hcode == 0:
         continue
       t.data[i].hcode = 0
+    else:
+      t.data[i].val = 0 # val == 0 marks an empty CountTable slot
     resetImpl(t.data[i])
   t.counter = 0
 

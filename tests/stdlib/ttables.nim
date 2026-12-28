@@ -331,6 +331,27 @@ block countTableWithoutInit:
   merge(d, e)
   doAssert d["f"] == 7
 
+block: # issue #27143
+  var a = toCountTable([1, 1, 1, 2])
+  a.clear()
+  doAssert a.len == 0
+  doAssert a[1] == 0 and 2 notin a
+  a.inc(1)
+  doAssert a[1] == 1
+
+  var b = newCountTable(["a", "a", "b"])
+  b.clear()
+  doAssert b.len == 0
+  doAssert "a" notin b
+  b.inc("a")
+  doAssert b["a"] == 1
+
+  var c = toCountTable("aab")
+  c.sort()
+  c.clear()
+  c.inc('a')
+  doAssert c['a'] == 1
+
 block: # issue #23587
   type
     A = proc ()
