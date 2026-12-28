@@ -272,6 +272,9 @@ parameter and result types, not just their source-level shape. Use
   works without single-quoting.
 - `std/uri`: The `?` operator now appends query parameters to an existing query
   string instead of replacing it. Fixes [#19782](https://github.com/nim-lang/Nim/issues/19782).
+- `std/jsonutils`: added `Joptions.allowMissingNullFields` to accept missing nullable
+  fields while requiring other keys, and `ToJsonOptions.skipNullFields` to omit null
+  fields when encoding objects and named tuples.
 - `std/jsonutils`: `fromJson` now throws an exception when converting to `array`/`seq` if the JSON isn't an array instead of silently failing
 - `std/jsonutils`: `fromJson` for `HashSet`, `OrderedSet`, `Table` and `OrderedTable` now raises
   `ValueError` (via `checkJson`) when the JSON has the wrong kind, instead of an `AssertionDefect`
