@@ -295,6 +295,9 @@ parameter and result types, not just their source-level shape. Use
   `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
   `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
 
+- `terminal.eraseScreen` now moves the cursor to home, as documented. Outside
+  Windows the cursor did not move; on Windows only its column was reset.
+
 ## Language changes
 
 - An experimental option `--experimental:typeBoundOps` has been added that
