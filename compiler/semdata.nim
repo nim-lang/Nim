@@ -170,6 +170,7 @@ type
     compilesContextIdGenerator*: int
     inGenericInst*: int        # > 0 if we are instantiating a generic
     converters*: seq[PSym]
+    genericConverterResults*: Table[ItemId, bool]
     patterns*: seq[PSym]       # sequence of pattern matchers
     optionStack*: seq[POptionEntry]
     libs*: seq[PLib]           # all libs used by this module
