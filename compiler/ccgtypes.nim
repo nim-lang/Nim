@@ -482,6 +482,10 @@ proc getTypeForward(m: BModule; typ: PType; sig: SigHash): Rope =
     if not isImportedType(concrete):
       addForwardStructFormat(m, structOrUnion(typ), result)
     else:
+      # an imported type cannot be forward declared: its header declares it,
+      # exactly as for the full description in `getTypeDescAux`
+      if concrete.sym != nil: useHeader(m, concrete.sym)
+      if typ != concrete and typ.sym != nil: useHeader(m, typ.sym)
       pushType(m, concrete)
     doAssert m.forwTypeCache[sig] == result
   else: internalError(m.config, "getTypeForward(" & $typ.kind & ')')

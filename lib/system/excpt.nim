@@ -507,6 +507,9 @@ when gotoBasedExceptions:
     ## It also must be called at the end of every thread to ensure no
     ## error is swallowed.
     if nimInErrorMode and currException != nil:
+      # Leave the error mode first, otherwise the error checks after the calls
+      # below return early and `rawQuit` is never reached.
+      nimInErrorMode = false
       reportUnhandledError(currException)
       currException = nil
       rawQuit(1)

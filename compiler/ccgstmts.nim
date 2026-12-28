@@ -1930,7 +1930,8 @@ proc genDiscriminantCheck(p: BProc, a, tmp: TLoc, objtype: PType,
   if not containsOrIncl(p.module.declaredThings, field.id):
     p.module.s[cfsVars].addDeclWithVisibility(Extern):
       discriminatorTableDecl(p.module, t, field, p.module.s[cfsVars])
-  let lit = cIntLiteral(toInt64(lengthOrd(p.config, field.typ))+1)
+  # the table has one more entry than this: the last one is for the `else` branch
+  let lit = cIntLiteral(toInt64(lengthOrd(p.config, field.typ)))
   let ra = rdLoc(a)
   let rtmp = rdLoc(tmp)
   let dn = discriminatorTableName(p.module, t, field)

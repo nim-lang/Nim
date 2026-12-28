@@ -1006,7 +1006,8 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       elif result.n != nil and t.kind == tyObject and result.state != Sealed and
           result.itemId.module == cl.c.idgen.module.int:
         # Invalidate the type size as we may alter its structure
-        result.size = -1
+        if result.size != szIllegalRecursion:
+          result.size = -1
         result.n = replaceObjBranches(cl, result.n)
 
 proc initTypeVars*(p: PContext, typeMap: LayeredIdTable, info: TLineInfo;

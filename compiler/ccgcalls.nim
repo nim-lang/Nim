@@ -35,7 +35,7 @@ proc canRaiseDisp(p: BProc; n: PNode): bool =
     # compiled again for that (the main module cannot be), so it checks for an
     # error whatever the proc does today.
     result = true
-  elif n.kind == nkSym and {sfNeverRaises, sfImportc, sfCompilerProc} * n.sym.flags != {}:
+  elif n.kind == nkSym and {sfNeverRaises, sfCompilerProc} * n.sym.flags != {}:
     result = false
   elif optPanics in p.config.globalOptions or
       (n.kind == nkSym and sfSystemModule in getModule(n.sym).flags and

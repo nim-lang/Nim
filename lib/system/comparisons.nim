@@ -246,10 +246,30 @@ proc min*(x, y: int32): int32 {.magic: "MinI", noSideEffect.} =
 proc min*(x, y: int64): int64 {.magic: "MinI", noSideEffect.} =
   ## The minimum value of two integers.
   if x <= y: x else: y
-proc min*(x, y: float32): float32 {.noSideEffect, inline.} =
-  if x <= y or y != y: x else: y
-proc min*(x, y: float64): float64 {.noSideEffect, inline.} =
-  if x <= y or y != y: x else: y
+when defined(nimLegacyMinNum):
+  proc min*(x, y: float32): float32 {.noSideEffect, inline.} =
+    if x <= y or y != y: x else: y
+  proc min*(x, y: float64): float64 {.noSideEffect, inline.} =
+    if x <= y or y != y: x else: y
+else:
+  proc min*(x, y: float32): float32 {.noSideEffect, inline.} =
+    ## IEEE 754-2019 `minimum`: a NaN operand propagates, and the zero tie
+    ## returns -0.
+    if x != x: x
+    elif y != y: y
+    elif x < y: x
+    elif y < x: y
+    else: cast[float32](cast[uint32](x) or cast[uint32](y))
+      # x == y: identical bits, except for the zeros, where the sign decides
+  proc min*(x, y: float64): float64 {.noSideEffect, inline.} =
+    ## IEEE 754-2019 `minimum`: a NaN operand propagates, and the zero tie
+    ## returns -0.
+    if x != x: x
+    elif y != y: y
+    elif x < y: x
+    elif y < x: y
+    else: cast[float64](cast[uint64](x) or cast[uint64](y))
+      # x == y: identical bits, except for the zeros, where the sign decides
 proc min*[T: not SomeFloat](x, y: T): T {.inline.} =
   ## Generic minimum operator of 2 values based on `<=`.
   if x <= y: x else: y
@@ -265,10 +285,30 @@ proc max*(x, y: int32): int32 {.magic: "MaxI", noSideEffect.} =
 proc max*(x, y: int64): int64 {.magic: "MaxI", noSideEffect.} =
   ## The maximum value of two integers.
   if y <= x: x else: y
-proc max*(x, y: float32): float32 {.noSideEffect, inline.} =
-  if y <= x or y != y: x else: y
-proc max*(x, y: float64): float64 {.noSideEffect, inline.} =
-  if y <= x or y != y: x else: y
+when defined(nimLegacyMinNum):
+  proc max*(x, y: float32): float32 {.noSideEffect, inline.} =
+    if y <= x or y != y: x else: y
+  proc max*(x, y: float64): float64 {.noSideEffect, inline.} =
+    if y <= x or y != y: x else: y
+else:
+  proc max*(x, y: float32): float32 {.noSideEffect, inline.} =
+    ## IEEE 754-2019 `maximum`: a NaN operand propagates, and the zero tie
+    ## returns +0.
+    if x != x: x
+    elif y != y: y
+    elif y < x: x
+    elif x < y: y
+    else: cast[float32](cast[uint32](x) and cast[uint32](y))
+      # x == y: identical bits, except for the zeros, where the sign decides
+  proc max*(x, y: float64): float64 {.noSideEffect, inline.} =
+    ## IEEE 754-2019 `maximum`: a NaN operand propagates, and the zero tie
+    ## returns +0.
+    if x != x: x
+    elif y != y: y
+    elif y < x: x
+    elif x < y: y
+    else: cast[float64](cast[uint64](x) and cast[uint64](y))
+      # x == y: identical bits, except for the zeros, where the sign decides
 proc max*[T: not SomeFloat](x, y: T): T {.inline.} =
   ## Generic maximum operator of 2 values based on `<=`.
   if y <= x: x else: y

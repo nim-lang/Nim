@@ -20,3 +20,9 @@ doAssert theCookies == [expected, expected, expected]
 let table = parseCookies("uid=1; kp=2")
 doAssert table["uid"] == "1"
 doAssert table["kp"] == "2"
+
+block: # bug #27136
+  let table = parseCookies("foo; session=abc; bar;kp=2; baz")
+  doAssert table.len == 2
+  doAssert table["session"] == "abc"
+  doAssert table["kp"] == "2"
