@@ -3038,6 +3038,7 @@ proc genSlice(p: BProc; e: PNode; d: var TLoc) =
   let mark = p.strSyncs.len
   let (x, y) = genOpenArraySlice(p, e, e.typ, e.typ.elementType,
     prepareForMutation = e.secondSon.kind == nkHiddenDeref and
+                         e.secondSon.firstSon.typ.skipTypes(abstractInst).kind != tyLent and
                          e.secondSon.typ.skipTypes(abstractInst).kind == tyString and
                          p.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc})
   if d.k == locNone: d = getTemp(p, e.typ)
