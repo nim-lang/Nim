@@ -541,3 +541,31 @@ block: # elements that cannot be copied
     doAssert NoCopy(1) in copy
 
   for n in [3, 100]: check(n)
+
+block: # sets in the VM
+  proc check[T](base, step: T) =
+    # 3 elements fit into the array that small sets use, 100 do not
+    for n in [3, 100]:
+      var s = initPackedSet[T]()
+      for i in 0..<n: s.incl base + T(i) * step
+      doAssert s.len == n
+      for i in 0..<n: doAssert base + T(i) * step in s
+      doAssert base + step div 2 notin s
+      var sum = 0
+      for x in s: sum += int((x - base) div step)
+      doAssert sum == n * (n - 1) div 2
+      var copy = s
+      doAssert not copy.missingOrExcl(base)
+      doAssert base notin copy
+      doAssert base in s
+      copy.incl base
+      doAssert copy == s
+
+  static:
+    check(5, 1024)
+    check(5'i64, 1'i64 shl 32)
+    check(5'i64, 1'i64 shl 41)
+    check(-5'i64, -(1'i64 shl 32))
+    check(high(uint64) - (200'u64 shl 32), 1'u64 shl 32)
+    check(high(uint32) - 200_000'u32, 1000'u32)
+    check(low(int16), 300'i16)
