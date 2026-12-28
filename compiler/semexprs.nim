@@ -510,11 +510,20 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
   if isSymChoice(op) and op[0].sym.kind notin routineKinds:
     # T(foo) disambiguation syntax only allowed for routines
     op = semSymChoice(c, op)
+  var inferredTarget = false
   if targetType.kind != tyGenericParam and targetType.isMetaType:
-    let final = inferWithMetatype(c, targetType, op, true)
-    result.add final
-    result.typ = final.typ
-    return
+    # work on a copy: the inference overwrites the type of the node it matched
+    let final = inferWithMetatype(c, targetType, copyTree(op), true)
+    if final.typ == nil or final.typ.isMetaType or final.typ.kind == tyError or
+        isSymChoice(op):
+      result.add final
+      result.typ = final.typ
+      return
+    # continue with the instantiated target so that it is checked and
+    # converted like any other conversion, `GenProcType(nimcallProc)` needs
+    # a closure (#13427):
+    targetType = final.typ
+    inferredTarget = true
 
   result.typ = targetType
   # XXX op is overwritten later on, this is likely added too early
@@ -540,7 +549,7 @@ proc semConv(c: PContext, n: PNode; flags: TExprFlags = {}, expectedType: PType 
       # `opExpected != nil` means the operand is a sum type constructor that
       # was resolved using the conversion's own target type, so the type
       # equality was produced by the conversion and it is not pointless:
-      if efNoSem2Check notin flags and opExpected == nil:
+      if efNoSem2Check notin flags and (opExpected == nil or not inferredTarget):
         message(c.config, n.info, hintConvFromXtoItselfNotNeeded, result.typ.typeToString)
     of convNotLegal:
       result = fitNode(c, result.typ, result[1], result.info)
@@ -2913,8 +2922,8 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
           let scoped = not isTopLevel(c)
           if scoped: openScope(c)
           it[1] = semNimvmBranch(c, it[1], flags)
-          if scoped: closeScope(c)
           typ = commonType(c, typ, it[1].typ)
+          if scoped: closeScope(c)
         result = n # when nimvm is not elimited until codegen
       elif c.inGenericContext > 0:
         let e = semExprWithType(c, it[0])
@@ -2944,11 +2953,14 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
         discard
       elif result == nil or whenNimvm:
         if semCheck:
-          it[0] = if whenNimvm: semNimvmBranch(c, it[0], flags)
-                  else: semExpr(c, it[0], flags)
-          typ = commonType(c, typ, it[0].typ)
-          if typ != nil and typ.kind != tyUntyped:
-            it[0] = fitNode(c, typ, it[0], it[0].info)
+          if whenNimvm:
+            it[0] = semNimvmBranch(c, it[0], flags)
+            typ = commonType(c, typ, it[0])
+          else:
+            it[0] = semExpr(c, it[0], flags)
+            typ = commonType(c, typ, it[0].typ)
+            if typ != nil and typ.kind != tyUntyped:
+              it[0] = fitNode(c, typ, it[0], it[0].info)
         if result == nil:
           result = it[0]
     else: illFormedAst(n, c.config)
@@ -2959,6 +2971,15 @@ proc semWhen(c: PContext, n: PNode, semCheck = true): PNode =
   if result == nil:
     result = newNodeI(nkEmpty, n.info)
   if whenNimvm:
+    if semCheck:
+      # type the branches like the branches of an `if` (#13450):
+      if isEmptyType(typ) or typ.kind in {tyNil, tyUntyped} or n.len == 1:
+        for it in n: discardCheck(c, it.lastSon, flags)
+        typ = nil
+      else:
+        for it in n:
+          if not endsInNoReturn(it.lastSon):
+            it[^1] = fitNode(c, typ, it.lastSon, it.lastSon.info)
     result.typ = typ
     if n.len == 1:
       result.add(newTree(nkElse, newNode(nkStmtList)))
