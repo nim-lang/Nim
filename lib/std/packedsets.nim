@@ -69,24 +69,30 @@ proc mustRehash[T](t: T): bool {.inline.} =
   assert length > t.counter
   result = (length * 2 < t.counter * 3) or (length - t.counter < 4)
 
-proc trunkHash[K](key: K): Hash {.inline.} =
-  # `int64` keys are wider than `Hash` on 32 bit targets: fold the high half
-  # in, or keys that differ only there would all share one probe sequence
-  when sizeof(K) > sizeof(Hash): cast[Hash](key xor (key shr 32))
-  else: cast[Hash](key)
-
 {.push overflowChecks: off.}
-proc nextTry(h, maxHash: Hash, perturb: var Hash): Hash {.inline.} =
+proc nextTry[K](h, maxHash: Hash, perturb: var K): Hash {.inline.} =
+  # `perturb` starts as the whole key: `int64` keys on 32 bit targets keep
+  # their high half in it, which the shifts bring into the probe sequence.
+  # Folding the key into a `Hash` instead lets distinct keys share a probe
+  # sequence for good, and the set degrades to linear lists.
   const PERTURB_SHIFT = 5
-  var perturb2 = cast[uint](perturb) shr PERTURB_SHIFT
-  perturb = cast[Hash](perturb2)
-  # Overflow is intentional: only the low bits selected by maxHash are used.
-  result = ((5 * h) + 1 + perturb) and maxHash
+  when sizeof(K) > sizeof(Hash):
+    perturb = cast[K](cast[uint64](perturb) shr PERTURB_SHIFT)
+    # only the low bits selected by maxHash are used
+    result = ((5 * h) + 1 + Hash(perturb and K(maxHash))) and maxHash
+  else:
+    var perturb2 = cast[uint](perturb) shr PERTURB_SHIFT
+    perturb = cast[Hash](perturb2)
+    # Overflow is intentional: only the low bits selected by maxHash are used.
+    result = ((5 * h) + 1 + perturb) and maxHash
 {.pop.}
 
+template firstTry[K](key: K, maxHash: Hash): Hash =
+  Hash(key and K(maxHash))
+
 proc packedSetGet[A](t: PackedSet[A], key: PsInt[A]): Trunk[PsInt[A]] =
-  var perturb = trunkHash(key)
-  var h = perturb and t.max
+  var perturb = key
+  var h = firstTry(key, t.max)
   while t.data[h] != nil:
     if t.data[h].key == key:
       return t.data[h]
@@ -94,8 +100,8 @@ proc packedSetGet[A](t: PackedSet[A], key: PsInt[A]): Trunk[PsInt[A]] =
   result = nil
 
 proc intSetRawInsert[A](t: PackedSet[A], data: var TrunkSeq[A], desc: Trunk[PsInt[A]]) =
-  var perturb = trunkHash(desc.key)
-  var h = perturb and t.max
+  var perturb = desc.key
+  var h = firstTry(desc.key, t.max)
   while data[h] != nil:
     assert data[h] != desc
     h = nextTry(h, t.max, perturb)
@@ -112,16 +118,16 @@ proc intSetEnlarge[A](t: var PackedSet[A]) =
   swap(t.data, n)
 
 proc intSetPut[A](t: var PackedSet[A], key: PsInt[A]): Trunk[PsInt[A]] =
-  var perturb = trunkHash(key)
-  var h = perturb and t.max
+  var perturb = key
+  var h = firstTry(key, t.max)
   while t.data[h] != nil:
     if t.data[h].key == key:
       return t.data[h]
     h = nextTry(h, t.max, perturb)
   if mustRehash(t): intSetEnlarge(t)
   inc(t.counter)
-  perturb = trunkHash(key)
-  h = perturb and t.max
+  perturb = key
+  h = firstTry(key, t.max)
   while t.data[h] != nil: h = nextTry(h, t.max, perturb)
   assert t.data[h] == nil
   new(result)
@@ -451,8 +457,8 @@ proc `=copy`*[A](dest: var PackedSet[A], src: PackedSet[A]) =
 
     var it = src.head
     while it != nil:
-      var perturb = trunkHash(it.key)
-      var h = perturb and dest.max
+      var perturb = it.key
+      var h = firstTry(it.key, dest.max)
       while dest.data[h] != nil: h = nextTry(h, dest.max, perturb)
       assert dest.data[h] == nil
       var n: Trunk[PsInt[A]]
