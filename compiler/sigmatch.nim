@@ -2727,7 +2727,15 @@ proc paramTypesMatchAux(m: var TCandidate, f, a: PType,
     #  because in that case there is no point in continuing.
     var instantiationCounter = 0
     var lastBindingCount = -1
-    while r in {isBothMetaConvertible, isInferred, isInferredConvertible} and
+    # A preceding argument may already have bound a generic routine's
+    # parameters. The type relation then reports a concrete match, but the
+    # routine symbol still needs to be instantiated for code generation.
+    while (r in {isBothMetaConvertible, isInferred, isInferredConvertible} or
+        (a.kind == tyProc and instantiationCounter == 0 and arg.kind == nkSym and
+         r in {isEqual, isGeneric, isConvertible} and arg.sym.isGenericRoutineStrict and
+         m.bindings.currentLen != 0 and
+         (f.skipTypes(abstractInst).kind == tyProc or
+          (f.kind == tyGenericInvocation and f.reduceToBase.kind == tyProc)))) and
         lastBindingCount != m.bindings.currentLen and
         instantiationCounter < 100:
       lastBindingCount = m.bindings.currentLen
