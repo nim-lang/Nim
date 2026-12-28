@@ -1702,10 +1702,11 @@ proc genSym(p: PProc, n: PNode, r: var TCompRes) =
   var s = n.sym
   case s.kind
   of skVar, skLet, skParam, skTemp, skResult, skForVar:
+    if {sfCompileTime, sfGlobal} <= s.flags:
+      # `genVarStmt` emits nothing for it, it is declared on first use
+      genConstant(p, s)
     if s.loc.snippet == "":
       internalError(p.config, n.info, "symbol has no generated name: " & s.name.s)
-    if sfCompileTime in s.flags:
-      genVarInit(p, s, if s.astdef != nil: s.astdef else: newNodeI(nkEmpty, s.info))
     if jsNoLambdaLifting in p.config.legacyFeatures and s.kind == skParam:
       genCopyForParamIfNeeded(p, n)
     let k = mapType(p, s.typ)
@@ -2247,7 +2248,7 @@ proc genConstant(p: PProc, c: PSym) =
   if lfNoDecl notin c.loc.flags and not p.g.generatedSyms.containsOrIncl(c.id):
     let oldBody = move p.body
     #genLineDir(p, c.astdef)
-    genVarInit(p, c, c.astdef)
+    genVarInit(p, c, if c.astdef != nil: c.astdef else: newNodeI(nkEmpty, c.info))
     p.g.constants.add(p.body)
     p.body = oldBody
 
