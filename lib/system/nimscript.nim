@@ -57,11 +57,34 @@ proc warningImpl(arg, orig: string) = discard
 proc hintImpl(arg, orig: string) = discard
 
 proc paramStr*(i: int): string =
-  ## Retrieves the `i`'th command line parameter.
+  ## Retrieves the `i`'th argument of the current NimScript.
+  ##
+  ## Index 0 is the script file (for stdin scripts, the compiler's synthetic
+  ## stdin filename), and `1..paramCount()` are the arguments passed to the script.
+  ##
+  ## Use `compilerParamStr` for the Nim compiler's own command line.
   builtin
 
 proc paramCount*(): int =
-  ## Retrieves the number of command line parameters.
+  ## Retrieves the number of arguments passed to the current NimScript.
+  ##
+  ## Use `compilerParamCount` for the Nim compiler's own command line.
+  builtin
+
+proc compilerParamStr*(i: int): string =
+  ## Retrieves the `i`'th command line parameter of the Nim compiler process
+  ## that is evaluating this script.
+  ##
+  ## Index 0 is the compiler executable and `1..compilerParamCount()` are the
+  ## compiler's command line arguments. Use `paramStr` for the current script's
+  ## arguments.
+  builtin
+
+proc compilerParamCount*(): int =
+  ## Retrieves the number of command line parameters passed to the Nim compiler
+  ## process that is evaluating this script, excluding the executable.
+  ##
+  ## Use `paramCount` for the current script's arguments.
   builtin
 
 proc switch*(key: string, val="") =

@@ -1,6 +1,6 @@
 mode = ScriptMode.Verbose
 
-case paramStr(3):
+case paramStr(1):
   of "test1":
     #543
     block:

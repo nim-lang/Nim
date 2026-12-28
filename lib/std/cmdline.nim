@@ -285,6 +285,10 @@ when declared(paramCount) or defined(nimdoc):
     ## This returns **only** the parameters. If you want to get the application
     ## executable filename, call `getAppFilename() <os.html#getAppFilename>`_.
     ##
+    ## In NimScript, this returns the arguments passed to the script after the
+    ## script file; the compiler's own arguments are available through
+    ## `compilerParamStr` and `compilerParamCount`.
+    ##
     ## **Availability**: On Posix there is no portable way to get the command
     ## line from a DLL and thus the proc isn't defined in this environment. You
     ## can test for its availability with `declared()

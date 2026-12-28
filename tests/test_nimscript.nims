@@ -134,8 +134,18 @@ block:  # cpDir, cpFile, dirExists, fileExists, mkDir, mvDir, mvFile, rmDir, rmF
   rmDir(dname)
 
 block:
-  # check parseopt can get command line:
-  discard initOptParser()
+  doAssert paramCount() == 0
+  doAssert paramStr(0).len > 0
+  doAssert commandLineParams().len == 0
+  doAssert compilerParamCount() > 0
+  doAssert compilerParamStr(0).len > 0
+  var parsed: seq[string]
+  var p = initOptParser()
+  for _, key, val in p.getopt():
+    parsed.add key
+    parsed.add val
+  doAssert parsed.len == 0, "initOptParser should see script args"
+  doAssert parsed == commandLineParams(), "initOptParser.getopt != commandLineParams"
 
 # issue #24780:
 
