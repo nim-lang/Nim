@@ -533,7 +533,9 @@ block: # elements that cannot be copied
       s.incl NoCopy(i)
       doAssert NoCopy(i) in s
       doAssert s.containsOrIncl(NoCopy(i))
+    doAssert s.len == n
     let copy = s
+    doAssert not s.missingOrExcl(NoCopy(1))
     s.excl NoCopy(1)
     doAssert NoCopy(1) notin s
     doAssert NoCopy(1) in copy
