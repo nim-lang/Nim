@@ -1290,8 +1290,9 @@ proc addProcAbiCheck(m: BModule; prc: PSym) =
   var cond = ""
   var args, expected, anyClass: seq[string] = @[]
   for p in params:
-    # an imported type can be a struct in C:
-    args.add if p.imported or p.class == apOther: "*(" & p.typ & "*)0" else: "0"
+    # A null pointer constant can convert to any C pointer type.
+    # Other arguments need unknown values for value-dependent attributes.
+    args.add if p.class == apPtr: "0" else: "*(" & p.typ & "*)0"
     case p.class
     of apInt:
       expected.add "NIM_ABI_INT($1, $2)" % [$p.size, p.typ]

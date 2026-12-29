@@ -16,6 +16,13 @@ static inline int takeEnum(enum color a) { return (int)a; }
 static inline int takeChar(unsigned char a) { return a; }
 static inline int takeFloat(float a) { return (int)a; }
 static inline int takeDouble(double a) { return (int)a; }
+static inline int takePositive(int a)
+#if defined(__clang__)
+  __attribute__((diagnose_if(a <= 0, "expected a positive argument", "error")))
+#endif
+{
+  return a;
+}
 static inline int takeVoidPtr(void* a) { return *(int*)a; }
 static inline int takeConstPtr(const int* a) { return *a; }
 static inline int takeStr(const char* a) { return a[0]; }

@@ -195,8 +195,7 @@ sub/mmain.idx""", context
     discard runNimCmdChk(file, "-r -d:caseBad")
     discard runNimCmdChk(file, "-r -d:checkAbi")
     when mode == "c" and (defined(gcc) or defined(clang)):
-      const allErrors = when defined(clang): "--passC:-ferror-limit=0" else: "--passC:-fmax-errors=0"
-      let (output, exitCode) = runNimCmd(file, "-d:checkAbi -d:caseBad " & allErrors)
+      let (output, exitCode) = runNimCmd(file, "-d:checkAbi -d:caseBad")
       for name in ["badInt", "badLongLong", "badChar", "badFloat", "badDouble",
                    "badIntClass", "badArray", "badMany", "badSix"]:
         check2 "backend & Nim disagree on the parameters of: mprocabi." & name & "("

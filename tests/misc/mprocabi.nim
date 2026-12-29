@@ -22,6 +22,7 @@ block: # same size and class
   proc takeBool(a: bool): cint {.importc: "takeChar", header: h.}
   proc takeFloat(a: float32): cint {.importc, header: h.}
   proc takeDouble(a: float): cint {.importc, header: h.}
+  proc takePositive(a: int32): cint {.importc, header: h.}
   doAssert takeInt(1) == 1
   doAssert takeUnsigned(2) == 2
   doAssert takeLong(3) == 3
@@ -32,6 +33,7 @@ block: # same size and class
   doAssert takeBool(true) == 1
   doAssert takeFloat(8.0) == 8
   doAssert takeDouble(9.0) == 9
+  doAssert takePositive(10) == 10
 
   when not defined(cpp): # C++ has no implicit conversion to enums
     proc takeEnum(a: Color): cint {.importc, header: h.}
@@ -60,7 +62,7 @@ block: # same size and class
   doAssert takeMany(1, 2, 3.0, "a", 4) == 107
 
 block: # not checked
-  proc takeVariadic(n, a: int64): cint {.importc, header: h.}
+  proc takeVariadic(n: int64, a: cint): cint {.importc, header: h.}
   proc takeVarargs(n: int64): cint {.importc: "takeInt", header: h, varargs.}
   proc takeMacro(a: int64): cint {.importc, header: h.}
   proc takeWrongSize(a: WrongSize): cint {.importc: "takeInt", header: h.}
