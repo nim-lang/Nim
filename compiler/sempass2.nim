@@ -218,6 +218,15 @@ proc conversionCanRaiseDefect(conf: ConfigRef; destType, sourceType: PType): boo
   else:
     result = false
 
+proc objConvCanRaiseDefect(destType, sourceType: PType): bool =
+  ## Whether `transformConv` turns the conversion into an `nkObjUpConv`, which
+  ## checks the object's type at runtime.
+  let
+    dest = destType.skipTypes(abstractPtrs)
+    source = sourceType.skipTypes(abstractPtrs)
+  result = dest.kind == tyObject and source.kind == tyObject and
+    inheritanceDiff(dest, source) < 0
+
 proc lockLocations(a: PEffects; pragma: PNode) =
   if pragma.kind != nkExprColonExpr:
     localError(a.config, pragma.info, "locks pragma without argument")
@@ -1183,6 +1192,9 @@ proc trackCall(tracked: PEffects; n: PNode) =
     of mAddF64..mDivF64:
       if {optNaNCheck, optInfCheck} * tracked.currOptions != {}:
         tracked.canRaiseDefect = true
+    of mSlice:
+      if optBoundsCheck in tracked.currOptions:
+        tracked.canRaiseDefect = true
     else:
       discard
   else:
@@ -1547,6 +1559,9 @@ proc track(tracked: PEffects, n: PNode) =
     dec tracked.leftPartOfAsgn
     addAsgnFact(tracked.guards, n[0], n[1])
     notNilCheck(tracked, n[1], n[0].typ)
+    if optFieldCheck in tracked.currOptions and isDiscriminantField(n[0]):
+      # the assignment must not change the object branch
+      tracked.canRaiseDefect = true
     if tracked.owner.kind != skMacro and n[0].typ.kind notin {tyOpenArray, tyVarargs}:
       createTypeBoundOps(tracked, n[0].typ, n.info)
     if n[0].kind != nkSym or not isLocalSym(tracked, n[0].sym):
@@ -1738,6 +1753,9 @@ proc track(tracked: PEffects, n: PNode) =
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
     if optRangeCheck in tracked.currOptions and
         conversionCanRaiseDefect(tracked.config, n.typ, n[1].typ):
+      tracked.canRaiseDefect = true
+    if optObjCheck in tracked.currOptions and
+        objConvCanRaiseDefect(n.typ, n[1].typ):
       tracked.canRaiseDefect = true
     if n.kind in {nkHiddenStdConv, nkHiddenSubConv} and
         n.typ.skipTypes(abstractInst).kind == tyCstring and

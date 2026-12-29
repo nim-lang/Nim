@@ -1709,6 +1709,9 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
       else: result = InitRequired
     elif containsResult(n):
       result = InitRequired
+    elif optFieldCheck in p.config.options and isDiscriminantField(n.firstSon):
+      # the assignment raises if it changes the object branch
+      result = InitRequired
     else:
       result = allPathsAsgnResult(p, n.secondSon)
   of nkReturnStmt:
@@ -1784,6 +1787,10 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
           optOverflowCheck in p.config.options:
       # arithmetic operations may raise exceptions
       result = InitRequired
+    elif n.firstSon.kind == nkSym and n.firstSon.sym.magic == mSlice and
+        optBoundsCheck in p.config.options:
+      # `toOpenArray` checks its bounds
+      result = InitRequired
     else:
       for it in sons(n):
         allPathsInBranch(it)
@@ -1793,6 +1800,12 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
     # TODO: more checks might need to be covered like overflow etc.
     # bug #22852
     result = InitRequired
+  of nkObjUpConv:
+    if optObjCheck in p.config.options:
+      result = InitRequired
+    else:
+      for it in sons(n):
+        allPathsInBranch(it)
   of nkBracketExpr:
     if optBoundsCheck in p.config.options and n.len > 0 and n[0].typ != nil and
         skipTypes(n[0].typ, abstractVarRange).kind in
