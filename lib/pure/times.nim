@@ -483,7 +483,7 @@ proc getDaysInMonth*(month: Month, year: int): int =
 
 proc assertValidDate(monthday: MonthdayRange, month: Month, year: int)
     {.inline.} =
-  assert monthday <= getDaysInMonth(month, year),
+  doAssert monthday <= getDaysInMonth(month, year),
     $year & "-" & intToStr(ord(month), 2) & "-" & $monthday &
       " is not a valid date"
 
@@ -1054,7 +1054,7 @@ proc low*(typ: typedesc[Time]): Time =
 #
 
 template assertDateTimeInitialized(dt: DateTime) =
-  assert dt.monthdayZero != 0, "Uninitialized datetime"
+  doAssert dt.monthdayZero != 0, "Uninitialized datetime"
 
 proc nanosecond*(dt: DateTime): NanosecondRange {.inline.} =
   ## The number of nanoseconds after the second,
@@ -2835,8 +2835,13 @@ when not defined(js):
   proc getClock(): Clock
       {.importc: "clock", header: "<time.h>", tags: [TimeEffect], used, sideEffect.}
 
-  var
-    clocksPerSec {.importc: "CLOCKS_PER_SEC", nodecl, used.}: int
+  when defined(windows):
+    const clocksPerSec {.used.} = 1000
+  elif defined(linux) and defined(amd64):
+    const clocksPerSec {.used.} = 1000000
+  else:
+    var
+      clocksPerSec {.importc: "CLOCKS_PER_SEC", nodecl, used.}: int
 
   proc cpuTime*(): float {.tags: [TimeEffect].} =
     ## Gets time spent that the CPU spent to run the current process in

@@ -72,11 +72,11 @@ const
 
 template expect(node: XmlNode, kind: set[XmlNodeKind]) =
   ## Check the node's kind is within a set of values
-  assert node.k in kind, "Got " & $node.k
+  doAssert node.k in kind, "Got " & $node.k
 
 template expect(node: XmlNode, kind: XmlNodeKind) =
   ## Check the node's kind equals a value
-  assert node.k == kind, "Got " & $node.k
+  doAssert node.k == kind, "Got " & $node.k
 
 proc newXmlNode(kind: XmlNodeKind): XmlNode =
   ## Creates a new ``XmlNode``.

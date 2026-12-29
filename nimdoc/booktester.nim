@@ -1,4 +1,4 @@
-# To run this, cd to the git repo root, and run "nim r nimdoc/booketester.nim".
+# To run this, cd to the git repo root, and run "nim r nimdoc/booktester.nim".
 # to change expected results (after carefully verifying everything), use -d:nimTestsNimdocFixup
 
 import strutils, os

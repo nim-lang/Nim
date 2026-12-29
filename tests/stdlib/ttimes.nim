@@ -1,5 +1,5 @@
 discard """
-  matrix: "--mm:refc; --mm:orc; --backend:js --jsbigint64:on; --backend:js --jsbigint64:off -d:nimStringHash2"
+  matrix: "--mm:refc; --mm:orc; --mm:orc -d:danger; --backend:js --jsbigint64:on; --backend:js --jsbigint64:off -d:nimStringHash2"
 """
 
 import times, strutils, unittest
@@ -1232,6 +1232,12 @@ block: # ttimes
     check nextMonth.second == startDt.second
     check nextMonth.nanosecond == startDt.nanosecond
     check nextMonth.utcOffset == startDt.utcOffset
+
+  block: # preconditions on the caller's arguments are checked in every build mode
+    var dt: DateTime
+    doAssertRaises(AssertionDefect): discard dt.year
+    doAssertRaises(AssertionDefect): discard dt.monthday
+    doAssertRaises(AssertionDefect): discard getDayOfYear(30, mFeb, 2020)
 
   block: # invalid leap days are rejected by calendar helpers
     expect AssertionDefect:
