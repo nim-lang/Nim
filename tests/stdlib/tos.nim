@@ -665,16 +665,17 @@ block ospaths:
 block getTempDir:
   block TMPDIR:
     # TMPDIR env var is not used if either of these are defined.
-    when not (defined(tempDir) or defined(windows) or defined(android)):
+    when not (defined(tempDir) or defined(windows)):
+      let fallback = when defined(android): "/data/local/tmp/" else: "/tmp/"
       if existsEnv("TMPDIR"):
         let origTmpDir = getEnv("TMPDIR")
         putEnv("TMPDIR", "/mytmp")
         doAssert getTempDir() == "/mytmp/"
         delEnv("TMPDIR")
-        doAssert getTempDir() == "/tmp/"
+        doAssert getTempDir() == fallback
         putEnv("TMPDIR", origTmpDir)
       else:
-        doAssert getTempDir() == "/tmp/"
+        doAssert getTempDir() == fallback
 
 block: # getCacheDir
   doAssert getCacheDir().dirExists
@@ -690,6 +691,18 @@ block isRelativeTo:
   doAssert isRelativeTo("foo/bar", ".")
   doAssert not isRelativeTo("foo/bar.nims", "foo/bar.nim")
   doAssert not isRelativeTo("/foo2", "/foo")
+  when doslikeFileSystem:
+    doAssert isRelativeTo(r"c:\foo\bar", r"C:\foo")
+    doAssert not isRelativeTo(r"D:\foo\bar", r"C:\foo")
+    doAssert isRelativeTo(r"\\srv\a\x", r"\\SRV\A")
+    doAssert not isRelativeTo(r"\\srv1\a\x", r"\\srv2\a")
+    doAssert not isRelativeTo(r"\\srv\b\x", r"\\srv\a")
+    doAssert not isRelativeTo(r"\\srv\a\x", r"C:\a")
+    doAssert not isRelativeTo(r"C:\a\x", r"\\srv\a")
+    doAssert not isRelativeTo(r"\unrelated\x", r"D:\foo")
+    # missing drive letter
+    doAssert not isRelativeTo(r"\foo\bar", r"D:\foo")
+    doAssert not isRelativeTo(r"D:\foo\bar", r"\foo")
 
 block: # quoteShellWindows
   doAssert quoteShellWindows("aaa") == "aaa"

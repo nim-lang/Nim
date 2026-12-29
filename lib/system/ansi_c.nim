@@ -38,8 +38,12 @@ when defined(nimBuiltinSetjmp):
     C_JmpBuf* = array[5, pointer]
 elif defined(linux) and defined(amd64):
   type
-    C_JmpBuf* {.importc: "jmp_buf", header: "<setjmp.h>", bycopy.} = object
-        abi: array[200 div sizeof(clong), clong]
+    C_JmpBuf* {.importc: "jmp_buf", header: "<setjmp.h>", bycopy, completeStruct.} = object
+      abi: array[200 div sizeof(clong), clong]
+elif defined(windows) and defined(amd64):
+  type
+    C_JmpBuf* {.importc: "jmp_buf", header: "<setjmp.h>", bycopy, completeStruct.} = object
+      abi {.align: 16.}: array[16 * 2, uint64]
 else:
   type
     C_JmpBuf* {.importc: "jmp_buf", header: "<setjmp.h>".} = object
@@ -56,7 +60,7 @@ when defined(windows):
     SIGTERM = cint(15)
     SIG_DFL* = cast[CSighandlerT](0)
 elif defined(macosx) or defined(linux) or defined(freebsd) or
-     defined(openbsd) or defined(netbsd) or defined(solaris) or
+     defined(openbsd) or defined(netbsd) or defined(sunos) or
      defined(dragonfly) or defined(nintendoswitch) or defined(genode) or
      defined(aix) or hostOS == "standalone":
   const
@@ -154,9 +158,13 @@ proc c_signal*(sign: cint, handler: CSighandlerT): CSighandlerT {.
   importc: "signal", header: "<signal.h>", discardable.}
 proc c_raise*(sign: cint): cint {.importc: "raise", header: "<signal.h>".}
 
+when defined(musl):
+  type CFile {.importc: "FILE", header: "<stdio.h>",
+    incompleteStruct, byref.} = object
+else:
+  type CFile {.importc: "FILE", header: "<stdio.h>",
+    incompleteStruct.} = object
 type
-  CFile {.importc: "FILE", header: "<stdio.h>",
-          incompleteStruct.} = object
   CFilePtr* = ptr CFile ## The type representing a file handle.
 
 # duplicated between io and ansi_c

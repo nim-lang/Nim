@@ -32,6 +32,9 @@ type
     filterDiscriminator: PSym  # we generating destructor for case branch
     c: PContext # c can be nil, then we are called from lambdalifting!
     idgen: IdGenerator
+    ownedEdge: bool # filling the body for an `owned` location (RFC #575)
+    freshBranch: bool # wasMoved: resetting a just selected branch whose bytes
+                      # are left over from another branch (bug #26519)
 
 template destructor*(t: PType): PSym = getAttachedOp(c.g, t, attachedDestructor)
 template assignment*(t: PType): PSym = getAttachedOp(c.g, t, attachedAsgn)
@@ -196,8 +199,9 @@ proc fillBodyObj(c: var TLiftCtx; n, body, x, y: PNode; enforceDefaultOp: bool, 
       c.addMemReset = prevAddMemReset
       localEnforceDefaultOp = true
 
-    if c.kind != attachedDestructor:
-      # copy the selector before case stmt, but destroy after case stmt
+    if c.kind notin {attachedDestructor, attachedWasMoved}:
+      # copy the selector before case stmt, but destroy (or reset) after case stmt:
+      # the branch fields can only be reached while the selector still has its old value
       fillBodyObj(c, n[0], body, x, y, enforceDefaultOp = false)
 
     let oldfilterDiscriminator = c.filterDiscriminator
@@ -205,27 +209,45 @@ proc fillBodyObj(c: var TLiftCtx; n, body, x, y: PNode; enforceDefaultOp: bool, 
       c.filterDiscriminator = nil # we have found the case part, proceed as normal
 
     # we need to generate a case statement:
-    var caseStmt = newNodeI(nkCaseStmt, c.info)
-    # XXX generate 'if' that checks same branches
-    # generate selector:
-    var access = dotField(x, n[0].sym)
-    caseStmt.add(access)
+    proc genCaseStmt(c: var TLiftCtx; n, x, y: PNode; enforceDefaultOp: bool;
+                     emptyBranches: var int): PNode {.nimcall.} =
+      result = newNodeI(nkCaseStmt, c.info)
+      # XXX generate 'if' that checks same branches
+      # generate selector:
+      result.add dotField(x, n[0].sym)
+      # copy the branches over, but replace the fields with the for loop body:
+      for i in 1..<n.len:
+        var branch = copyTree(n[i])
+        branch[^1] = newNodeI(nkStmtList, c.info)
+
+        fillBodyObj(c, n[i].lastSon, branch[^1], x, y,
+                    enforceDefaultOp = enforceDefaultOp, enforceWasMoved = c.kind == attachedAsgn)
+        if branch[^1].len == 0: inc emptyBranches
+        result.add(branch)
+
     var emptyBranches = 0
-    # copy the branches over, but replace the fields with the for loop body:
-    for i in 1..<n.len:
-      var branch = copyTree(n[i])
-      branch[^1] = newNodeI(nkStmtList, c.info)
+    if not c.freshBranch:
+      # in a fresh branch the selector is garbage: it must not be read before
+      # it is reset below
+      let caseStmt = genCaseStmt(c, n, x, y, localEnforceDefaultOp, emptyBranches)
+      if emptyBranches != n.len-1:
+        body.add(caseStmt)
 
-      fillBodyObj(c, n[i].lastSon, branch[^1], x, y,
-                  enforceDefaultOp = localEnforceDefaultOp, enforceWasMoved = c.kind == attachedAsgn)
-      if branch[^1].len == 0: inc emptyBranches
-      caseStmt.add(branch)
-    if emptyBranches != n.len-1:
-      body.add(caseStmt)
-
-    if c.kind == attachedDestructor:
-      # destructor for selector is done after case stmt
+    if c.kind in {attachedDestructor, attachedWasMoved}:
+      # destructor/wasMoved for selector is done after case stmt
       fillBodyObj(c, n[0], body, x, y, enforceDefaultOp = false)
+    if c.kind == attachedWasMoved:
+      # the reset selector now selects a different branch whose fields
+      # overlap the old ones: reset them too, the old branch's hooks
+      # need not have cleared every byte. The nested selectors of that branch
+      # are leftover bytes too, so they are reset before they are read:
+      let prevFresh = c.freshBranch
+      c.freshBranch = true
+      var freshEmpty = 0
+      let freshCase = genCaseStmt(c, n, x, y, localEnforceDefaultOp, freshEmpty)
+      if freshEmpty != n.len-1:
+        body.add freshCase
+      c.freshBranch = prevFresh
     c.filterDiscriminator = oldfilterDiscriminator
   of nkRecList:
     # destroys in reverse order #24719
@@ -261,11 +283,99 @@ proc fillBodyObjTImpl(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     fillBase()
     fillFields()
 
+proc stashObjFields(c: var TLiftCtx; t: PType; x, decls, save, destroy: PNode)
+
+proc stashValue(c: var TLiftCtx; t: PType; v, decls, save, destroy: PNode) =
+  var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
+  temp.typ = t
+  incl(temp.flagsImpl, sfFromGeneric)
+  let tmp = newSymNode(temp)
+  let prevKind = c.kind
+  c.kind = attachedDestructor
+  var d = newNodeI(nkStmtList, c.info)
+  fillBody(c, t, d, tmp, tmp)
+  c.kind = prevKind
+  if d.len > 0:
+    decls.addVar(tmp, newNodeI(nkEmpty, c.info))
+    save.add newTreeI(nkFastAsgn, c.info, tmp, v)
+    destroy.add d
+
+proc stashFields(c: var TLiftCtx; n, x, decls, save, destroy: PNode) =
+  ## `save` copies the fields of `x` that need to be destroyed bitwise into
+  ## temporaries declared in `decls`, `destroy` destroys these temporaries.
+  ## Fields without a destructor are not remembered, so a large array does not
+  ## end up on the stack.
+  case n.kind
+  of nkSym:
+    let f = n.sym
+    if sfCursor in f.flags and c.g.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc, gcHooks}:
+      return
+    let ft = f.typ.skipTypes(abstractInst)
+    if ft.kind == tyObject and ft.n != nil and tfUnion notin ft.flags and
+        (ft.sym == nil or sfImportc notin ft.sym.flags) and
+        not destructorOverridden(c.g, ft):
+      # its destructor is lifted and destroys field by field, so remembering
+      # its fields is the same:
+      stashObjFields(c, ft, x.dotField(f), decls, save, destroy)
+      return
+    stashValue(c, f.typ, x.dotField(f), decls, save, destroy)
+  of nkNilLit: discard
+  of nkRecCase:
+    var saveCase = newNodeI(nkCaseStmt, c.info)
+    var destroyCase = newNodeI(nkCaseStmt, c.info)
+    let kind = n[0].sym
+    var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
+    temp.typ = kind.typ
+    incl(temp.flagsImpl, sfFromGeneric)
+    let oldKind = newSymNode(temp)
+    saveCase.add x.dotField(kind)
+    destroyCase.add oldKind
+    var used = false
+    for i in 1..<n.len:
+      var saveBranch = copyTree(n[i])
+      saveBranch[^1] = newNodeI(nkStmtList, c.info)
+      var destroyBranch = copyTree(n[i])
+      destroyBranch[^1] = newNodeI(nkStmtList, c.info)
+      stashFields(c, n[i].lastSon, x, decls, saveBranch[^1], destroyBranch[^1])
+      if destroyBranch[^1].len > 0: used = true
+      saveCase.add saveBranch
+      destroyCase.add destroyBranch
+    if used:
+      decls.addVar(oldKind, newNodeI(nkEmpty, c.info))
+      save.add newAsgnStmt(oldKind, x.dotField(kind))
+      save.add saveCase
+      destroy.add destroyCase
+  of nkRecList:
+    # destroys in reverse order #24719
+    var destroys: seq[PNode] = @[]
+    for i in 0..<n.len:
+      var d = newNodeI(nkStmtList, c.info)
+      stashFields(c, n[i], x, decls, save, d)
+      destroys.add d
+    for i in countdown(destroys.len-1, 0):
+      for s in destroys[i]: destroy.add s
+  else:
+    illFormedAstLocal(n, c.g.config)
+
+proc stashObjFields(c: var TLiftCtx; t: PType; x, decls, save, destroy: PNode) =
+  stashFields(c, t.n, x, decls, save, destroy)
+  if t.baseClass != nil:
+    let base = skipTypes(t.baseClass, abstractPtrs)
+    # the base's fields are destroyed after the fields of `t` (#24719):
+    if base.kind == tyObject and not destructorOverridden(c.g, base):
+      stashObjFields(c, base, x, decls, save, destroy)
+    else:
+      let conv = newNodeIT(nkHiddenSubConv, c.info, t.baseClass)
+      conv.add newNodeI(nkEmpty, c.info)
+      conv.add x
+      stashValue(c, t.baseClass, conv, decls, save, destroy)
+
 proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
   var hasCase = isCaseObj(t.n)
   var obj = t
   while obj.baseClass != nil:
     obj = skipTypes(obj.baseClass, abstractPtrs)
+    if obj.kind != tyObject: break # after an instantiation error (`nim check`)
     hasCase = hasCase or isCaseObj(obj.n)
 
   if hasCase and c.kind in {attachedAsgn, attachedDeepCopy}:
@@ -283,6 +393,10 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     # for every field (dependent on dest.kind):
     #   `=` dest.field, src.field
     # =destroy(blob)
+    #
+    # `blob` would be a copy of the entire object on the stack, which can
+    # overflow it for large objects (#26416). So only the fields that have a
+    # destructor are remembered, plus the discriminators that select them:
     var dummy = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
     dummy.typ = y.typ
     if ccgIntroducedPtr(c.g.config, dummy, y.typ):
@@ -292,14 +406,13 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
         newTreeIT(nkAddr, c.info, makePtrType(c.fn, x.typ, c.idgen), x), newTreeIT(nkAddr, c.info, makePtrType(c.fn, y.typ, c.idgen), y))
       cond.typ = getSysType(c.g, x.info, tyBool)
       body.add genIf(c, cond, newTreeI(nkReturnStmt, c.info, newNodeI(nkEmpty, c.info)))
-    var temp = newSym(skTemp, getIdent(c.g.cache, lowerings.genPrefix), c.idgen, c.fn, c.info)
-    temp.typ = x.typ
-    incl(temp, sfFromGeneric)
-    var v = newNodeI(nkVarSection, c.info)
-    let blob = newSymNode(temp)
-    v.addVar(blob, x)
-    body.add v
-    #body.add newAsgnStmt(blob, x)
+    var decls = newNodeI(nkVarSection, c.info)
+    var save = newNodeI(nkStmtList, c.info)
+    var destroy = newNodeI(nkStmtList, c.info)
+    stashObjFields(c, t, x, decls, save, destroy)
+    if decls.len > 0:
+      body.add decls
+    body.add save
 
     var wasMovedCall = newNodeI(nkCall, c.info)
     wasMovedCall.add(newSymNode(createMagic(c.g, c.idgen, "wasMoved", mWasMoved)))
@@ -308,14 +421,7 @@ proc fillBodyObjT(c: var TLiftCtx; t: PType, body, x, y: PNode) =
     body.add wasMovedCall
 
     fillBodyObjTImpl(c, t, body, x, y)
-    when false:
-      # does not work yet due to phase-ordering problems:
-      assert t.destructor != nil
-      body.add destructorCall(c.g, t.destructor, blob)
-    let prevKind = c.kind
-    c.kind = attachedDestructor
-    fillBodyObjTImpl(c, t, body, blob, y)
-    c.kind = prevKind
+    body.add destroy
 
   else:
     fillBodyObjTImpl(c, t, body, x, y)
@@ -525,6 +631,11 @@ proc considerUserDefinedOp(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
         op = instantiateGeneric(c, op, t, t.typeInst)
         setAttachedOp(c.g, c.idgen.module, t, attachedWasMoved, op)
 
+      if sfError in op.flags:
+        # like `=copy` and `=sink`: an aggregate cannot be moved if a
+        # field cannot be reset after the move
+        ensureMutable c.fn
+        incl c.fn.flagsImpl, sfError
       #markUsed(c.g.config, c.info, op, c.g.usageSym)
       onUse(c.info, op)
       body.add genWasMovedCall(c, op, x)
@@ -596,17 +707,18 @@ proc newSeqCall(c: var TLiftCtx; x, y: PNode): PNode =
   lenCall.typ = getSysType(c.g, x.info, tyInt)
   result.add lenCall
 
-proc setLenStrCall(c: var TLiftCtx; x, y: PNode): PNode =
-  let lenCall = genBuiltin(c, mLengthStr, "len", y)
-  lenCall.typ = getSysType(c.g, x.info, tyInt)
-  result = genBuiltin(c, mSetLengthStr, "setLen", x) # genAddr(g, x))
-  result.add lenCall
-
 proc setLenSeqCall(c: var TLiftCtx; t: PType; x, y: PNode; noinit = false): PNode =
   let lenCall = genBuiltin(c, mLengthSeq, "len", y)
   lenCall.typ = getSysType(c.g, x.info, tyInt)
   let name = if noinit: "setLenUninit" else: "setLen"
   let magic = if noinit: mSetLengthSeqUninit else: mSetLengthSeq
+  if c.c == nil:
+    # Without a sem context `setLen[T]` cannot be instantiated, and
+    # `instantiateGeneric`'s fallback would return the type's attached hook
+    # instead: the very `=copy`/`=dup` being built, which then calls itself
+    # (#26928). Such a hook must be lifted by sem.
+    globalError(c.g.config, c.info, "internal error: cannot instantiate '" &
+      name & "' for " & typeToString(t) & " without a sem context")
   var op = getSysMagic(c.g, x.info, name, magic)
   op = instantiateGeneric(c, op, t, t)
   result = newTree(nkCall, newSymNode(op, x.info), x, lenCall)
@@ -702,6 +814,8 @@ proc useSeqOrStrOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     let h = sighashes.hashType(t,c.g.config, {CoType, CoConsiderOwned, CoDistinct})
     let canon = c.g.canonTypes.getOrDefault(h)
     if canon != nil: t = canon
+  if t.destructor == nil and c.g.config.errorCounter > 0:
+    return # e.g. `seq[empty]` after "invalid type" under `nim check`
 
   case c.kind
   of attachedAsgn, attachedDeepCopy:
@@ -724,7 +838,7 @@ proc useSeqOrStrOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     when defined(icDbg):
       if t.destructor == nil:
         echo "MISSING destructor: ", typeToString(t), " kind=", t.kind,
-          " itemId=", t.itemId, " uniqueId=", t.uniqueId, " state=", t.state,
+          " itemId=", t.itemId, " bindingId=", t.bindingId, " state=", t.state,
           " owner=", (if t.owner != nil: t.owner.name.s else: "nil")
     doAssert t.destructor != nil
     body.add destructorCall(c, t.destructor, x)
@@ -769,9 +883,20 @@ proc cyclicType*(g: ModuleGraph, t: PType): bool =
   case t.kind
   of tyRef: result = types.canFormAcycle(g, t.elementType)
   of tyProc: result = t.callConv == ccClosure
+  of tyOwned:
+    # an `owned` closure is acyclic by contract, see `canFormAcycle`
+    let b = t.skipModifier.skipTypes(abstractInst)
+    result = b.kind == tyRef and types.canFormAcycle(g, b.elementType)
   else: result = false
 
-proc atomicRefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
+proc whenNimvm(c: var TLiftCtx; vmBranch, nativeBranch: PNode): PNode =
+  ## `when nimvm: vmBranch else: nativeBranch`
+  result = newNodeI(nkWhenStmt, c.info)
+  result.flags.incl nfLL
+  result.add newTree(nkElifBranch, newSymNode(getSysSym(c.g, c.info, "nimvm")), vmBranch)
+  result.add newTree(nkElse, nativeBranch)
+
+proc atomicRefOp(c: var TLiftCtx; t: PType; outerBody, x, y: PNode) =
   #[ bug #15753 is really subtle. Usually the classical write barrier for reference
   counting looks like this::
 
@@ -821,7 +946,14 @@ proc atomicRefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   # that avoids cycles at compile time avoid the collector entirely at run
   # time. `canFormAcycle` is the same predicate ccgtypes.nim:1903 uses to set
   # the descriptor's acyclic flag, so codegen and runtime cannot disagree.
-  if c.g.config.selectedGC == gcYrc and types.canFormAcycle(c.g, elemType):
+  #
+  # The VM has neither threads nor a collector and cannot run the YRC barrier
+  # (#26579), so the barrier is put into the runtime branch of a `when nimvm`
+  # whose VM branch is the ORC-style code generated below.
+  var body = outerBody
+  var yrcBarrier: PNode = nil
+  if c.g.config.selectedGC == gcYrc and types.canFormAcycle(c.g, elemType) and
+      c.kind in {attachedAsgn, attachedDup, attachedSink}:
     let desc =
       if isFinal(elemType):
         let ti = genBuiltin(c, mGetTypeInfoV2, "getTypeInfoV2", newNodeIT(nkType, x.info, elemType))
@@ -829,14 +961,9 @@ proc atomicRefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
         ti
       else:
         newNodeIT(nkNilLit, c.info, getSysType(c.g, c.info, tyPointer))
-    case c.kind
-    of attachedAsgn, attachedDup:
-      body.add callCodegenProc(c.g, "nimAsgnYrc", c.info, genAddr(c, x), y, desc)
-      return
-    of attachedSink:
-      body.add callCodegenProc(c.g, "nimSinkYrc", c.info, genAddr(c, x), y, desc)
-      return
-    else: discard # fall through for destructor, trace, wasMoved
+    let barrier = if c.kind == attachedSink: "nimSinkYrc" else: "nimAsgnYrc"
+    yrcBarrier = callCodegenProc(c.g, barrier, c.info, genAddr(c, x), y, desc)
+    body = newNodeI(nkStmtList, c.info)
 
   let isCyclic = c.g.config.selectedGC in {gcOrc, gcYrc} and types.canFormAcycle(c.g, elemType)
 
@@ -872,6 +999,10 @@ proc atomicRefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       cond = callCodegenProc(c.g, "nimDecRefIsLastCyclicDyn", c.info, tmp)
   elif isInheritableAcyclicRef:
     cond = callCodegenProc(c.g, "nimDecRefIsLastDyn", c.info, x)
+  elif c.ownedEdge and (c.g.config.selectedGC == gcYrc or
+      isDefined(c.g.config, "nimOwnedStrict")):
+    # releasing the owning edge of an acyclic cell: see `nimDecRefIsLastOwned`
+    cond = callCodegenProc(c.g, "nimDecRefIsLastOwned", c.info, x)
   else:
     cond = callCodegenProc(c.g, "nimDecRefIsLast", c.info, x)
   cond.typ = getSysType(c.g, x.info, tyBool)
@@ -918,7 +1049,10 @@ proc atomicRefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       body.add genIf(c, y, callCodegenProc(c.g,
           "nimIncRef", c.info, y))
 
-proc atomicClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
+  if yrcBarrier != nil:
+    outerBody.add whenNimvm(c, body, yrcBarrier)
+
+proc atomicClosureOp(c: var TLiftCtx; t: PType; outerBody, x, y: PNode) =
   ## Closures are really like refs except they always use a virtual destructor
   ## and we need to do the refcounting only on the ref field which we call 'xenv':
   let xenv = genBuiltin(c, mAccessEnv, "accessEnv", x)
@@ -926,22 +1060,20 @@ proc atomicClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
 
   # Closures are (fnPtr, env) pairs. nimAsgnYrc/nimSinkYrc handle the env pointer
   # (atomic store + buffered inc/dec). We also need newAsgnStmt to copy the fnPtr.
-  if c.g.config.selectedGC == gcYrc:
+  # As for refs, the VM gets the ORC-style code generated below (#26579).
+  var body = outerBody
+  var yrcBarrier: PNode = nil
+  if c.g.config.selectedGC == gcYrc and c.kind in {attachedAsgn, attachedDup, attachedSink}:
     let nilDesc = newNodeIT(nkNilLit, c.info, getSysType(c.g, c.info, tyPointer))
     let yenv = genBuiltin(c, mAccessEnv, "accessEnv", y)
     yenv.typ = getSysType(c.g, c.info, tyPointer)
-    case c.kind
-    of attachedAsgn, attachedDup:
-      # nimAsgnYrc: save old env, atomic store new env, inc new env, dec old env
-      body.add callCodegenProc(c.g, "nimAsgnYrc", c.info, genAddr(c, xenv), yenv, nilDesc)
-      # Raw struct copy to also update the function pointer (env write is redundant but benign)
-      body.add newAsgnStmt(x, y)
-      return
-    of attachedSink:
-      body.add callCodegenProc(c.g, "nimSinkYrc", c.info, genAddr(c, xenv), yenv, nilDesc)
-      body.add newAsgnStmt(x, y)
-      return
-    else: discard # fall through for destructor, trace, wasMoved
+    # nimAsgnYrc: save old env, atomic store new env, inc new env, dec old env
+    let barrier = if c.kind == attachedSink: "nimSinkYrc" else: "nimAsgnYrc"
+    yrcBarrier = newNodeI(nkStmtList, c.info)
+    yrcBarrier.add callCodegenProc(c.g, barrier, c.info, genAddr(c, xenv), yenv, nilDesc)
+    # Raw struct copy to also update the function pointer (env write is redundant but benign)
+    yrcBarrier.add newAsgnStmt(x, y)
+    body = newNodeI(nkStmtList, c.info)
 
   let isCyclic = c.g.config.selectedGC in {gcOrc, gcYrc}
   let tmp =
@@ -993,6 +1125,9 @@ proc atomicClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   of attachedTrace:
     body.add callCodegenProc(c.g, "nimTraceRefDyn", c.info, genAddrOf(xenv, c.idgen), y)
   of attachedWasMoved: body.add genBuiltin(c, mWasMoved, "wasMoved", x)
+
+  if yrcBarrier != nil:
+    outerBody.add whenNimvm(c, body, yrcBarrier)
 
 proc weakrefOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   case c.kind
@@ -1089,6 +1224,9 @@ proc closureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     of attachedDeepCopy: assert(false, "cannot happen")
     of attachedTrace: discard
     of attachedWasMoved: body.add genBuiltin(c, mWasMoved, "wasMoved", x)
+  else:
+    # the GC manages the environment, as for a `ref`
+    defaultOp(c, t, body, x, y)
 
 proc ownedClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   let xx = genBuiltin(c, mAccessEnv, "accessEnv", x)
@@ -1108,7 +1246,36 @@ proc ownedClosureOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   of attachedTrace: discard
   of attachedWasMoved: body.add genBuiltin(c, mWasMoved, "wasMoved", x)
 
+proc nimNodeOp(c: var TLiftCtx; t: PType; body, x, y: PNode) =
+  ## NimNodes (and the deprecated NimIdent, NimSym) only exist at compile
+  ## time; the VM represents them as reference counted handles. `GC_ref` and
+  ## `GC_unref` of a NimNode count its handle.
+  case c.kind
+  of attachedAsgn, attachedDeepCopy:
+    # count first: `x` and `y` can be the same handle
+    body.add genBuiltin(c, mGCref, "GC_ref", y)
+    body.add genBuiltin(c, mGCunref, "GC_unref", x)
+    body.add newAsgnStmt(x, y)
+  of attachedSink:
+    body.add genBuiltin(c, mGCunref, "GC_unref", x)
+    body.add newAsgnStmt(x, y)
+  of attachedDup:
+    body.add genBuiltin(c, mGCref, "GC_ref", y)
+    body.add newAsgnStmt(x, y)
+  of attachedDestructor:
+    body.add genBuiltin(c, mGCunref, "GC_unref", x)
+  of attachedWasMoved, attachedTrace:
+    defaultOp(c, t, body, x, y)
+
 proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
+  if isNimNodeType(t):
+    if optSeqDestructors in c.g.config.globalOptions:
+      nimNodeOp(c, t, body, x, y)
+    else:
+      # --mm:refc, JS: the VM counts NimNodes like it manages strings and
+      # seqs, without hooks, see `vmlayout.hasPayloads`:
+      defaultOp(c, t, body, x, y)
+    return
   case t.kind
   of tyNone, tyEmpty, tyVoid: discard
   of tyUncheckedArray:
@@ -1151,7 +1318,18 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
           ownedClosureOp(c, base, body, x, y)
           return
       else: discard
-    defaultOp(c, base, body, x, y)
+      defaultOp(c, base, body, x, y)
+    else:
+      # `--experimental:ownedRefs`: the owning edge is an ordinary counted
+      # reference, but it is unique and so cannot be copied, only moved or
+      # converted to an unowned reference (RFC #575).
+      if c.kind in {attachedAsgn, attachedDup}:
+        ensureMutable c.fn
+        incl c.fn.flagsImpl, sfError
+      let oldOwnedEdge = c.ownedEdge
+      c.ownedEdge = base.kind == tyRef
+      fillBody(c, base, body, x, y)
+      c.ownedEdge = oldOwnedEdge
   of tyArray:
     if tfHasAsgn in t.flags or useNoGc(c, t):
       forallElements(c, t, body, x, y)
@@ -1166,7 +1344,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       discard considerUserDefinedOp(c, t, body, x, y)
     elif tfHasAsgn in t.flags:
       # seqs with elements using custom hooks in refc
-      if c.kind in {attachedAsgn, attachedSink, attachedDeepCopy}:
+      if c.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup}:
         body.add newSeqCall(c, x, y)
       if c.kind == attachedWasMoved:
         body.add genBuiltin(c, mWasMoved, "wasMoved", x)
@@ -1182,7 +1360,12 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     else:
       defaultOp(c, t, body, x, y)
   of tyObject:
-    if not considerUserDefinedOp(c, t, body, x, y):
+    if t.size == szIllegalRecursion:
+      # its fields never end (bug #27066); the instance of a generic object is
+      # not checked when it is created, so it may not have been reported yet:
+      if c.g.config.errorCounter == 0:
+        localError(c.g.config, c.info, "illegal recursion in type '" & typeToString(t) & "'")
+    elif not considerUserDefinedOp(c, t, body, x, y):
       if t.sym != nil and sfImportc in t.sym.flags:
         case c.kind
         of {attachedAsgn, attachedSink, attachedDup}:
@@ -1239,7 +1422,7 @@ proc symDupPrototype(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttache
   res.typ = typ
   src.typ = typ
 
-  result.typ = newType(tyProc, idgen, owner)
+  result.typ = newType(tyProc, idgen, result)
   result.typ.n = newNodeI(nkFormalParams, info)
   rawAddSon(result.typ, res.typ)
   result.typ.n.add newNodeI(nkEffectList, info)
@@ -1285,7 +1468,8 @@ proc symPrototype(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttachedOp
   else:
     src.typ = typ
 
-  result.typ = newProcType(info, idgen, owner)
+  # the hook OWNS its signature, like any routine sem'd from source
+  result.typ = newProcType(info, idgen, result)
   result.typ.addParam dest
   if kind notin {attachedDestructor, attachedWasMoved}:
     result.typ.addParam src
@@ -1319,6 +1503,19 @@ proc genTypeFieldCopy(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   xx.typ = getSysType(c.g, c.info, tyPointer)
   yy.typ = xx.typ
   body.add newAsgnStmt(xx, yy)
+
+proc genObjAsgnCheck(c: var TLiftCtx; t: PType; body, y: PNode) =
+  # bug #7002: like refc's `genericAssign`, reject a source whose dynamic type
+  # is a subtype of `t`. Done first, before the destination is modified; the
+  # `return` hands the error to the caller under `--exceptions:goto`.
+  let src = genBuiltin(c, mAccessTypeField, "accessTypeField", y)
+  src.typ = getSysType(c.g, c.info, tyPointer)
+  let dest = genBuiltin(c, mGetTypeInfoV2, "getTypeInfoV2", newNodeIT(nkType, c.info, t))
+  dest.typ = src.typ
+  body.add genIf(c, callCodegenProc(c.g, "isObjAsgnSlicing", c.info, src, dest),
+    newTree(nkStmtList, callCodegenProc(c.g, "raiseObjectAssignmentError", c.info),
+      newTreeI(nkReturnStmt, c.info, newNodeI(nkEmpty, c.info))))
+  c.canRaise = true
 
 proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
               info: TLineInfo; idgen: IdGenerator): PSym =
@@ -1381,6 +1578,10 @@ proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
     of tyString:
       fillStrOp(a, typ, result.ast[bodyPos], d, src)
     else:
+      if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDup} and
+          not isObjLackingTypeField(skipped) and
+          optTinyRtti in g.config.globalOptions and optObjCheck in g.config.options:
+        genObjAsgnCheck(a, skipped, result.ast[bodyPos], src)
       fillBody(a, typ, result.ast[bodyPos], d, src)
       if tk == tyObject and a.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup} and not isObjLackingTypeField(skipped):
         # bug #19205: Do not forget to also copy the hidden type field:
@@ -1467,8 +1668,9 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
   ## to ensure we lift assignment, destructors and moves properly.
   ## The later 'injectdestructors' pass depends on it.
   if orig == nil or {tfCheckedForDestructor, tfHasMeta} * orig.flags != {}: return
+
   # IC: review this solution again later
-  incl orig.flagsImpl, tfCheckedForDestructor
+  orig.inclDerived {tfCheckedForDestructor}
   # for user defined generic destructors:
   let origRoot = genericRoot(orig)
   if origRoot != nil:
@@ -1518,6 +1720,17 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
   if not isTrivial(getAttachedOp(g, orig, attachedDestructor)):
     #or not isTrivial(orig.assignment) or
     # not isTrivial(orig.sink):
-    # IC: review this solution again later
-    orig.flagsImpl.incl tfHasAsgn
-    # ^ XXX Breaks IC!
+    # A hook was lifted for `orig` in THIS module, which may be a module that
+    # merely uses the type. `inclDerived` is the sanctioned way to record that
+    # on a possibly-`Sealed` foreign type (it used to write `flagsImpl` behind
+    # the accessor's back precisely to dodge the seal assert).
+    orig.inclDerived {tfHasAsgn}
+
+proc liftNimNodeHooks*(g: ModuleGraph; c: PContext; info: TLineInfo; idgen: IdGenerator) =
+  ## The hooks of NimNode count the VM's handles. Every routine that uses
+  ## NimNodes must see them, also a routine that only passes on its
+  ## parameters, so they are lifted before such routines are checked, not on
+  ## demand.
+  let nn = systemModuleSym(g, getIdent(g.cache, "NimNode"))
+  if nn != nil and nn.kind == skType and nn.typ != nil:
+    createTypeBoundOps(g, c, nn.typ, info, idgen)

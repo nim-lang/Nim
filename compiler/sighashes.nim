@@ -12,7 +12,7 @@
 import ast, ropes, modulegraphs, options, msgs, pathutils
 from lineinfos import FileIndex
 from std/hashes import Hash
-import std/tables
+import std/[tables, intsets]
 import types
 import ../dist/checksums/src/checksums/md5
 
@@ -21,19 +21,36 @@ when defined(nimPreviewSlimSystem):
   import std/assertions
 
 
-proc `&=`(c: var MD5Context, s: string) = md5Update(c, s, s.len)
+when defined(icDbgHashDump):
+  # `NIM_IC_DBGHASH=<substring>`: every byte fed into the hash of a type whose
+  # symbol name contains the substring is echoed to stderr, so two processes
+  # that disagree on a type's hash can be diffed on their INPUTS.
+  import std / [envvars, strutils, syncio]
+  var dumpOn = false
+  var dumpBuf = ""
+  proc upd(c: var MD5Context; p: cstring; n: int) =
+    md5Update(c, p, n)
+    if dumpOn:
+      for i in 0 ..< n:
+        let ch = p[i]
+        if ch in {' '..'~'}: dumpBuf.add ch
+        else: dumpBuf.add "\\x" & toHex(ord(ch), 2)
+else:
+  template upd(c: var MD5Context; p: cstring; n: int) = md5Update(c, p, n)
+
+proc `&=`(c: var MD5Context, s: string) = upd(c, s, s.len)
 proc `&=`(c: var MD5Context, ch: char) =
   # XXX suspicious code here; relies on ch being zero terminated?
-  md5Update(c, cast[cstring](unsafeAddr ch), 1)
+  upd(c, cast[cstring](unsafeAddr ch), 1)
 
 proc `&=`(c: var MD5Context, i: BiggestInt) =
-  md5Update(c, cast[cstring](unsafeAddr i), sizeof(i))
+  upd(c, cast[cstring](unsafeAddr i), sizeof(i))
 proc `&=`(c: var MD5Context, f: BiggestFloat) =
-  md5Update(c, cast[cstring](unsafeAddr f), sizeof(f))
+  upd(c, cast[cstring](unsafeAddr f), sizeof(f))
 proc `&=`(c: var MD5Context, s: SigHash) =
-  md5Update(c, cast[cstring](unsafeAddr s), sizeof(s))
+  upd(c, cast[cstring](unsafeAddr s), sizeof(s))
 template lowlevel(v) =
-  md5Update(c, cast[cstring](unsafeAddr(v)), sizeof(v))
+  upd(c, cast[cstring](unsafeAddr(v)), sizeof(v))
 
 
 type
@@ -102,6 +119,13 @@ proc hashTypeSym(c: var MD5Context, s: PSym; conf: ConfigRef) =
       if sfFromGeneric in it.flags and it.kind in routineKinds and
           it.typ != nil:
         hashType c, it.typ, {CoProc}, conf
+        # The signature alone does not identify the instance (`verify[int]()`
+        # and `verify[float]()` share `proc ()`), so hash what makes the
+        # instance's C name unique too (bug #26405): its `disamb` and, unless
+        # that is content-derived (IC), the module it was instantiated in.
+        c &= it.disamb
+        if (it.disamb and InstanceDisambBit) == 0'i32:
+          c &= customPath(conf.toFullPath(it.itemId.module.int32.FileIndex))
       c &= it.name.s
       c &= "."
       it = it.owner
@@ -144,13 +168,24 @@ proc hashType(c: var MD5Context, t: PType; flags: set[ConsiderFlag]; conf: Confi
   if t == nil:
     c &= "\254"
     return
+  if t.state == Partial:
+    # The `tyObject` branch below reads `typeInstImpl` RAW: it clears the slot
+    # to break the #8883 recursion, so it cannot go through the accessor that
+    # would load the type. On a generic instance that is still a stub the slot
+    # is nil, the instantiation is silently left out of the hash, and the
+    # C name of every type built on it (a closure env capturing a `Table`,
+    # say) comes out different from the one a process that happened to load
+    # the instance first computes. That went unnoticed for as long as the
+    # backend loaded every generic instance eagerly through the `(toffer)`
+    # records; it no longer does.
+    loadTypeCallback(t)
   when defined(icDbgHash):
     inc hashDepth
     inc hashCalls
     if hashDepth > hashMaxDepth: hashMaxDepth = hashDepth
     if hashCalls >= 500_000_000 and hashCalls <= 500_000_300:
       echo "HASHLOOP n=", hashCalls, " d=", hashDepth, " kind=", t.kind, " id=", t.itemId,
-        " uniq=", t.uniqueId, " sym=", (if t.sym != nil: t.sym.name.s else: "NIL"),
+        " bindingId=", t.bindingId, " sym=", (if t.sym != nil: t.sym.name.s else: "NIL"),
         " state=", t.state, " owner=", (if t.owner != nil: t.owner.name.s else: "NIL")
     elif hashCalls == 500_000_301:
       echo "HASHLOOP maxDepth=", hashMaxDepth
@@ -179,9 +214,19 @@ proc hashType(c: var MD5Context, t: PType; flags: set[ConsiderFlag]; conf: Confi
       c.hashType a, flags, conf
   of tyDistinct:
     if CoDistinct in flags:
-      if t.sym != nil: c.hashSym(t.sym)
+      if t.sym != nil:
+        if CoOwnerSig in flags: c.hashTypeSym(t.sym, conf)
+        else: c.hashSym(t.sym)
       if t.sym == nil or tfFromGeneric in t.flags:
         c.hashType t.elementType, flags, conf
+    elif CoType in flags and t.sym != nil and
+        {sfImportc, sfExportc} * t.sym.flags != {}:
+      # An external distinct type keeps its own backend spelling.
+      c &= char(t.kind)
+      if t.sym.loc.snippet != "":
+        c &= t.sym.loc.snippet
+      else:
+        c.hashSym(t.sym)
     elif CoType in flags or t.sym == nil:
       c.hashType t.elementType, flags, conf
     else:
@@ -209,7 +254,11 @@ proc hashType(c: var MD5Context, t: PType; flags: set[ConsiderFlag]; conf: Confi
     # backend spelling instead of collapsing into the generic Nim builtin:
     c &= char(t.kind)
     if t.sym != nil and {sfImportc, sfExportc} * t.sym.flags != {}:
-      c.hashSym(t.sym)
+      # Aliases inherit the external name, but have a different symbol.
+      if t.sym.loc.snippet != "":
+        c &= t.sym.loc.snippet
+      else:
+        c.hashSym(t.sym)
   of tyObject, tyEnum:
     if t.typeInstImpl != nil:
       # prevent against infinite recursions here, see bug #8883:
@@ -330,7 +379,7 @@ proc hashType(c: var MD5Context, t: PType; flags: set[ConsiderFlag]; conf: Confi
           # routine's AST params with `typ.n`, so the lifted `:envP` leaks into
           # the TYPE's params (from-source types never carry it). It is not part
           # of the type's identity — `genProcParams` skips it the same way.
-          if t.callConv == ccClosure and p.sym.name.s == ":envP":
+          if isClosureEnvParam(t, p.sym):
             continue
           c.hashType(p.sym.typ, flags, conf)
         else:
@@ -388,8 +437,20 @@ proc hashType*(t: PType; conf: ConfigRef; flags: set[ConsiderFlag] = {CoType}): 
   result = default(SigHash)
   var c: MD5Context = default(MD5Context)
   md5Init c
+  when defined(icDbgHashDump):
+    var iOwnDump = false
+    let dumpName = (if t.sym != nil: t.sym.name.s
+                    elif t.owner != nil: t.owner.name.s else: "")
+    if not dumpOn and dumpName.len > 0:
+      let want = getEnv("NIM_IC_DBGHASH")
+      if want.len > 0 and dumpName.contains(want):
+        dumpOn = true; iOwnDump = true; dumpBuf.setLen 0
   hashType c, t, flags+{CoOwnerSig}, conf
   md5Final c, result.MD5Digest
+  when defined(icDbgHashDump):
+    if iOwnDump:
+      stderr.writeLine "HASHDUMP " & dumpName & " flags=" & $flags & " -> " & $result & " : " & dumpBuf
+      dumpOn = false
   when defined(debugSigHashes):
     db.exec(sql"INSERT OR IGNORE INTO sighashes(type, hash) VALUES (?, ?)",
             typeToString(t), $result)
@@ -521,30 +582,86 @@ proc symBodyDigest*(graph: ModuleGraph, sym: PSym): SigHash =
     c.md5Final(result.MD5Digest)
     graph.symBodyHashes[sym.id] = result
 
+proc sigName(s: PSym; currentModule: string; sig: SigHash; counter: int): Rope =
+  result = rope($sig)
+  if counter != 0:
+    result.add "_" & rope(counter+1)
+  # this minor hack is necessary to make tests/collections/thashes compile.
+  # The inlined hash function's original module is ambiguous so we end up
+  # generating duplicate names otherwise:
+  if s.kind in routineKinds and s.typ != nil and s.typ.callConv == ccInline:
+    result.add rope(currentModule)
+
 proc idOrSig*(s: PSym, currentModule: string,
               sigCollisions: var CountTable[SigHash]; conf: ConfigRef): Rope =
-  if s.kind in routineKinds and s.typ != nil:
-    # signatures for exported routines are reliable enough to
-    # produce a unique name and this means produced C++ is more stable regarding
-    # Nim changes:
-    let sig = hashProc(s, conf)
-    result = rope($sig)
-    #let m = if s.typ.callConv != ccInline: findPendingModule(m, s) else: m
-    let counter = sigCollisions.getOrDefault(sig)
-    #if sigs == "_jckmNePK3i2MFnWwZlp6Lg" and s.name.s == "contains":
-    #  echo "counter ", counter, " ", s.id
-    if counter != 0:
-      result.add "_" & rope(counter+1)
-    # this minor hack is necessary to make tests/collections/thashes compile.
-    # The inlined hash function's original module is ambiguous so we end up
-    # generating duplicate names otherwise:
-    if s.typ.callConv == ccInline:
-      result.add rope(currentModule)
-    sigCollisions.inc(sig)
+  # signatures for exported routines are reliable enough to
+  # produce a unique name and this means produced C++ is more stable regarding
+  # Nim changes:
+  let sig = sigHash(s, conf)
+  #let m = if s.typ.callConv != ccInline: findPendingModule(m, s) else: m
+  let counter = sigCollisions.getOrDefault(sig)
+  #if sigs == "_jckmNePK3i2MFnWwZlp6Lg" and s.name.s == "contains":
+  #  echo "counter ", counter, " ", s.id
+  result = sigName(s, currentModule, sig, counter)
+  sigCollisions.inc(sig)
+
+proc idOrSig*(s: PSym, currentModule: string; conf: ConfigRef): Rope =
+  ## Like the other `idOrSig` without counting collisions, for names that are
+  ## unique in the whole program already.
+  result = sigName(s, currentModule, sigHash(s, conf), 0)
+
+proc hashLayout(c: var MD5Context; t: PType; conf: ConfigRef; seen: var IntSet)
+
+proc hashLayoutFields(c: var MD5Context; n: PNode; conf: ConfigRef; seen: var IntSet) =
+  case n.kind
+  of nkRecList:
+    for child in n: hashLayoutFields(c, child, conf, seen)
+  of nkRecCase:
+    c &= ".case"
+    for child in n: hashLayoutFields(c, child, conf, seen) # the first is the discriminator
+  of nkOfBranch, nkElse:
+    c &= ".branch"
+    hashLayoutFields(c, n[^1], conf, seen)
+  of nkSym:
+    c &= n.sym.name.s
+    c &= ':'
+    hashLayout(c, n.sym.typ, conf, seen)
   else:
-    let sig = hashNonProc(s)
-    result = rope($sig)
-    let counter = sigCollisions.getOrDefault(sig)
-    if counter != 0:
-      result.add "_" & rope(counter+1)
-    sigCollisions.inc(sig)
+    discard
+
+proc hashLayout(c: var MD5Context; t: PType; conf: ConfigRef; seen: var IntSet) =
+  if t == nil:
+    c &= ".nil"
+    return
+  let t = t.skipTypes({tyGenericInst, tyAlias, tySink, tyOwned, tyDistinct, tyInferred})
+  c &= char(t.kind)
+  # A type reached again is a cycle through a ref or ptr; its layout is
+  # already part of the hash.
+  if seen.containsOrIncl(t.id): return
+  case t.kind
+  of tyObject:
+    if t.baseClass != nil: hashLayout(c, t.baseClass, conf, seen)
+    if t.n != nil: hashLayoutFields(c, t.n, conf, seen)
+  of tyTuple:
+    for a in t.kids: hashLayout(c, a, conf, seen)
+  of tyArray:
+    c &= getSize(conf, t)
+    hashLayout(c, t.elementType, conf, seen)
+  of tyRef, tyPtr, tyVar, tyLent, tySequence, tyOpenArray, tyVarargs, tyUncheckedArray:
+    hashLayout(c, t.elementType, conf, seen)
+  of tyProc:
+    c &= char(t.callConv)
+  else:
+    c &= getSize(conf, t)
+
+proc hashTypeLayout*(t: PType; conf: ConfigRef): SigHash =
+  ## The memory layout of `t` and of everything a value of `t` points to.
+  ## Unlike `hashType`, an object is hashed by its fields rather than its
+  ## name: hot code reloading keeps a global's memory across reloads, and a
+  ## new field in a named object must make that memory unusable.
+  result = default(SigHash)
+  var c: MD5Context = default(MD5Context)
+  md5Init c
+  var seen = initIntSet()
+  hashLayout(c, t, conf, seen)
+  md5Final c, result.MD5Digest

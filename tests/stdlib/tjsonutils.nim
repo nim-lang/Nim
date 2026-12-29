@@ -71,7 +71,7 @@ template fn() =
     testRoundtrip({"z": (f1: 'f'), }.toTable): """{"z":{"f1":102}}"""
 
   block: # StringTable
-    testRoundtrip({"name": "John", "city": "Monaco"}.newStringTable): """{"mode":"modeCaseSensitive","table":{"city":"Monaco","name":"John"}}"""
+    testRoundtrip({"name": "John", "city": "Monaco"}.newStringTable): """{"mode":"modeCaseSensitive","table":{"name":"John","city":"Monaco"}}"""
 
   block: # complex example
     let t = {"z": "Z", "y": "Y"}.newStringTable
@@ -79,7 +79,7 @@ template fn() =
       a1: string
     let a = (1.1, "fo", 'x', @[10,11], [true, false], [t,newStringTable()], [0'i8,3'i8], -4'i16, (foo: 0.5'f32, bar: A(a1: "abc"), bar2: A.default, cstring1: "foo", cstring2: "", cstring3: cstring(nil)))
     testRoundtrip(a):
-      """[1.1,"fo",120,[10,11],[true,false],[{"mode":"modeCaseSensitive","table":{"y":"Y","z":"Z"}},{"mode":"modeCaseSensitive","table":{}}],[0,3],-4,{"foo":0.5,"bar":{"a1":"abc"},"bar2":null,"cstring1":"foo","cstring2":"","cstring3":null}]"""
+      """[1.1,"fo",120,[10,11],[true,false],[{"mode":"modeCaseSensitive","table":{"z":"Z","y":"Y"}},{"mode":"modeCaseSensitive","table":{}}],[0,3],-4,{"foo":0.5,"bar":{"a1":"abc"},"bar2":null,"cstring1":"foo","cstring2":"","cstring3":null}]"""
 
   block:
     # edge case when user defined `==` doesn't handle `nil` well, e.g.:
@@ -451,6 +451,12 @@ template fn() =
       let json = inner.toJson(ToJsonOptions(enumMode: joptEnumSymbol))
       doAssert $json == """{"x":"hello","y":"A"}"""
 
+    block arrayTypeCheck:
+      let json = """{"key": "value"}""".parseJson()
+      var output: seq[int]
+      doAssertRaises(ValueError):
+        output.fromJson(json)
+
     block: # bug #21638
       type Something = object
 
@@ -484,6 +490,24 @@ template fn() =
         # TODO: Add additional tests with missing and extra JSON keys, both when
         # allowed and forbidden analogous to the tests for the not nested
         # variant objects.
+
+  block: # bug #26958: malformed input raises ValueError (not AssertionDefect)
+    var hs: HashSet[int]
+    var os: OrderedSet[int]
+    var t: Table[string, int]
+    var ot: OrderedTable[string, int]
+    var st: StringTableRef
+    for j in [parseJson("{}"), parseJson("\"x\""), parseJson("1"), parseJson("null")]:
+      doAssertRaises(ValueError): fromJson(hs, j)
+      doAssertRaises(ValueError): fromJson(os, j)
+    for j in [parseJson("[1]"), parseJson("\"x\""), parseJson("1"), parseJson("null")]:
+      doAssertRaises(ValueError): fromJson(t, j)
+      doAssertRaises(ValueError): fromJson(ot, j)
+      doAssertRaises(ValueError): fromJson(st, j)
+    doAssertRaises(ValueError): fromJson(st, parseJson("""{"mode":"modeCaseSensitive"}"""))
+    doAssertRaises(ValueError): fromJson(st, parseJson("""{"mode":"modeCaseSensitive","table":[]}"""))
+    block: # a failed conversion of an element still reports the element
+      doAssertRaises(ValueError): fromJson(t, parseJson("""{"a": "b"}"""))
 
 static: fn()
 fn()

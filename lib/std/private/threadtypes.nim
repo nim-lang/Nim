@@ -1,3 +1,5 @@
+{.push stackTrace: off.}
+
 include system/inclrtl
 
 const hasSharedHeap* = defined(boehmgc) or defined(gogc) # don't share heaps; every thread has its own
@@ -162,7 +164,9 @@ type
 const hasAllocStack* = defined(zephyr) # maybe freertos too?
 
 type
-  Thread*[TArg] = object
+  Thread*[TArg] {.byref.} = object
+    ## Passed by reference: a by-value copy would read `core`/`dataFn` while
+    ## the thread itself clears them on exit (data race, #26354).
     core*: PGcThread
     sys*: SysThread
     when TArg is void:
@@ -173,4 +177,12 @@ type
     when hasAllocStack:
       rawStack*: pointer
 
+# The thread refers to the `Thread` object by address, so it can neither be
+# copied nor moved (#26726). Every move resets its source with `=wasMoved`, so
+# marking it rejects the move of a `Thread` and of an object that contains one.
+# `=sink` is not marked: closure environments (async procs, closure iterators)
+# initialise a `Thread` local with it without moving anything.
 proc `=copy`*[TArg](x: var Thread[TArg], y: Thread[TArg]) {.error.}
+proc `=wasMoved`*[TArg](x: var Thread[TArg]) {.error.}
+
+{.pop.}

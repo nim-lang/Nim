@@ -19,7 +19,7 @@ import std/strbasics
 when defined(nimPreviewSlimSystem):
   import std/[assertions, syncio]
 
-when hostOS == "solaris":
+when defined(sunos):
   {.passl: "-lsocket -lnsl".}
 
 const useWinVersion = defined(windows) or defined(nimdoc)
@@ -75,14 +75,15 @@ type
     SOCK_RAW = 3,      ## raw protocols atop the network layer.
     SOCK_SEQPACKET = 5 ## reliable sequenced packet service
 
-  Protocol* = enum    ## third argument to `socket` proc
-    IPPROTO_TCP = 6,  ## Transmission control protocol.
-    IPPROTO_UDP = 17, ## User datagram protocol.
-    IPPROTO_IP,       ## Internet protocol.
-    IPPROTO_IPV6,     ## Internet Protocol Version 6.
-    IPPROTO_RAW,      ## Raw IP Packets Protocol. Unsupported on Windows.
-    IPPROTO_ICMP      ## Internet Control message protocol.
-    IPPROTO_ICMPV6    ## Internet Control message protocol for IPv6.
+  Protocol* = enum       ## third argument to `socket` proc
+    IPPROTO_TCP = 6,     ## Transmission control protocol.
+    IPPROTO_UDP = 17,    ## User datagram protocol.
+    IPPROTO_IP,          ## Internet protocol.
+    IPPROTO_IPV6,        ## Internet Protocol Version 6.
+    IPPROTO_RAW,         ## Raw IP Packets Protocol. Unsupported on Windows.
+    IPPROTO_ICMP,        ## Internet Control message protocol.
+    IPPROTO_ICMPV6 = 22, ## Internet Control message protocol for IPv6.
+    IPPROTO_SCTP = 132   ## Stream Control Transmission Protocol.
 
   Servent* = object ## information about a service
     name*: string
@@ -169,6 +170,7 @@ when not useWinVersion:
     of IPPROTO_RAW: result = posix.IPPROTO_RAW
     of IPPROTO_ICMP: result = posix.IPPROTO_ICMP
     of IPPROTO_ICMPV6: result = posix.IPPROTO_ICMPV6
+    of IPPROTO_SCTP: result = posix.IPPROTO_SCTP
 
 else:
   proc toInt(domain: Domain): cint =
@@ -199,12 +201,14 @@ else:
       result = 41.cint
     of IPPROTO_ICMPV6:
       result = 58.cint
+    of IPPROTO_SCTP:
+      result = 132.cint
     else:
       result = cint(ord(p))
 
 proc toSockType*(protocol: Protocol): SockType =
   result = case protocol
-  of IPPROTO_TCP:
+  of IPPROTO_TCP, IPPROTO_SCTP:
     SOCK_STREAM
   of IPPROTO_UDP:
     SOCK_DGRAM
@@ -290,8 +294,14 @@ proc getAddrInfo*(address: string, port: Port, hints: AddrInfo): ptr AddrInfo =
   ##
   ## .. warning:: The resulting `ptr AddrInfo` must be freed using `freeAddrInfo`!
   result = nil
-  let socketPort = if hints.ai_socktype == toInt(SOCK_RAW): "" else: $port
-  var gaiResult = getaddrinfo(address, socketPort.cstring, addr(hints), result)
+  let
+    socketPort = if hints.ai_socktype == toInt(SOCK_RAW): "" else: $port
+    service =
+      if defined(musl) and hints.ai_socktype == toInt(SOCK_RAW):
+        nil
+      else:
+        socketPort.cstring
+  var gaiResult = getaddrinfo(address, service, addr(hints), result)
   if gaiResult != 0'i32:
     when useWinVersion or defined(freertos) or defined(nuttx):
       raiseOSError(osLastError())
@@ -508,12 +518,14 @@ when not useNimNetLite:
     # https://tools.ietf.org/html/rfc1035#section-2.3.1
     # https://tools.ietf.org/html/rfc2181#section-11
     const size = 256
-    result = newString(size)
+    result = ""
+    let buf = cast[cstring](beginStore(result, size))
     when useWinVersion:
-      let success = winlean.gethostname(result.cstring, size)
+      let success = winlean.gethostname(buf, size)
     else:
       # Posix
-      let success = posix.gethostname(result.cstring, size)
+      let success = posix.gethostname(buf, size)
+    endStore(result)
     if success != 0.cint:
       raiseOSError(osLastError())
     let x = len(cstring(result))
@@ -529,14 +541,18 @@ when not useNimNetLite:
       result = newString(addrLen)
       let addr6 = addr cast[ptr Sockaddr_in6](sockAddr).sin6_addr
       when not useWinVersion:
-        if posix.inet_ntop(posix.AF_INET6, addr6, cast[cstring](addr result[0]),
-                          result.len.int32) == nil:
+        let ok = posix.inet_ntop(posix.AF_INET6, addr6,
+                    cast[cstring](beginStore(result, result.len)), result.len.int32) != nil
+        endStore(result)
+        if not ok:
           raiseOSError(osLastError())
         if posix.IN6_IS_ADDR_V4MAPPED(addr6) != 0:
           result.setSlice("::ffff:".len..<addrLen)
       else:
-        if winlean.inet_ntop(winlean.AF_INET6, addr6, cast[cstring](addr result[0]),
-                            result.len.int32) == nil:
+        let ok = winlean.inet_ntop(winlean.AF_INET6, addr6,
+                    cast[cstring](beginStore(result, result.len)), result.len.int32) != nil
+        endStore(result)
+        if not ok:
           raiseOSError(osLastError())
       setLen(result, len(cstring(result)))
     else:
@@ -557,24 +573,29 @@ when not useNimNetLite:
     if sockAddr.sa_family.cint == nativeAfInet:
       let addr4 = addr cast[ptr Sockaddr_in](sockAddr).sin_addr
       when not useWinVersion:
-        if posix.inet_ntop(posix.AF_INET, addr4, cast[cstring](addr strAddress[0]),
-                          strAddress.len.int32) == nil:
-          raiseOSError(osLastError())
+        let ok = posix.inet_ntop(posix.AF_INET, addr4,
+                    cast[cstring](beginStore(strAddress, length)), strAddress.len.int32) != nil
       else:
-        if winlean.inet_ntop(winlean.AF_INET, addr4, cast[cstring](addr strAddress[0]),
-                            strAddress.len.int32) == nil:
-          raiseOSError(osLastError())
+        let ok = winlean.inet_ntop(winlean.AF_INET, addr4,
+                    cast[cstring](beginStore(strAddress, length)), strAddress.len.int32) != nil
+      endStore(strAddress)
+      if not ok:
+        raiseOSError(osLastError())
     elif sockAddr.sa_family.cint == nativeAfInet6:
       let addr6 = addr cast[ptr Sockaddr_in6](sockAddr).sin6_addr
       when not useWinVersion:
-        if posix.inet_ntop(posix.AF_INET6, addr6, cast[cstring](addr strAddress[0]),
-                          strAddress.len.int32) == nil:
+        let ok = posix.inet_ntop(posix.AF_INET6, addr6,
+                    cast[cstring](beginStore(strAddress, length)), strAddress.len.int32) != nil
+        endStore(strAddress)
+        if not ok:
           raiseOSError(osLastError())
         if posix.IN6_IS_ADDR_V4MAPPED(addr6) != 0:
           strAddress.setSlice("::ffff:".len..<length)
       else:
-        if winlean.inet_ntop(winlean.AF_INET6, addr6, cast[cstring](addr strAddress[0]),
-                            strAddress.len.int32) == nil:
+        let ok = winlean.inet_ntop(winlean.AF_INET6, addr6,
+                    cast[cstring](beginStore(strAddress, length)), strAddress.len.int32) != nil
+        endStore(strAddress)
+        if not ok:
           raiseOSError(osLastError())
     else:
       raise newException(IOError, "Unknown socket family in getAddrString")
@@ -631,9 +652,11 @@ when not useNimNetLite:
                     addr(namelen)) == -1'i32:
         raiseOSError(osLastError())
       # Cannot use INET6_ADDRSTRLEN here, because it's a C define.
-      result[0] = newString(64)
-      if inet_ntop(name.sin6_family.cint,
-          addr name.sin6_addr, cast[cstring](addr result[0][0]), (result[0].len+1).int32).isNil:
+      result[0] = ""
+      let ok = not inet_ntop(name.sin6_family.cint, addr name.sin6_addr,
+          cast[cstring](beginStore(result[0], 64)), 65'i32).isNil
+      endStore(result[0])
+      if not ok:
         raiseOSError(osLastError())
       setLen(result[0], result[0].cstring.len)
       result[1] = Port(nativesockets.ntohs(name.sin6_port))
@@ -669,9 +692,11 @@ when not useNimNetLite:
                     addr(namelen)) == -1'i32:
         raiseOSError(osLastError())
       # Cannot use INET6_ADDRSTRLEN here, because it's a C define.
-      result[0] = newString(64)
-      if inet_ntop(name.sin6_family.cint,
-          addr name.sin6_addr, cast[cstring](addr result[0][0]), (result[0].len+1).int32).isNil:
+      result[0] = ""
+      let ok = not inet_ntop(name.sin6_family.cint, addr name.sin6_addr,
+          cast[cstring](beginStore(result[0], 64)), 65'i32).isNil
+      endStore(result[0])
+      if not ok:
         raiseOSError(osLastError())
       setLen(result[0], result[0].cstring.len)
       result[1] = Port(nativesockets.ntohs(name.sin6_port))

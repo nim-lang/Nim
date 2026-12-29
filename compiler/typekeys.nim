@@ -59,9 +59,10 @@ type
     m: Mangler
     tl: TypeLoader
     sl: SymLoader
-    visited: HashSet[ItemId]  # anonymous object types whose fields are currently
+    visited: HashSet[ItemId]  # anonymous object types whose fields, and generic
+                              # distinct instances whose arguments, are currently
                               # being hashed — a non-mutating guard against endless
-                              # recursion when a field references the type itself.
+                              # recursion when they reference the type itself.
 
 proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef)
 proc symKey(c: var Context; s: PSym; conf: ConfigRef) =
@@ -86,7 +87,7 @@ proc symKey(c: var Context; s: PSym; conf: ConfigRef) =
       tmp
 
     let owner = forceLoaded(s.ownerFieldImpl)
-    let it =
+    var it =
       if s.kindImpl == skModule:
         s
       elif s.kindImpl in skProcKinds and sfFromGeneric in s.flagsImpl and
@@ -94,6 +95,14 @@ proc symKey(c: var Context; s: PSym; conf: ConfigRef) =
         forceLoaded(owner.ownerFieldImpl)
       else:
         owner
+    if s.kindImpl == skType:
+      # A type declared inside a routine is owned by the routine, not the
+      # module. `disamb` only tells apart the types of one module, so without
+      # the module two modules' proc-local `type Level = object` were both
+      # `Level.0.`: one `seq[Level]` got the other's `=destroy` (incompatible
+      # argument in the C code).
+      while it != nil and it.kindImpl != skModule:
+        it = forceLoaded(it.ownerFieldImpl)
     if it != nil and it.kindImpl == skModule:
       name.add '.'
       name.add modname(it, conf)
@@ -141,6 +150,10 @@ proc skipGenericAlias(t: PType): PType =
     result = result.skipModifierB.skipTypesB({tyAlias})
 
 proc maybeImported(c: var Context; s: PSym; conf: ConfigRef) {.inline.} =
+  # A lazy stub may not yet have its importc/exportc flags. Those flags are part
+  # of the backend identity for aliases, so load the symbol before testing them.
+  if s != nil and s.state == Partial and c.sl != nil:
+    c.sl(s)
   if s != nil and {sfImportc, sfExportc} * s.flagsImpl != {}:
     c.symKey(s, conf)
 
@@ -172,9 +185,9 @@ proc backendTypeName(t: PType; conf: ConfigRef): string =
   result = "`t"
   result.addInt ord(t.kind)
   result.add '.'
-  result.addInt t.uniqueId.item
+  result.addInt t.itemId.item
   result.add '.'
-  result.add modname(t.uniqueId.module, conf)
+  result.add modname(t.itemId.module, conf)
   result.add "@bk"
 
 proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef) =
@@ -186,7 +199,7 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
     assert c.tl != nil
     c.tl(t)
 
-  if t.uniqueId.isBackendMinted:
+  if t.itemId.isBackendMinted:
     # Backend-minted (lower-stage) closure-env types key by their stable NIF name,
     # never by structure (which diverges across the NIF boundary). An env `ref`
     # that is itself NOT backend-minted still keys stably: it recurses here and
@@ -208,6 +221,16 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
       if t.symImpl != nil: symKey(c, t.symImpl, conf)
       if t.symImpl == nil or tfFromGeneric in t.flagsImpl:
         c.typeKey t.sonsImpl[^1], flags, conf
+        # sym and base do not tell `DB[32]` from `DB[0]` in
+        # `DB[N: static int] = distinct int`: key the arguments too (#27006)
+        let inst = t.typeInstImpl
+        if inst != nil and not containsOrIncl(c.visited, t.bindingId):
+          if inst.state == Partial:
+            assert c.tl != nil
+            c.tl(inst)
+          for i in 1..<inst.sonsImpl.len-1:
+            c.typeKey inst.sonsImpl[i], flags, conf
+          c.visited.excl t.bindingId
     elif CoType in flags or t.symImpl == nil:
       c.typeKey t.sonsImpl[^1], flags, conf
     else:
@@ -230,7 +253,26 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
         c.typeKey t.sonsImpl[i], flags, conf
     else:
       c.typeKey t.skipModifierB, flags, conf
-  of tyAlias, tySink, tyUserTypeClasses, tyInferred:
+  of tyAlias:
+    # A transparent Nim alias can still select a different concrete C type.
+    # In particular, `seq[ImportedAlias]` and `seq[Underlying]` receive
+    # distinct C wrapper structs, so their attached operations cannot share a
+    # hook entry keyed only by the underlying Nim type. Preserve imported or
+    # exported alias identity on hook/generic-instance keys before following
+    # the alias to its base type.
+    maybeImported(c, t.symImpl, conf)
+    c.typeKey t.skipModifierB, flags, conf
+  of tyUserTypeClass:
+    # The last son of an unbound concept is its `candidateTypeSlot`, a tyAlias
+    # that sigmatch overwrites with whatever type is currently being matched.
+    # That is transient match state, not identity, and it can point back at
+    # the concept itself (matching `C` against `var C` while ranking
+    # overloads), so following it recursed forever (#26740). Key the concept
+    # by its symbol instead.
+    withTree c.m, toNifTag(t.kind):
+      if t.symImpl != nil: c.symKey(t.symImpl, conf)
+      else: c.treeKey(t.nImpl, {}, conf)
+  of tySink, tyUserTypeClassInst, tyInferred:
     c.typeKey t.skipModifierB, flags, conf
   of tyOwned:
     if CoConsiderOwned in flags:
@@ -297,6 +339,9 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
       if CoPrecise in flags and t.nImpl != nil and t.nImpl.kind in {nkFloatLit..nkFloat64Lit}:
         c.m.addFloatLit t.nImpl.floatVal
       maybeImported(c, t.symImpl, conf)
+  of tyFloat32, tyFloat64, tyFloat128:
+    withTree c.m, toNifTag(t.kind):
+      maybeImported(c, t.symImpl, conf)
   of tyObject, tyEnum:
     if t.typeInstImpl != nil:
       # prevent against infinite recursions here, see bug #8883:
@@ -335,9 +380,9 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
           # mutation that an assertion deeper in `treeKey` left unrestored would
           # corrupt the type. `symKey` above already emitted the type's identity,
           # so on a back-reference we simply stop.
-          if not containsOrIncl(c.visited, t.itemId):
+          if not containsOrIncl(c.visited, t.bindingId):
             c.treeKey(t.nImpl, flags + {CoHashTypeInsideNode}, conf)
-            c.visited.excl t.itemId
+            c.visited.excl t.bindingId
         else:
           c.m.addIdent "´empty"
       # Object inheritance is part of identity: key the base class too.
@@ -401,6 +446,7 @@ proc typeKey(c: var Context; t: PType; flags: set[ConsiderFlag]; conf: ConfigRef
             # its parameters (collapsing distinct closure types onto one key).
             let ps = params[i].sym
             if ps.state == Partial and c.sl != nil: c.sl(ps)
+            if isClosureEnvParam(t, ps): continue
             c.typeKey(ps.typImpl, flags, conf)
           else:
             c.typeKey(params[i].typField, flags, conf)

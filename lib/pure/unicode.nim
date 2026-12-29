@@ -177,10 +177,18 @@ proc validateUtf8*(s: openArray[char]): int =
   ## Returns the position of the invalid byte in ``s`` if the string ``s`` does
   ## not hold valid UTF-8 data. Otherwise ``-1`` is returned.
   ##
+  ## Follows RFC 3629: overlong encodings, surrogate code points and code
+  ## points above U+10FFFF are rejected, not only malformed bytes.
+  ##
   ## See also:
   ## * `toUTF8 proc <#toUTF8,Rune>`_
   ## * `$ proc <#$,Rune>`_ alias for `toUTF8`
   ## * `fastToUTF8Copy template <#fastToUTF8Copy.t,Rune,string,int>`_
+  runnableExamples:
+    doAssert validateUtf8("añyóng") == -1
+    doAssert validateUtf8("\xc0\xaf") == 0 # overlong encoding of '/'
+    doAssert validateUtf8("\xed\xa0\x80") == 0 # lone surrogate U+D800
+    doAssert validateUtf8("\xf4\x90\x80\x80") == 0 # above U+10FFFF
   var i = 0
   let L = s.len
   while i < L:
@@ -192,12 +200,19 @@ proc validateUtf8*(s: openArray[char]): int =
       else: return i
     elif uint(s[i]) shr 4 == 0b1110:
       if i+2 < L and uint(s[i+1]) shr 6 == 0b10 and uint(s[i+2]) shr 6 == 0b10:
+        if (uint(s[i]) == 0xe0 and uint(s[i+1]) < 0xa0) or
+           (uint(s[i]) == 0xed and uint(s[i+1]) >= 0xa0):
+          return i # Catch overlong and surrogate (D800..DFFF) representations.
         inc i, 3
       else: return i
     elif uint(s[i]) shr 3 == 0b11110:
+      if uint(s[i]) > 0xf4: return i # Catch lead bytes of code points above U+10FFFF.
       if i+3 < L and uint(s[i+1]) shr 6 == 0b10 and
                      uint(s[i+2]) shr 6 == 0b10 and
                      uint(s[i+3]) shr 6 == 0b10:
+        if (uint(s[i]) == 0xf0 and uint(s[i+1]) < 0x90) or
+           (uint(s[i]) == 0xf4 and uint(s[i+1]) >= 0x90):
+          return i # Catch overlong and out-of-range (> U+10FFFF) representations.
         inc i, 4
       else: return i
     else:
@@ -390,7 +405,7 @@ proc runeStrAtPos*(s: openArray[char], pos: Natural): string =
   ## * `runeAtPos proc <#runeAtPos,string,int>`_
   ## * `fastRuneAt template <#fastRuneAt.t,string,int,untyped>`_
   let o = runeOffset(s, pos)
-  substr(s.toOpenArray(o,  (o+runeLenAt(s, o)-1)))
+  substr(s.toOpenArray(o, min(o+runeLenAt(s, o), s.len) - 1))
 
 proc runeSubStr*(s: openArray[char], pos: int, len: int = int.high): string =
   ## Returns the UTF-8 substring starting at code point ``pos``
@@ -926,8 +941,14 @@ proc lastRune*(s: openArray[char]; last: int): (Rune, int) =
     var L = 0
     while last-L >= 0 and uint(s[last-L]) shr 6 == 0b10: inc(L)
     var r: Rune
-    fastRuneAt(s, last-L, r, false)
-    result = (r, L+1)
+    if last-L < 0:
+      # only continuation bytes in s[0..last]; the byte at ``last`` is a rune
+      # of its own, like `runeAt` and `getRuneHeadIdx` treat malformed UTF-8
+      fastRuneAt(s, last, r, false)
+      result = (r, 1)
+    else:
+      fastRuneAt(s, last-L, r, false)
+      result = (r, L+1)
 
 proc size*(r: Rune): int {.noSideEffect.} =
   ## Returns the number of bytes the rune ``r`` takes.
@@ -969,7 +990,7 @@ template splitCommon(s, sep, maxsplit: untyped) =
       while last < sLen and not stringHasSep(s, last, sep):
         inc(last, runeLenAt(s, last))
       if splits == 0: last = sLen
-      yield substr(s.toOpenArray(first, (last - 1)))
+      yield substr(s.toOpenArray(first, min(last, sLen) - 1))
       if splits == 0: break
       dec(splits)
       inc(last, if last < sLen: runeLenAt(s, last) else: 1)
@@ -1001,8 +1022,21 @@ iterator split*(s: openArray[char], seps: openArray[Rune] = unicodeSpaces,
   splitCommon(s, seps, maxsplit)
 
 iterator splitWhitespace*(s: openArray[char]): string =
-  ## Splits a unicode string at whitespace runes.
-  splitCommon(s, unicodeSpaces, -1)
+  ## Splits a unicode string at whitespace runes. A run of whitespace counts
+  ## as one separator and whitespace at the start and at the end is skipped,
+  ## so no empty strings are yielded.
+  runnableExamples:
+    import std/sequtils
+    assert toSeq(splitWhitespace("  añyóng\u3000 hÃllo\t")) == @["añyóng", "hÃllo"]
+  var last = 0
+  while last < s.len:
+    while last < s.len and stringHasSep(s, last, unicodeSpaces):
+      inc(last, runeLenAt(s, last))
+    let first = last
+    while last < s.len and not stringHasSep(s, last, unicodeSpaces):
+      inc(last, runeLenAt(s, last))
+    if last > first:
+      yield substr(s.toOpenArray(first, min(last, s.len) - 1))
 
 template accResult(iter: untyped) =
   result = @[]
@@ -1038,17 +1072,16 @@ proc split*(s: openArray[char], sep: Rune, maxsplit: int = -1): seq[string] {.no
   accResult(split(s, sep, maxsplit))
 
 func getRuneHeadIdx(s: openArray[char], idx: int): int =
-  ## Given `[idx]` is within a Rune, then `s[result]` is the first byte of that Rune.
+  ## Given `[idx]` is the last byte of a Rune, then `s[result]` is the first
+  ## byte of that Rune. For malformed UTF-8 the byte at `idx` is treated
+  ## as a Rune of its own and `idx` is returned.
   result = idx
-  if s[result] <= '\x7F': # 0b0111_1111
-    return
-  # 0b1...
-  dec result
-  for _ in 0..1:
-    if s[result] >= '\xC0': # 0b11xx_xxxx
-      # 0b110... or 0b1110...
-      return
-    dec result
+  var h = idx
+  # skip continuation bytes (0b10xx_xxxx); a lead byte is preceded by at most 5
+  while h > 0 and idx - h < 5 and (uint(s[h]) shr 6) == 0b10:
+    dec h
+  if h < idx and uint(s[h]) >= 0xC0 and h + runeLenAt(s, h) - 1 == idx:
+    result = h
 
 proc strip*(s: openArray[char], leading = true, trailing = true,
             runes: openArray[Rune] = unicodeSpaces): string {.noSideEffect,
@@ -1064,6 +1097,7 @@ proc strip*(s: openArray[char], leading = true, trailing = true,
     doAssert a.strip == "áñyóng"
     doAssert a.strip(leading = false) == "\táñyóng"
     doAssert a.strip(trailing = false) == "áñyóng   "
+    doAssert "  ".strip(leading = false) == ""
 
   var
     sI = 0          ## starting index into string ``s``
@@ -1093,6 +1127,9 @@ proc strip*(s: openArray[char], leading = true, trailing = true,
         eI = xI - 1
         break
       dec(i)
+    if i < 0:
+      # every rune was strippable, so the scan ran off the start of ``s``
+      eI = sI - 1
   let newLen = eI - sI + 1
   result = newStringOfCap(newLen)
   if newLen > 0:
@@ -1269,7 +1306,7 @@ proc runeStrAtPos*(s: string, pos: Natural): string {.inline.} =
   ## * `runeAtPos proc <#runeAtPos,string,int>`_
   ## * `fastRuneAt template <#fastRuneAt.t,string,int,untyped>`_
   let o = runeOffset(s, pos)
-  substr(s.toOpenArray(o, (o+runeLenAt(s, o)-1)))
+  substr(s.toOpenArray(o, min(o+runeLenAt(s, o), s.len) - 1))
 
 proc runeSubStr*(s: string, pos: int, len: int = int.high): string {.inline.} =
   ## Returns the UTF-8 substring starting at code point ``pos``
@@ -1489,6 +1526,7 @@ proc strip*(s: string, leading = true, trailing = true,
     doAssert a.strip == "áñyóng"
     doAssert a.strip(leading = false) == "\táñyóng"
     doAssert a.strip(trailing = false) == "áñyóng   "
+    doAssert "  ".strip(leading = false) == ""
   strip(toOa(s), leading, trailing, runes)
 
 

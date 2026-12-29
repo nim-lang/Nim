@@ -68,6 +68,7 @@ template mdbg*: bool {.deprecated.} =
 # ---------------------------------------------------------------------------
 
 proc lookupInRecord*(n: PNode, field: PIdent): PSym
+proc lookupInRecord*(n: PNode, field: PSym): PSym
 
 # ------------- table[int, int] ---------------------------------------------
 const
@@ -155,6 +156,71 @@ proc lookupInRecord(n: PNode, field: PIdent): PSym =
   of nkSym:
     if n.sym.name.id == field.id: result = n.sym
   else: return nil
+
+proc lookupInRecord(n: PNode, field: PSym): PSym =
+  ## Finds the field of `n` that corresponds to `field`, which can belong to a
+  ## copy of the record (generic instantiation). Fields are matched by name,
+  ## except closure env fields, which can share a name (see `sfCapturedLocal`)
+  ## and are matched by position too.
+  if sfCapturedLocal notin field.flags:
+    return lookupInRecord(n, field.name)
+  result = nil
+  case n.kind
+  of nkRecList:
+    for i in 0..<n.len:
+      result = lookupInRecord(n[i], field)
+      if result != nil: return
+  of nkSym:
+    if n.sym.name.id == field.name.id and n.sym.position == field.position:
+      result = n.sym
+  else: discard
+
+const SumTypeDiscriminatorName* = "`kind"
+  ## no identifier can contain a backtick, so user code cannot name it
+
+proc isSumTypeDiscriminator*(s: PSym): bool {.inline.} =
+  s.kind == skField and sfDiscriminant in s.flags and s.name.s == SumTypeDiscriminatorName
+
+proc sumTypeCase*(n: PNode): PNode =
+  ## The `nkRecCase` of the record `n` of a sum type (nil if there is none).
+  result = nil
+  if n == nil: return
+  case n.kind
+  of nkRecList:
+    for it in n:
+      result = sumTypeCase(it)
+      if result != nil: return
+  of nkRecCase:
+    if n[0].kind == nkSym and isSumTypeDiscriminator(n[0].sym): result = n
+  else: discard
+
+proc sumTypeEnum*(t: PType): PType =
+  ## The generated enum of branch names if `t` is a sum type, a `ref` to
+  ## one, or a generic sum type. nil otherwise.
+  result = nil
+  var t = t
+  if t == nil: return
+  if t.kind == tyGenericBody: t = t.last
+  if t != nil and t.kind in {tyRef, tyPtr}: t = t.elementType
+  if t != nil and t.kind == tyObject and tfSumType in t.flags:
+    let rc = sumTypeCase(t.n)
+    if rc != nil: result = rc[0].sym.typ
+
+proc enumOrSumTypeEnum*(t: PType): PType =
+  ## The enum whose fields come along when the type `t` is imported or
+  ## exported: `t` itself if it is an enum, the enum of branch names if it
+  ## is a sum type.
+  if t != nil and t.kind in {tyBool, tyEnum}: result = t
+  else: result = sumTypeEnum(t)
+
+proc sumTypeOwner*(e: PSym): PSym =
+  ## For a branch name `e` of a sum type: the type symbol of the sum type
+  ## (its type is a `tyGenericBody` for a generic sum type). nil otherwise.
+  result = nil
+  if e.kind == skEnumField and e.typ != nil:
+    let es = e.typ.sym
+    if es != nil and es.ast != nil and es.ast.kind == nkSym and es.ast.sym.kind == skType:
+      result = es.ast.sym
 
 proc getModule*(s: PSym): PSym =
   result = s
@@ -528,59 +594,49 @@ proc objectSetContainsOrIncl*(t: var TObjectSet, obj: RootRef): bool =
 
 type
   TIdentIter* = object # iterator over all syms with same identifier
-    h*: Hash           # current hash
-    name*: PIdent
+    next*: int32       # 1 + index of the symbol to yield next, 0 = exhausted
+    last: int32        # 1 + index of the name's last symbol
+    name* {.cursor.}: PIdent
 
+# The symbols of one name form a ring through `tab.next` that is in insertion
+# order, so iterating is a chain walk with no name comparison and no dependency
+# on the hash values.
+{.push boundChecks: off.}
 proc nextIdentIter*(ti: var TIdentIter, tab: TStrTable): PSym =
   # hot spots
-  var h = ti.h and high(tab.data)
-  var start = h
-  var p {.cursor.} = tab.data[h]
-  while p != nil:
-    if p.name.id == ti.name.id: break
-    h = nextTry(h, high(tab.data))
-    if h == start:
-      p = nil
-      break
-    p = tab.data[h]
-  if p != nil:
-    result = p # increase the count
-  else:
+  if ti.next == 0:
     result = nil
-  ti.h = nextTry(h, high(tab.data))
+  else:
+    let i = ti.next-1
+    result = tab.data[i]
+    ti.next = if ti.next == ti.last: 0'i32 else: tab.next[i]
+{.pop.}
 
 proc initIdentIter*(ti: var TIdentIter, tab: TStrTable, s: PIdent): PSym =
-  ti.h = s.h
   ti.name = s
-  if tab.counter == 0: result = nil
-  else: result = nextIdentIter(ti, tab)
+  (ti.next, ti.last) = strTableChainOfName(tab, s)
+  result = nextIdentIter(ti, tab)
 
 proc nextIdentExcluding*(ti: var TIdentIter, tab: TStrTable,
                          excluding: IntSet): PSym =
-  var h: Hash = ti.h and high(tab.data)
-  var start = h
-  result = tab.data[h]
-  while result != nil:
-    if result.name.id == ti.name.id and not contains(excluding, result.id):
+  result = nil
+  while ti.next != 0:
+    let i = ti.next-1
+    let s = tab.data[i]
+    ti.next = if ti.next == ti.last: 0'i32 else: tab.next[i]
+    if not contains(excluding, s.id):
+      result = s
       break
-    h = nextTry(h, high(tab.data))
-    if h == start:
-      result = nil
-      break
-    result = tab.data[h]
-  ti.h = nextTry(h, high(tab.data))
-  if result != nil and contains(excluding, result.id): result = nil
 
 proc firstIdentExcluding*(ti: var TIdentIter, tab: TStrTable, s: PIdent,
                           excluding: IntSet): PSym =
-  ti.h = s.h
   ti.name = s
-  if tab.counter == 0: result = nil
-  else: result = nextIdentExcluding(ti, tab, excluding)
+  (ti.next, ti.last) = strTableChainOfName(tab, s)
+  result = nextIdentExcluding(ti, tab, excluding)
 
 type
   TTabIter* = object
-    h: Hash
+    pos: int
 
 proc nextIter*(ti: var TTabIter, tab: TStrTable): PSym =
   # usage:
@@ -592,25 +648,19 @@ proc nextIter*(ti: var TTabIter, tab: TStrTable): PSym =
   #   ...
   #   s = NextIter(i, table)
   #
-  result = nil
-  while (ti.h <= high(tab.data)):
-    result = tab.data[ti.h]
-    inc(ti.h)                 # ... and increment by one always
-    if result != nil: break
+  if ti.pos < tab.data.len:
+    result = tab.data[ti.pos]
+    inc ti.pos
+  else:
+    result = nil
 
 proc initTabIter*(ti: var TTabIter, tab: TStrTable): PSym =
-  ti.h = 0
-  if tab.counter == 0:
-    result = nil
-  else:
-    result = nextIter(ti, tab)
+  ti.pos = 0
+  result = nextIter(ti, tab)
 
 iterator items*(tab: TStrTable): PSym =
-  var it: TTabIter = default(TTabIter)
-  var s = initTabIter(it, tab)
-  while s != nil:
-    yield s
-    s = nextIter(it, tab)
+  ## in insertion order
+  for s in tab.data: yield s
 
 proc isNil(x: ItemId): bool {.inline.} =
   x.module == 0 and x.item == 0
@@ -622,6 +672,7 @@ proc hasEmptySlot[T](data: TIdPairSeq[T]): bool =
   result = false
 
 proc idTableRawGet[T](t: TIdTable[T], key: int): int =
+  if t.data.len == 0: return -1
   var h: Hash
   h = key and high(t.data)    # start with real hash value
   while not isNil(t.data[h].key):
@@ -635,8 +686,13 @@ proc getOrDefault*[T](t: TIdTable[T], key: ItemId): T =
   if index >= 0: result = t.data[index].val
   else: result = default(T)
 
-template idTableGet*[T](t: TIdTable[T], key: PType | PSym): T =
+template idTableGet*[T](t: TIdTable[T], key: PSym): T =
   getOrDefault(t, key.itemId)
+
+template idTableGet*[T](t: TIdTable[T], key: PType): T =
+  ## Type-keyed tables are BINDING tables: an `exactReplica` must find what its
+  ## original bound, hence `bindingId` and not the type's own identity.
+  getOrDefault(t, key.bindingId)
 
 proc idTableRawInsert[T](data: var TIdPairSeq[T], key: ItemId, val: T) =
   var h: Hash
@@ -658,7 +714,9 @@ proc `[]=`*[T](t: var TIdTable[T], key: ItemId, val: T) =
     assert(not isNil(t.data[index].key))
     t.data[index].val = val
   else:
-    if mustRehash(t.data.len, t.counter):
+    if t.data.len == 0:
+      newSeq(t.data, StartSize)
+    elif mustRehash(t.data.len, t.counter):
       newSeq(n, t.data.len * GrowthFactor)
       for i in 0..high(t.data):
         if not isNil(t.data[i].key):
@@ -668,8 +726,11 @@ proc `[]=`*[T](t: var TIdTable[T], key: ItemId, val: T) =
     idTableRawInsert(t.data, key, val)
     inc(t.counter)
 
-template idTablePut*[T](t: var TIdTable[T], key: PType | PSym, val: T) =
+template idTablePut*[T](t: var TIdTable[T], key: PSym, val: T) =
   t[key.itemId] = val
+
+template idTablePut*[T](t: var TIdTable[T], key: PType, val: T) =
+  t[key.bindingId] = val
 
 iterator idTablePairs*[T](t: TIdTable[T]): tuple[key: ItemId, val: T] =
   for i in 0..high(t.data):
@@ -729,6 +790,6 @@ proc listSymbolNames*(symbols: openArray[PSym]): string =
     result.add sym.name.s
 
 proc isDiscriminantField*(n: PNode): bool =
-  if n.kind == nkCheckedFieldExpr: sfDiscriminant in n[0][1].sym.flags
-  elif n.kind == nkDotExpr: sfDiscriminant in n[1].sym.flags
+  if n.kind == nkCheckedFieldExpr: sfDiscriminant in n.firstSon.secondSon.sym.flags
+  elif n.kind == nkDotExpr: sfDiscriminant in n.secondSon.sym.flags
   else: false

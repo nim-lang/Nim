@@ -69,6 +69,7 @@ type
     warnUnsafeSetLen = "UnsafeSetLen", warnUnsafeDefault = "UnsafeDefault",
     warnProveInit = "ProveInit", warnProveField = "ProveField", warnProveIndex = "ProveIndex",
     warnUnreachableElse = "UnreachableElse", warnUnreachableCode = "UnreachableCode",
+    warnUnreachableExcept = "UnreachableExcept",
     warnStaticIndexCheck = "IndexCheck", warnGcUnsafe = "GcUnsafe", warnGcUnsafe2 = "GcUnsafe2",
     warnUninit = "Uninit", warnGcMem = "GcMem", warnDestructor = "Destructor",
     warnLockLevel = "LockLevel", # deadcode
@@ -101,6 +102,10 @@ type
     warnImplicitRangeConversion = "ImplicitRangeConversion",
     warnSystemRangeConversion = "SystemRangeConversion",
     warnInvalidCmpOp = "InvalidCmpOp",
+    warnImplicitCyclicImport = "ImplicitCyclicImport",
+    warnTupleTypePragma = "TupleTypePragma",
+    warnNotCmp = "NotCmp",
+    warnLargeStackObject = "LargeStackObject",
     # hints
     hintSuccess = "Success", hintSuccessX = "SuccessX",
     hintCC = "CC",
@@ -174,6 +179,7 @@ const
     warnProveIndex: "cannot prove index '$1' is valid",
     warnUnreachableElse: "unreachable else, all cases are already covered",
     warnUnreachableCode: "unreachable code after 'return' statement or '{.noReturn.}' proc",
+    warnUnreachableExcept: "unreachable except branch: $1",
     warnStaticIndexCheck: "$1",
     warnGcUnsafe: "not GC-safe: '$1'",
     warnGcUnsafe2: "$1",
@@ -212,6 +218,10 @@ const
     warnImplicitRangeConversion: "implicit range conversion $1",
     warnSystemRangeConversion: "implicit range conversion $1",
     warnInvalidCmpOp: "$1",
+    warnImplicitCyclicImport: "$1",
+    warnTupleTypePragma: "the '$1' pragma is not supported for tuple types: equal tuple types would disagree on the representation; use an object type instead; this will become a compile time error in the future",
+    warnNotCmp: "`not` binds tighter than '$1': `not a $1 b` is `(not a) $1 b`; use parentheses to make the meaning explicit",
+    warnLargeStackObject: "$1",
     hintSuccess: "operation successful: $#",
     # keep in sync with `testament.isSuccess`
     hintSuccessX: "$build\n$loc lines; ${sec}s; $mem; proj: $project; out: $output",
@@ -266,7 +276,8 @@ type
 
 proc computeNotesVerbosity(): array[0..3, TNoteKinds] =
   result = default(array[0..3, TNoteKinds])
-  result[3] = {low(TNoteKind)..high(TNoteKind)} - {warnObservableStores, warnResultUsed, warnAnyEnumConv, warnBareExcept, warnStdPrefix, warnSystemRangeConversion}
+  result[3] = {low(TNoteKind)..high(TNoteKind)} - {warnObservableStores, warnResultUsed, warnAnyEnumConv, warnBareExcept, warnStdPrefix, warnSystemRangeConversion,
+    warnImplicitCyclicImport}
   result[2] = result[3] - {hintStackTrace, hintExtendedContext, hintDeclaredLoc, hintProcessingStmt}
   result[1] = result[2] - {warnImplicitRangeConversion, warnProveField, warnProveIndex,
     warnGcUnsafe, hintPath, hintDependency, hintCodeBegin, hintCodeEnd,

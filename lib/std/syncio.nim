@@ -15,13 +15,12 @@ import std/formatfloat
 when defined(windows):
   import std/widestrs
 
-from system/ansi_c import c_memchr
+from system/ansi_c import c_memchr, CFilePtr
 
 # ----------------- IO Part ------------------------------------------------
+
 type
-  CFile {.importc: "FILE", header: "<stdio.h>",
-          incompleteStruct.} = object
-  File* = ptr CFile ## The type representing a file handle.
+  File* = CFilePtr ## The type representing a file handle.
 
   FileMode* = enum       ## The file mode when opening a file.
     fmRead,              ## Open the file for read access only.
@@ -166,9 +165,14 @@ proc raiseEOF() {.noinline, noreturn.} =
 proc strerror(errnum: cint): cstring {.importc, header: "<string.h>".}
 
 when not defined(nimscript):
-  var
-    errno {.importc, header: "<errno.h>".}: cint ## error variable
-    EINTR {.importc: "EINTR", header: "<errno.h>".}: cint
+  var errno {.importc, header: "<errno.h>".}: cint ## error variable
+
+  when defined(posix) and defined(amd64):
+    const EINTR = 4
+  elif defined(windows):
+    const EINTR = 4
+  else:
+    var EINTR {.importc: "EINTR", header: "<errno.h>".}: cint
 
 proc checkErr(f: File) =
   when not defined(nimscript):
@@ -283,9 +287,19 @@ when defined(nimscript):
       IOFBF = cint(0)
       IONBF = cint(2)
 else:
-  var
-    IOFBF {.importc: "_IOFBF", nodecl.}: cint
-    IONBF {.importc: "_IONBF", nodecl.}: cint
+  when defined(windows):
+    const
+      IOFBF = cint(0)
+      IONBF = cint(4)
+  else:
+    var
+      IOFBF {.importc: "_IOFBF", nodecl.}: cint
+      IONBF {.importc: "_IONBF", nodecl.}: cint
+
+when defined(posix) and not defined(nimscript):
+  # Not part of the `SupportIoctlInheritCtl` branches below: `open` needs
+  # `fstat` on every posix target, including Linux and the BSDs.
+  from std/posix import Stat, S_ISDIR, fstat
 
 const SupportIoctlInheritCtl = (defined(linux) or defined(bsd)) and
                               not defined(nimscript)
@@ -297,13 +311,7 @@ when SupportIoctlInheritCtl:
   proc c_ioctl(fd: cint, request: cint): cint {.
     importc: "ioctl", header: "<sys/ioctl.h>", varargs.}
 elif defined(posix) and not defined(lwip) and not defined(nimscript):
-  var
-    F_GETFD {.importc, header: "<fcntl.h>".}: cint
-    F_SETFD {.importc, header: "<fcntl.h>".}: cint
-    FD_CLOEXEC {.importc, header: "<fcntl.h>".}: cint
-
-  proc c_fcntl(fd: cint, cmd: cint): cint {.
-    importc: "fcntl", header: "<fcntl.h>", varargs.}
+  from std/posix import F_GETFD, F_SETFD, FD_CLOEXEC, fcntl
 elif defined(windows):
   type
     WinDWORD = culong
@@ -350,9 +358,19 @@ proc readChar*(f: File): char {.tags: [ReadIOEffect].} =
     raiseEOF()
   result = char(x)
 
-proc flushFile*(f: File) {.tags: [WriteIOEffect].} =
-  ## Flushes `f`'s buffer.
-  discard c_fflush(f)
+when defined(nimPreviewCheckedFlush) and not defined(nimscript):
+  proc flushFile*(f: File) {.tags: [WriteIOEffect].} =
+    ## Flushes `f`'s buffer.
+    ##
+    ## Raises an IO exception if the buffered data cannot be written.
+    if c_fflush(f) != 0:
+      let err = errno
+      c_clearerr(f)
+      raiseEIO("errno: " & $err & " `" & $strerror(err) & "`")
+else:
+  proc flushFile*(f: File) {.tags: [WriteIOEffect].} =
+    ## Flushes `f`'s buffer.
+    discard c_fflush(f)
 
 proc getFileHandle*(f: File): FileHandle =
   ## Returns the file handle of the file `f`. This is only useful for
@@ -383,11 +401,11 @@ when defined(nimdoc) or (defined(posix) and not defined(nimscript)) or defined(w
     elif defined(freertos) or defined(zephyr):
       result = true
     elif defined(posix):
-      var flags = c_fcntl(f, F_GETFD)
+      var flags = fcntl(f, F_GETFD)
       if flags == -1:
         return false
       flags = if inheritable: flags and not FD_CLOEXEC else: flags or FD_CLOEXEC
-      result = c_fcntl(f, F_SETFD, flags) != -1
+      result = fcntl(f, F_SETFD, flags) != -1
     else:
       result = setHandleInformation(f, HANDLE_FLAG_INHERIT,
                                     inheritable.WinDWORD) != 0
@@ -452,8 +470,16 @@ proc readLine*(f: File, line: var string): bool {.tags: [ReadIOEffect],
           if msgbuf != nil:
             localFree(cast[pointer](msgbuf))
         raiseEIO("error: " & $error & " `" & errorMsg & "`")
-      # input always ends with "\r\n"
-      numberOfCharsRead -= 2
+      # An interrupted read (for example Ctrl+C with a Ctrl+C hook installed)
+      # can succeed while reading zero characters
+      if numberOfCharsRead <= 0:
+        line.setLen(0)
+        return false
+      # strip line ending if present, '\n' then '\r'
+      if buffer[numberOfCharsRead - 1].uint16 == 10'u16:
+        dec numberOfCharsRead
+      if numberOfCharsRead > 0 and buffer[numberOfCharsRead - 1].uint16 == 13'u16:
+        dec numberOfCharsRead
       # handle Ctrl+Z as EOF
       for i in 0..<numberOfCharsRead:
         if buffer[i].uint16 == 26: #Ctrl+Z
@@ -684,37 +710,6 @@ const
     # we always use binary here as for Nim the OS line ending
     # should not be translated.
 
-when defined(posix) and not defined(nimscript):
-  when defined(linux) and defined(amd64):
-    type
-      Mode {.importc: "mode_t", header: "<sys/types.h>".} = cint
-
-      # fillers ensure correct size & offsets
-      Stat {.importc: "struct stat",
-              header: "<sys/stat.h>", final, pure.} = object ## struct stat
-        filler_1: array[24, char]
-        st_mode: Mode ## Mode of file
-        filler_2: array[144 - 24 - 4, char]
-
-    proc modeIsDir(m: Mode): bool =
-      ## Test for a directory.
-      (m and 0o170000) == 0o40000
-
-  else:
-    type
-      Mode {.importc: "mode_t", header: "<sys/types.h>".} = cint
-
-      Stat {.importc: "struct stat",
-               header: "<sys/stat.h>", final, pure.} = object ## struct stat
-        st_mode: Mode ## Mode of file
-
-    proc modeIsDir(m: Mode): bool {.importc: "S_ISDIR", header: "<sys/stat.h>".}
-      ## Test for a directory.
-
-  proc c_fstat(a1: cint, a2: var Stat): cint {.
-    importc: "fstat", header: "<sys/stat.h>".}
-
-
 proc open*(f: var File, filename: string,
           mode: FileMode = fmRead,
           bufSize: int = -1): bool {.tags: [], raises: [], gcsafe.} =
@@ -732,7 +727,7 @@ proc open*(f: var File, filename: string,
       # POSIX. We do not want to handle directories as regular files that can
       # be opened.
       var res {.noinit.}: Stat
-      if c_fstat(getFileHandle(f2), res) >= 0'i32 and modeIsDir(res.st_mode):
+      if fstat(getFileHandle(f2), res) >= 0'i32 and S_ISDIR(res.st_mode):
         closeIgnoreError(f2)
         return false
     when not defined(nimInheritHandles) and declared(setInheritable) and
@@ -831,8 +826,9 @@ when defined(windows) and not defined(nimscript) and not defined(js):
   proc c_setmode(handle, mode: cint) {.
     importc: when defined(bcc): "setmode" else: "_setmode",
     header: "<io.h>".}
-  var
-    O_BINARY {.importc: "_O_BINARY", header: "<fcntl.h>".}: cint
+
+  # https://github.com/mingw-w64/mingw-w64/blob/8d02d610f707b5f6af74653c6ebb0cdfa4df9212/mingw-w64-headers/crt/fcntl.h#L21
+  const O_BINARY = 0x8000
 
   # we use binary mode on Windows:
   c_setmode(c_fileno(stdin), O_BINARY)

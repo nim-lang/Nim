@@ -8,38 +8,103 @@
 #
 
 import ast, types, msgs, options, idents, lineinfos
-from pathutils import AbsoluteFile
+from pathutils import AbsoluteFile, AbsoluteDir, isEmpty
 
-import std/os
+import std/[os, tables]
+from std/strutils import split
 
 when defined(nimPreviewSlimSystem):
   import std/syncio
+
+proc refuseCompileTimeEffect*(conf: ConfigRef; info: TLineInfo; op: string) =
+  ## The error for a call that `compileTimeEffects` answers with `cteRestrict`.
+  globalError(conf, info, "'" & op & "' refused by --compileTime:restricted")
+
+proc realPath(path: string): string =
+  ## `path` made absolute with every symbolic link resolved, the way the OS
+  ## resolves it. From the first part that does not exist on, the rest is
+  ## appended as written: the OS cannot open such a path anyway.
+  ## Note: on Windows `expandFilename` does not resolve links.
+  let parts = absolutePath(path).split({DirSep, AltSep})
+  result = parts[0] & DirSep # "/" or a drive like "C:\"
+  var exists = true
+  for i in 1..<parts.len:
+    let part = parts[i]
+    if part.len == 0 or part == ".": continue
+    let next = if part == "..": (if result.parentDir.len > 0: result.parentDir else: result)
+               else: result / part
+    if exists and (fileExists(next) or dirExists(next)):
+      result = expandFilename(next)
+    else:
+      exists = false
+      result = next
+
+proc checkCompileTimeRead*(conf: ConfigRef; path: string; info: TLineInfo) =
+  ## Under `--compileTime:restricted`, compile-time code reads only below the
+  ## project directory, the `--path` and nimble package directories and Nim's
+  ## `lib`; after symbolic links are resolved. Project configuration files are
+  ## not read in this mode, so every root was given by the command line or the
+  ## system or user configuration.
+  if compileTimeEffects(conf, skippedByCheck = false) != cteRestrict: return
+  var roots = @[conf.libpath]
+  if not conf.projectPath.isEmpty: roots.add conf.projectPath
+  roots.add conf.searchPaths
+  roots.add conf.lazyPaths
+  roots.add conf.nimblePaths
+  try:
+    let real = realPath(path)
+    for root in roots:
+      if dirExists(root.string) and real.isRelativeTo(realPath(root.string)):
+        return
+  except OSError:
+    globalError(conf, info, "read refused by --compileTime:restricted: '" & path &
+      "' cannot be resolved: " & getCurrentExceptionMsg())
+  globalError(conf, info, "read refused by --compileTime:restricted: '" & path &
+    "' is outside the project, --path, nimble package and Nim lib directories")
 
 proc opSlurp*(file: string, info: TLineInfo, module: PSym; conf: ConfigRef): string =
   try:
     var filename = parentDir(toFullPath(conf, info)) / file
     if not fileExists(filename):
       filename = findFile(conf, file).string
+    if filename.len > 0: # else readFile fails with "cannot open file" below
+      checkCompileTimeRead(conf, filename, info)
     result = readFile(filename)
     # we produce a fake include statement for every slurped filename, so that
     # the module dependencies are accurate:
     discard conf.fileInfoIdx(AbsoluteFile filename)
+    if module != nil:
+      # `nim ic` must rebuild the module when the slurped file changes (#26614).
+      let deps = addr conf.slurpedFiles.mgetOrPut(module.position.int32, @[])
+      if filename notin deps[]: deps[].add filename
     appendToModule(module, newTreeI(nkIncludeStmt, info, newStrNode(nkStrLit, filename)))
   except IOError:
     localError(conf, info, "cannot open file: " & file)
     result = ""
 
+proc atomicTypeX(s: PSym; t: PType; info: TLineInfo): PNode
+
 proc atomicTypeX(cache: IdentCache; name: string; m: TMagic; t: PType; info: TLineInfo;
                  idgen: IdGenerator): PNode =
+  if m != mNone and t.sym != nil and t.sym.magic == m:
+    # use the builtin's symbol so that `int.getType == int.getType` (#5109)
+    return atomicTypeX(t.sym, t, info)
   let sym = newSym(skType, getIdent(cache, name), idgen, t.owner, info)
   sym.magic = m
   sym.typ = t
   result = newSymNode(sym)
   result.typ = t
 
-proc atomicTypeX(s: PSym; info: TLineInfo): PNode =
+proc atomicTypeX(s: PSym; t: PType; info: TLineInfo): PNode =
   result = newSymNode(s)
   result.info = info
+  # `s.typ` can differ from `t`: the object type of a generic `ref object`
+  # instance shares the symbol of the generic body (bug #26374). Keep `t`
+  # so that `getTypeImpl` etc. on the result see the instantiated type.
+  # But a `tyForward` is a stale placeholder (e.g. the name node of a
+  # `T = typeof(...)` type section entry); `s.typ` is the resolved type.
+  if t.kind != tyForward:
+    result.typ = t
 
 proc mapTypeToAstX(cache: IdentCache; t: PType; info: TLineInfo; idgen: IdGenerator;
                    inst=false; allowRecursionX=false; skipAlias = false): PNode
@@ -60,7 +125,7 @@ proc mapTypeToBracketX(cache: IdentCache; name: string; m: TMagic; t: PType; inf
 proc objectNode(cache: IdentCache; n: PNode; idgen: IdGenerator): PNode =
   if n.kind == nkSym:
     result = newNodeI(nkIdentDefs, n.info)
-    result.add n  # name
+    result.add copyNode(n)  # name
     result.add mapTypeToAstX(cache, n.sym.typ, n.info, idgen, true, false)  # type
     if n.sym.ast != nil:
       result.add copyTree(n.sym.ast)
@@ -76,7 +141,7 @@ proc mapTypeToAstX(cache: IdentCache; t: PType; info: TLineInfo;
                    inst=false; allowRecursionX=false; skipAlias = false): PNode =
   var allowRecursion = allowRecursionX
   template atomicType(name, m): untyped = atomicTypeX(cache, name, m, t, info, idgen)
-  template atomicType(s): untyped = atomicTypeX(s, info)
+  template atomicType(s): untyped = atomicTypeX(s, t, info)
   template mapTypeToAst(t, info): untyped = mapTypeToAstX(cache, t, info, idgen, inst)
   template mapTypeToAstR(t, info): untyped = mapTypeToAstX(cache, t, info, idgen, inst, true)
   template mapTypeToAst(t, i, info): untyped =
@@ -88,7 +153,7 @@ proc mapTypeToAstX(cache: IdentCache; t: PType; info: TLineInfo;
     newNodeIT(kind, if t.n.isNil: info else: t.n.info, t)
   template newIdentDefs(n,t): untyped =
     var id = newNodeX(nkIdentDefs)
-    id.add n  # name
+    id.add copyNode(n)  # name
     id.add mapTypeToAst(t, info)  # type
     if n.sym.ast != nil:
       id.add copyTree(n.sym.ast)
@@ -159,6 +224,8 @@ proc mapTypeToAstX(cache: IdentCache; t: PType; info: TLineInfo;
       result = mapTypeToAstR(t.typeBodyImpl, info)
     else:
       result = mapTypeToAst(t.typeBodyImpl, info)
+      # keep original type info for getType calls on the output node (bug #26574):
+      result.typ = t
   of tyAlias:
     result = mapTypeToAstX(cache, t.skipModifier, info, idgen, inst, allowRecursion, skipAlias = skipAlias)
   of tyOrdinal:
@@ -298,7 +365,14 @@ proc mapTypeToAstX(cache: IdentCache; t: PType; info: TLineInfo;
   of tyVarargs: result = mapTypeToBracket("varargs", mVarargs, t, info)
   of tyError: result = atomicType("error", mNone)
   of tyBuiltInTypeClass:
-    result = mapTypeToBracket("builtinTypeClass", mNone, t, info)
+    # the child made by `newConstraint` only stands for its kind: it has no
+    # children and no node (see `typeRel`), so map it by its name instead of
+    # as a declared type of that kind
+    result = newNodeX(nkBracketExpr)
+    result.add atomicType("builtinTypeClass", mNone)
+    # preferDesc: the kind's name, also when the type class has an alias name
+    result.add mapTypeToBracketX(cache, typeToString(t, preferDesc), mNone,
+                                 t.elementType, info, idgen, inst)
   of tyUserTypeClass, tyUserTypeClassInst:
     if t.isResolvedUserTypeClass:
       result = mapTypeToAst(t.last, info)

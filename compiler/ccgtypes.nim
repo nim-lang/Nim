@@ -59,10 +59,14 @@ proc mangleProc(m: BModule; s: PSym; makeUnique: bool): string =
   result = "_Z"  # Common prefix in Itanium ABI
   var params = ""
   var staticLists = ""
-  if s.typ.len > 1: #we dont care about the return param
-    for i in 1..<s.typ.len:
-      if s.typ[i].isNil: continue
-      params.add encodeType(m, s.typ[i], staticLists)
+  if s.typ.paramsLen > 0: # we dont care about the return param
+    for i, pt in paramTypes(s.typ):
+      if pt.isNil: continue
+      # under IC the lifted env param can leak into `s.typ`, but only in the
+      # processes that already lifted `s`; keep it out of the name
+      if s.typ.n != nil and i < s.typ.n.len and s.typ.n[i].kind == nkSym and
+          isClosureEnvParam(s.typ, s.typ.n[i].sym): continue
+      params.add encodeType(m, pt, staticLists)
 
   result.add encodeSym(m, s, makeUnique, staticLists)
   result.add params
@@ -125,7 +129,14 @@ proc fillBackendName(m: BModule; s: PSym) =
         result.add mangleProcNameExt(m.g.graph, s)
     if m.hcrOn:
       result.add '_'
-      result.add(idOrSig(s, m.module.name.s.mangle, m.sigConflicts, m.config))
+      if m.config.cmd == cmdNifC:
+        # The per-module backend's names are unique in the whole program
+        # already, and every `cg` process names the routines it meets in its
+        # own order: counting signature collisions would give the owner and a
+        # caller of the same routine different names.
+        result.add(idOrSig(s, m.module.name.s.mangle, m.config))
+      else:
+        result.add(idOrSig(s, m.module.name.s.mangle, m.sigConflicts, m.config))
     backendEnsureMutable s
     if m.config.cmd == cmdNifC:
       # mark the name so the cnif artifact writer can turn every occurrence
@@ -133,6 +144,16 @@ proc fillBackendName(m: BModule; s: PSym) =
       s.locImpl.snippet = markCName(result)
     else:
       s.locImpl.snippet = result
+  elif m.config.cmd == cmdNifC and not m.hcrOn and s.kind in routineKinds and
+      sfImportc notin s.flags and
+      (sfExportc notin s.flags or sfCompilerProc in s.flags) and
+      not hasCnifMarks(s.loc.snippet):
+    # A C name from an `extern:` pragma (most of the stdlib's `rtl` procs) or
+    # of a compilerproc is set at sem time. Mark it too: otherwise the merge
+    # stage's liveness walk cannot see its uses and has to keep every such
+    # proc, used or not.
+    backendEnsureMutable s
+    s.locImpl.snippet = markCName(s.loc.snippet)
 
 proc fillParamName(m: BModule; s: PSym) =
   if s.loc.snippet == "":
@@ -311,8 +332,8 @@ proc isInvalidReturnType(conf: ConfigRef; typ: PType, isProc = true): bool =
   var rettype = typ
   var isAllowedCall = true
   if isProc:
-    rettype = rettype[0]
-    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNimCall}
+    rettype = rettype.returnType
+    isAllowedCall = typ.callConv in {ccClosure, ccInline, ccNoInline, ccNimCall}
   if rettype == nil or (isAllowedCall and
                     getSize(conf, rettype) > conf.target.floatSize*3):
     result = true
@@ -461,6 +482,10 @@ proc getTypeForward(m: BModule; typ: PType; sig: SigHash): Rope =
     if not isImportedType(concrete):
       addForwardStructFormat(m, structOrUnion(typ), result)
     else:
+      # an imported type cannot be forward declared: its header declares it,
+      # exactly as for the full description in `getTypeDescAux`
+      if concrete.sym != nil: useHeader(m, concrete.sym)
+      if typ != concrete and typ.sym != nil: useHeader(m, typ.sym)
       pushType(m, concrete)
     doAssert m.forwTypeCache[sig] == result
   else: internalError(m.config, "getTypeForward(" & $typ.kind & ')')
@@ -480,7 +505,7 @@ proc getTypeDescWeak(m: BModule; t: PType; check: var IntSet; kind: TypeDescKind
   of tySequence:
     let sig = hashType(t, m.config)
     if optSeqDestructors in m.config.globalOptions:
-      if skipTypes(etB[0], typedescInst).kind == tyEmpty:
+      if skipTypes(etB.elementType, typedescInst).kind == tyEmpty:
         internalError(m.config, "cannot map the empty seq type to a C type")
 
       result = cacheGetType(m.forwTypeCache, sig)
@@ -524,7 +549,7 @@ proc seqV2ContentType(m: BModule; t: PType; check: var IntSet) =
   if result == "":
     discard getTypeDescAux(m, t, check, dkVar)
   else:
-    let dataTyp = getTypeDescAux(m, t.skipTypes(abstractInst)[0], check, dkVar)
+    let dataTyp = getTypeDescAux(m, t.skipTypes(abstractInst).elementType, check, dkVar)
     m.s[cfsTypes].addSimpleStruct(m, name = result & "_Content", baseType = ""):
       m.s[cfsTypes].addField(name = "cap", typ = NimInt)
       m.s[cfsTypes].addField(name = "data",
@@ -598,10 +623,10 @@ proc genMemberProcParams(m: BModule; prc: PSym, superCall, rettype, name, params
       rettype = runtimeFormat(rettype.replace("'0", "$1"), [getTypeDescAux(m, t.returnType, check, dkResult)])
   var types, names, args: seq[string] = @[]
   if not isCtor:
-    var this = t.n[1].sym
+    var this = t.n.secondSon.sym
     backendEnsureMutable this
     fillParamName(m, this)
-    fillLoc(this.locImpl, locParam, t.n[1],
+    fillLoc(this.locImpl, locParam, t.n.secondSon,
             this.paramStorageLoc)
     if this.typ.kind == tyPtr:
       this.locImpl.snippet = "this"
@@ -611,9 +636,9 @@ proc genMemberProcParams(m: BModule; prc: PSym, superCall, rettype, name, params
     types.add getTypeDescWeak(m, this.typ, check, dkParam)
 
   let firstParam = if isCtor: 1 else: 2
-  for i in firstParam..<t.n.len:
-    if t.n[i].kind != nkSym: internalError(m.config, t.n.info, "genMemberProcParams")
-    var param = t.n[i].sym
+  for it in sonsFrom(t.n, firstParam):
+    if it.kind != nkSym: internalError(m.config, t.n.info, "genMemberProcParams")
+    var param = it.sym
     var descKind = dkParam
     if optByRef in param.options:
       if param.typ.kind == tyGenericInst:
@@ -623,7 +648,7 @@ proc genMemberProcParams(m: BModule; prc: PSym, superCall, rettype, name, params
     var typ, name: string
     backendEnsureMutable param
     fillParamName(m, param)
-    fillLoc(param.locImpl, locParam, t.n[i],
+    fillLoc(param.locImpl, locParam, it,
             param.paramStorageLoc)
     if ccgIntroducedPtr(m.config, param, t.returnType) and descKind == dkParam:
       typ = getTypeDescWeak(m, param.typ, check, descKind) & "*"
@@ -668,9 +693,9 @@ proc genProcParams(m: BModule; t: PType, rettype: var Rope, params: var Builder,
     rettype = getTypeDescWeak(m, t.returnType, check, dkResult)
   var paramBuilder: ProcParamBuilder
   params.addProcParams(paramBuilder):
-    for i in 1..<t.n.len:
-      if t.n[i].kind != nkSym: internalError(m.config, t.n.info, "genProcParams")
-      var param = t.n[i].sym
+    for child in sonsFrom(t.n, 1):
+      if child.kind != nkSym: internalError(m.config, t.n.info, "genProcParams")
+      var param = child.sym
       # The hidden closure environment param (`:envP`) is not a real C parameter:
       # the environment is passed via the trailing `ClE_0` (added below) and
       # `closureSetup` materialises `:envP` as a local cast of it. In a from-source
@@ -682,7 +707,7 @@ proc genProcParams(m: BModule; t: PType, rettype: var Rope, params: var Builder,
       # pointer-type mismatch). We still must fill its name/loc (later passes such
       # as `assignParam` and `closureSetup` reference it), but it is omitted from
       # the C signature to match the from-source ABI.
-      let isClosureEnv = t.callConv == ccClosure and param.name.s == ":envP"
+      let isClosureEnv = isClosureEnvParam(t, param)
       var descKind = dkParam
       if m.config.backend == backendCpp and optByRef in param.options:
         if param.typ.kind == tyGenericInst:
@@ -692,7 +717,7 @@ proc genProcParams(m: BModule; t: PType, rettype: var Rope, params: var Builder,
       if isCompileTimeOnly(param.typ): continue
       backendEnsureMutable param
       fillParamName(m, param)
-      fillLoc(param.locImpl, locParam, t.n[i],
+      fillLoc(param.locImpl, locParam, child,
               param.paramStorageLoc)
       if isClosureEnv: continue  # name/loc filled, but not part of the C signature
       var typ: Rope
@@ -715,7 +740,7 @@ proc genProcParams(m: BModule; t: PType, rettype: var Rope, params: var Builder,
         # need to pass hidden parameter:
         params.addParam(paramBuilder, name = param.locImpl.snippet & "Len_" & $j, typ = NimInt)
         inc(j)
-        arr = arr[0].skipTypes({tySink})
+        arr = arr.elementType.skipTypes({tySink})
     if t.returnType != nil and isInvalidReturnType(m.config, t):
       var arr = t.returnType
       var typ: Snippet
@@ -738,12 +763,15 @@ proc mangleRecFieldName(m: BModule; field: PSym): Rope =
     result = field.loc.snippet
   else:
     result = rope(mangleField(m, field.name))
+    if sfCapturedLocal in field.flags:
+      # captured locals may share a name, see `lowerings.addField`
+      result.add "_" & $field.position
   if result == "": internalError(m.config, field.info, "mangleRecFieldName")
 
 proc hasCppCtor(m: BModule; typ: PType): bool =
   result = false
-  if m.compileToCpp and typ != nil and typ.itemId in m.g.graph.memberProcsPerType:
-    for prc in m.g.graph.memberProcsPerType[typ.itemId]:
+  if m.compileToCpp and typ != nil and typ.bindingId in m.g.graph.memberProcsPerType:
+    for prc in m.g.graph.memberProcsPerType[typ.bindingId]:
       if sfConstructor in prc.flags:
         return true
 
@@ -752,8 +780,8 @@ proc genCppParamsForCtor(p: BProc; call: PNode; didGenTemp: var bool): string
 proc genCppInitializer(m: BModule, prc: BProc; typ: PType; didGenTemp: var bool): string =
   #To avoid creating a BProc per test when called inside a struct nil BProc is allowed
   result = "{}"
-  if typ.itemId in m.g.graph.initializersPerType:
-    let call = m.g.graph.initializersPerType[typ.itemId]
+  if typ.bindingId in m.g.graph.initializersPerType:
+    let call = m.g.graph.initializersPerType[typ.bindingId]
     if call != nil:
       var p = prc
       if p == nil:
@@ -767,20 +795,20 @@ proc genRecordFieldsAux(m: BModule; n: PNode,
                         check: var IntSet; result: var Builder; unionPrefix = "") =
   case n.kind
   of nkRecList:
-    for i in 0..<n.len:
-      genRecordFieldsAux(m, n[i], rectype, check, result, unionPrefix)
+    for ni in sons(n):
+      genRecordFieldsAux(m, ni, rectype, check, result, unionPrefix)
   of nkRecCase:
-    if n[0].kind != nkSym: internalError(m.config, n.info, "genRecordFieldsAux")
-    genRecordFieldsAux(m, n[0], rectype, check, result, unionPrefix)
+    if n.firstSon.kind != nkSym: internalError(m.config, n.info, "genRecordFieldsAux")
+    genRecordFieldsAux(m, n.firstSon, rectype, check, result, unionPrefix)
     # prefix mangled name with "_U" to avoid clashes with other field names,
     # since identifiers are not allowed to start with '_'
     var unionBody = newBuilder("")
-    for i in 1..<n.len:
-      case n[i].kind
+    for i, it in isons(n, 1):
+      case it.kind
       of nkOfBranch, nkElse:
-        let k = lastSon(n[i])
+        let k = lastSon(it)
         if k.kind != nkSym:
-          let structName = "_" & mangleRecFieldName(m, n[0].sym) & "_" & $i
+          let structName = "_" & mangleRecFieldName(m, n.firstSon.sym) & "_" & $i
           var a = newBuilder("")
           genRecordFieldsAux(m, k, rectype, check, a, unionPrefix & $structName & ".")
           if a.buf.len != 0:
@@ -833,8 +861,8 @@ proc genMemberProcHeader(m: BModule; prc: PSym; result: var Builder; asPtr: bool
 
 proc addRecordFields(result: var Builder; m: BModule; typ: PType, check: var IntSet) =
   genRecordFieldsAux(m, typ.n, typ, check, result)
-  if typ.itemId in m.g.graph.memberProcsPerType:
-    let procs = m.g.graph.memberProcsPerType[typ.itemId]
+  if typ.bindingId in m.g.graph.memberProcsPerType:
+    let procs = m.g.graph.memberProcsPerType[typ.bindingId]
     var isDefaultCtorGen, isCtorGen: bool = false
     for prc in procs:
       if sfConstructor in prc.flags:
@@ -859,7 +887,7 @@ proc fillObjectFields*(m: BModule; typ: PType) =
   if typ.baseClass != nil:
     fillObjectFields(m, typ.baseClass.skipTypes(skipPtrs))
 
-proc mangleDynLibProc(sym: PSym): Rope
+proc mangleDynLibProc(m: BModule; sym: PSym): Rope
 
 proc getRecordDesc(m: BModule; typ: PType, name: Rope,
                    check: var IntSet): Rope =
@@ -915,7 +943,7 @@ proc resolveStarsInCppType(typ: PType, idx, stars: int): PType =
   result = typ[idx]
   for i in 1..stars:
     if result != nil and result.kidsLen > 0:
-      result = if result.kind == tyGenericInst: result[FirstGenericParamAt]
+      result = if result.kind == tyGenericInst: result.firstGenericParam
                else: result.elemType
 
 proc getOpenArrayDesc(m: BModule; t: PType, check: var IntSet; kind: TypeDescKind): Rope =
@@ -1075,9 +1103,9 @@ proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDes
           let owner = hashOwner(t.sym)
           if not gDebugInfo.hasEnum(t.sym.name.s, t.sym.info.line, owner):
             var vals: seq[(string, int)] = @[]
-            for i in 0..<t.n.len:
-              assert(t.n[i].kind == nkSym)
-              let field = t.n[i].sym
+            for son in sons(t.n):
+              assert(son.kind == nkSym)
+              let field = son.sym
               vals.add((field.name.s, field.position.int))
             gDebugInfo.registerEnum(EnumDesc(size: size, owner: owner, id: t.sym.id,
               name: t.sym.name.s, values: vals))
@@ -1233,7 +1261,12 @@ proc finishTypeDescriptions(m: BModule) =
   m.typeStack.setLen 0
 
 proc isReloadable(m: BModule; prc: PSym): bool =
-  return m.hcrOn and sfNonReloadable notin prc.flags
+  # an imported C function is called by its name: no module registers it with
+  # the runtime, unless it is loaded from a dynlib. A magic is imported under
+  # the name of a compilerproc instead (see mNewString in genMagicExpr)
+  return m.hcrOn and sfNonReloadable notin prc.flags and
+    (sfImportc notin prc.flags or lfDynamicLib in prc.loc.flags or
+      prc.magic != mNone)
 
 proc isNonReloadable(m: BModule; prc: PSym): bool =
   return m.hcrOn and sfNonReloadable in prc.flags
@@ -1267,7 +1300,7 @@ proc genMemberProcHeader(m: BModule; prc: PSym; result: var Builder; asPtr: bool
   var check = initIntSet()
   fillBackendName(m, prc)
   backendEnsureMutable prc
-  fillLoc(prc.locImpl, locProc, prc.ast[namePos], OnUnknown)
+  fillLoc(prc.locImpl, locProc, son(prc.ast, namePos), OnUnknown)
   var memberOp = "#." #only virtual
   var typ: PType
   if isCtor:
@@ -1289,6 +1322,14 @@ proc genMemberProcHeader(m: BModule; prc: PSym; result: var Builder; asPtr: bool
     name = typDesc
   if isFnConst:
     fnConst = " const"
+  if not isCtor:
+    # The call-site form (`x->salute(@)`), not the mangled Nim name. Set it on
+    # BOTH paths: whole-program cgen always emitted the out-of-class definition
+    # (the `else` branch) before any caller, but the per-module backend emits a
+    # foreign member proc's body in ITS OWN module, so the caller's TU only ever
+    # reaches the in-class declaration below — and called the member by the
+    # mangled name (`loo->salute_u0__vireouyks1()`, "struct Loo has no member").
+    prc.locImpl.snippet = "$1$2(@)" % [memberOp, name]
   if isFwdDecl:
     if isStatic:
       result.add "static "
@@ -1298,9 +1339,7 @@ proc genMemberProcHeader(m: BModule; prc: PSym; result: var Builder; asPtr: bool
         override = " override"
     superCall = ""
   else:
-    if not isCtor:
-      prc.locImpl.snippet = "$1$2(@)" % [memberOp, name]
-    elif superCall != "":
+    if isCtor and superCall != "":
       superCall = " : " & superCall
 
     name = "$1::$2" % [typDesc, name]
@@ -1315,7 +1354,7 @@ proc genProcHeader(m: BModule; prc: PSym; result: var Builder; visibility: var D
   var check = initIntSet()
   fillBackendName(m, prc)
   backendEnsureMutable prc
-  fillLoc(prc.locImpl, locProc, prc.ast[namePos], OnUnknown)
+  fillLoc(prc.locImpl, locProc, son(prc.ast, namePos), OnUnknown)
   var rettype: Snippet = ""
   var desc = newBuilder("")
   genProcParams(m, prc.typ, rettype, desc, check, true, false)
@@ -1349,6 +1388,9 @@ proc genProcHeader(m: BModule; prc: PSym; result: var Builder; visibility: var D
   else:
     let asPtrStr = if asPtr: (rope("(*") & name & ")") else: name
     result.add runtimeFormat(prc.cgDeclFrmt, [rettype, asPtrStr, params])
+    if asPtr:
+      # a variable, as `addProcVar` above
+      result.addLineEnd(";")
 
 
 # ------------------ type info generation -------------------------------------
@@ -1360,6 +1402,33 @@ proc getNimNode(m: BModule): Rope =
 
 proc tiNameForHcr(m: BModule; name: Rope): Rope =
   return if m.hcrOn: cDeref(name) else: name
+
+proc declareTypeInfoForHcr(m: BModule; name: Rope; typ: string; trailingPointers = 0) =
+  ## With hot code reloading a type info lives in the HCR runtime, so that it
+  ## survives its module being reloaded: the module holds a pointer to it and
+  ## registers it in `HcrCreateTypeInfos`, which runs for every module before
+  ## any `DatInit`. Other modules get the same pointer with `hcrGetGlobal`
+  ## (see `declareNimType`). `trailingPointers` reserves room for the entries
+  ## of a trailing `UncheckedArray[pointer]`, the vtable of a `TNimTypeV2`.
+  m.s[cfsStrData].addVar(kind = Global, name = name, typ = ptrType(typ))
+  var registerHcr: CallBuilder
+  m.hcrCreateTypeInfosProc.addStmt():
+    m.hcrCreateTypeInfosProc.addCall(registerHcr, callee = "hcrRegisterGlobal"):
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.add(getModuleDllPath(m, m.module))
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.add(makeCString(name))
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.addSizeof(typ)
+        if trailingPointers > 0:
+          m.hcrCreateTypeInfosProc.add(" + " & $trailingPointers & " * " & cSizeof(CPointer))
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.add(makeCString(""))
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.add(CNil)
+      m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+        m.hcrCreateTypeInfosProc.addCast(typ = ptrType(CPointer)):
+          m.hcrCreateTypeInfosProc.add(cAddr(name))
 
 proc genTypeInfoAuxBase(m: BModule; typ, origType: PType;
                         name, base: Rope; info: TLineInfo) =
@@ -1402,34 +1471,20 @@ proc genTypeInfoAuxBase(m: BModule; typ, origType: PType;
     m.s[cfsTypeInit3].addAssignment("nimTypeRoot", cAddr(nameHcr))
 
   if m.hcrOn:
-    m.s[cfsStrData].addVar(kind = Global, name = name, typ = ptrType("TNimType"))
-    m.hcrCreateTypeInfosProc.add('\t')
-    var registerHcr: CallBuilder
-    m.hcrCreateTypeInfosProc.addStmt():
-      m.hcrCreateTypeInfosProc.addCall(registerHcr, callee = "hcrRegisterGlobal"):
-        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
-          m.hcrCreateTypeInfosProc.add(getModuleDllPath(m, m.module))
-        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
-          m.hcrCreateTypeInfosProc.add(makeCString(name))
-        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
-          m.hcrCreateTypeInfosProc.addSizeof("TNimType")
-        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
-          m.hcrCreateTypeInfosProc.add(CNil)
-        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
-          m.hcrCreateTypeInfosProc.addCast(typ = ptrType(CPointer)):
-            m.hcrCreateTypeInfosProc.add(cAddr(name))
+    declareTypeInfoForHcr(m, name, "TNimType")
   else:
     if m.config.cmd == cmdNifC:
       # Emit-everywhere (see genTypeInfoV1's perModuleCg gate): every demanding
       # `cg` process emits this type info's tentative definition. Declare it
       # `extern` first (the data analogue of a proc prototype) so a TU whose copy
       # the merge stage drops still has a valid declaration; wrap the definition
-      # as a droppable `'d'` unit the merge stage assigns to a single owner so
+      # as a droppable `'u'` unit the merge stage assigns to a single owner so
       # exactly one external-linkage tentative definition survives (preserving
-      # the RTTI pointer identity refc relies on).
+      # the RTTI pointer identity refc relies on). Unlike `'d'` it is no root:
+      # its uses are marked (`rttiRef`), so it lives only if something does.
       m.s[cfsStrData].addDeclWithVisibility(Extern):
         m.s[cfsStrData].addVar(kind = Local, name = name, typ = "TNimType")
-      m.s[cfsStrData].add(cnifDefDirective(name, "d", icNifName(m, origType)))
+      m.s[cfsStrData].add(cnifDefDirective(name, "u", icNifName(m, origType)))
       m.s[cfsStrData].addDeclWithVisibility(Private):
         m.s[cfsStrData].addVar(kind = Local, name = name, typ = "TNimType")
       m.s[cfsStrData].add(cnifEndDefs())
@@ -1456,12 +1511,10 @@ proc discriminatorTableName(m: BModule; objtype: PType, d: PSym): Rope =
   # bugfix: we need to search the type that contains the discriminator:
   var objtype = objtype.skipTypes(abstractPtrs)
   while lookupInRecord(objtype.n, d.name) == nil:
-    objtype = objtype[0].skipTypes(abstractPtrs)
+    objtype = objtype.baseClass.skipTypes(abstractPtrs)
   if objtype.sym == nil:
     internalError(m.config, d.info, "anonymous obj with discriminator")
   result = "NimDT_$1_$2" % [rope($hashType(objtype, m.config)), rope(d.name.s.mangle)]
-
-proc rope(arg: Int128): Rope = rope($arg)
 
 proc discriminatorTableDecl(m: BModule; objtype: PType, d: PSym, result: var Builder) =
   cgsym(m, "TNimNode")
@@ -1484,6 +1537,8 @@ proc genTNimNodeArray(m: BModule; name: Rope, size: int) =
         m.hcrCreateTypeInfosProc.addArgument(registerHcr):
           m.hcrCreateTypeInfosProc.addOp(Mul, NimInt, cSizeof(ptrType("TNimNode")), cIntValue(size))
         m.hcrCreateTypeInfosProc.addArgument(registerHcr):
+          m.hcrCreateTypeInfosProc.add(makeCString(""))
+        m.hcrCreateTypeInfosProc.addArgument(registerHcr):
           m.hcrCreateTypeInfosProc.add(CNil)
         m.hcrCreateTypeInfosProc.addArgument(registerHcr):
           m.hcrCreateTypeInfosProc.addCast(typ = ptrType(CPointer)):
@@ -1497,14 +1552,14 @@ proc genObjectFields(m: BModule; typ, origType: PType, n: PNode, expr: Rope;
   case n.kind
   of nkRecList:
     if n.len == 1:
-      genObjectFields(m, typ, origType, n[0], expr, info)
+      genObjectFields(m, typ, origType, n.firstSon, expr, info)
     elif n.len > 0:
       var tmp = getTempName(m) & "_" & $n.len
       genTNimNodeArray(m, tmp, n.len)
-      for i in 0..<n.len:
+      for i, ni in isons(n):
         var tmp2 = getNimNode(m)
         m.s[cfsTypeInit3].addSubscriptAssignment(tmp, cIntValue(i), cAddr(tmp2))
-        genObjectFields(m, typ, origType, n[i], tmp2, info)
+        genObjectFields(m, typ, origType, ni, tmp2, info)
       m.s[cfsTypeInit3].addFieldAssignment(expr, "len", n.len)
       m.s[cfsTypeInit3].addFieldAssignment(expr, "kind", 2)
       m.s[cfsTypeInit3].addFieldAssignment(expr, "sons",
@@ -1513,8 +1568,8 @@ proc genObjectFields(m: BModule; typ, origType: PType, n: PNode, expr: Rope;
       m.s[cfsTypeInit3].addFieldAssignment(expr, "len", n.len)
       m.s[cfsTypeInit3].addFieldAssignment(expr, "kind", 2)
   of nkRecCase:
-    assert(n[0].kind == nkSym)
-    var field = n[0].sym
+    assert(n.firstSon.kind == nkSym)
+    var field = n.firstSon.sym
     var tmp = discriminatorTableName(m, typ, field)
     var L = lengthOrd(m.config, field.typ)
     assert L > 0
@@ -1548,23 +1603,22 @@ proc genObjectFields(m: BModule; typ, origType: PType, n: PNode, expr: Rope;
     else:
       m.s[cfsData].addArrayVar(kind = Local, name = tmp,
         elementType = ptrType("TNimNode"), len = toInt(L)+1)
-    for i in 1..<n.len:
-      var b = n[i]           # branch
+    for b in sonsFrom(n, 1):
       var tmp2 = getNimNode(m)
       genObjectFields(m, typ, origType, lastSon(b), tmp2, info)
       case b.kind
       of nkOfBranch:
         if b.len < 2:
           internalError(m.config, b.info, "genObjectFields; nkOfBranch broken")
-        for j in 0..<b.len - 1:
-          if b[j].kind == nkRange:
-            var x = toInt(getOrdValue(b[j][0]))
-            var y = toInt(getOrdValue(b[j][1]))
+        for label in sonsButLast(b):
+          if label.kind == nkRange:
+            var x = toInt(getOrdValue(label.firstSon))
+            var y = toInt(getOrdValue(label.secondSon))
             while x <= y:
               m.s[cfsTypeInit3].addSubscriptAssignment(tmp, cIntValue(x), cAddr(tmp2))
               inc(x)
           else:
-            m.s[cfsTypeInit3].addSubscriptAssignment(tmp, cIntValue(getOrdValue(b[j])), cAddr(tmp2))
+            m.s[cfsTypeInit3].addSubscriptAssignment(tmp, cIntValue(getOrdValue(label)), cAddr(tmp2))
       of nkElse:
         m.s[cfsTypeInit3].addSubscriptAssignment(tmp, cIntValue(L), cAddr(tmp2))
       else: internalError(m.config, n.info, "genObjectFields(nkRecCase)")
@@ -1649,9 +1703,9 @@ proc genEnumInfo(m: BModule; typ: PType, name: Rope; info: TLineInfo) =
   var firstNimNode = m.typeNodes
   var hasHoles = false
   enumNames.addStructInitializer(enumNamesInit, kind = siArray):
-    for i in 0..<typ.n.len:
-      assert(typ.n[i].kind == nkSym)
-      var field = typ.n[i].sym
+    for i, son in isons(typ.n):
+      assert(son.kind == nkSym)
+      var field = son.sym
       var elemNode = getNimNode(m)
       enumNames.addField(enumNamesInit, name = ""):
         if field.ast == nil:
@@ -1727,11 +1781,18 @@ proc genDeepCopyProc(m: BModule; s: PSym; result: Rope) =
   m.s[cfsTypeInit3].addFieldAssignmentWithValue(result, "deepcopy"):
     m.s[cfsTypeInit3].add(cCast(pt, s.loc.snippet))
 
+proc rttiRef(m: BModule; name: Snippet): Snippet =
+  ## A reference to the type info `name`. In the per-module backend it is
+  ## cnif-marked: the type info is a DCE'd unit, live only when used.
+  if m.config.cmd == cmdNifC and not m.hcrOn:
+    markCName(name)
+  else:
+    name
+
 proc declareNimType(m: BModule; name: string; str: Rope, module: int) =
   let nr = rope(name)
   if m.hcrOn:
     m.s[cfsStrData].addVar(kind = Global, name = str, typ = ptrType(nr))
-    m.s[cfsTypeInit1].add('\t')
     m.s[cfsTypeInit1].addAssignmentWithValue(str):
       m.s[cfsTypeInit1].addCast(typ = ptrType(nr)):
         var hcrGlobal: CallBuilder
@@ -1741,13 +1802,11 @@ proc declareNimType(m: BModule; name: string; str: Rope, module: int) =
           m.s[cfsTypeInit1].addArgument(hcrGlobal):
             m.s[cfsTypeInit1].add("\"" & str & "\"")
   else:
-    # cnif-mark the name: this extern declaration is the reference the
-    # def-retention check consults when the defining TU regenerates and
-    # the typeinfo cannot be re-demanded (type vanished) — the referencing
-    # TU must lose its reuse then instead of producing a link error
-    let declName = if m.config.cmd == cmdNifC: markCName(str) else: str
+    # NOT cnif-marked: a name at the artifact's top level is a liveness root.
+    # The uses are marked instead (`rttiRef`), which also makes them the
+    # references the def-retention check consults.
     m.s[cfsStrData].addDeclWithVisibility(Extern):
-      m.s[cfsStrData].addVar(kind = Local, name = declName, typ = nr)
+      m.s[cfsStrData].addVar(kind = Local, name = str, typ = nr)
 
 proc genTypeInfo2Name(m: BModule; t: PType): Rope =
   var it = t
@@ -1771,19 +1830,40 @@ proc genTypeInfo2Name(m: BModule; t: PType): Rope =
 
 proc isTrivialProc(g: ModuleGraph; s: PSym): bool {.inline.} = getBody(g, s).len == 0
 
-proc generateRttiDestructor(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttachedOp;
+proc generateRttiHook(g: ModuleGraph; typ: PType; owner: PSym; kind: TTypeAttachedOp;
               info: TLineInfo; idgen: IdGenerator; theProc: PSym): PSym =
   # the wrapper is roughly like:
   # proc rttiDestroy(x: pointer) =
   #   `=destroy`(cast[ptr T](x)[])
-  let procname = getIdent(g.cache, "rttiDestroy")
+  # and for the =trace hook:
+  # proc rttiTrace(x, env: pointer) =
+  #   `=trace`(cast[ptr T](x)[], env)
+  # and for the =copy hook:
+  # proc rttiCopy(dest, src: pointer) =
+  #   `=copy`(cast[ptr T](dest)[], cast[ptr T](src)[])
+  # The wrapper exists so that the RTTI slot is filled with a proc whose C
+  # signature really is `void (*)(void*)` / `void (*)(void*, void*)`. Calling
+  # the hook itself through such a pointer is UB and -fsanitize=function
+  # rightfully complains about it.
+  let hookName = case kind
+                 of attachedTrace: "rttiTrace"
+                 of attachedAsgn: "rttiCopy"
+                 else: "rttiDestroy"
+  let procname = getIdent(g.cache, hookName)
   result = newSym(skProc, procname, idgen, owner, info)
   let dest = newSym(skParam, getIdent(g.cache, "dest"), idgen, result, info)
 
   dest.typ = getSysType(g, info, tyPointer)
 
-  result.typ = newProcType(info, idgen, owner)
+  result.typ = newProcType(info, idgen, result)
   result.typ.addParam dest
+
+  var env: PSym = nil
+  if kind in {attachedTrace, attachedAsgn}:
+    let paramName = if kind == attachedTrace: "env" else: "src"
+    env = newSym(skParam, getIdent(g.cache, paramName), idgen, result, info)
+    env.typ = getSysType(g, info, tyPointer)
+    result.typ.addParam env
 
   var n = newNodeI(nkProcDef, info, bodyPos+1)
   for i in 0..<n.len: n[i] = newNodeI(nkEmpty, info)
@@ -1791,27 +1871,32 @@ proc generateRttiDestructor(g: ModuleGraph; typ: PType; owner: PSym; kind: TType
   n[paramsPos] = result.typ.n
   let body = newNodeI(nkStmtList, info)
   let castType = makePtrType(typ, idgen)
+  let deref = newDeref(newTreeIT(
+    nkCast, info, castType, newNodeIT(nkType, info, castType),
+    newSymNode(dest)
+  ))
+  var arg: PNode
   if theProc.typ.firstParamType.kind != tyVar:
-    body.add newTreeI(nkCall, info, newSymNode(theProc), newDeref(newTreeIT(
-      nkCast, info, castType, newNodeIT(nkType, info, castType),
-      newSymNode(dest)
-    ))
-    )
+    arg = deref
   else:
-    let addrOf = newNodeIT(nkHiddenAddr, info, theProc.typ.firstParamType)
-    addrOf.add newDeref(newTreeIT(
+    arg = newNodeIT(nkHiddenAddr, info, theProc.typ.firstParamType)
+    arg.add deref
+  let call = newTreeI(nkCall, info, newSymNode(theProc), arg)
+  if kind == attachedAsgn:
+    let srcDeref = newDeref(newTreeIT(
       nkCast, info, castType, newNodeIT(nkType, info, castType),
-      newSymNode(dest)
+      newSymNode(env)
     ))
-    body.add newTreeI(nkCall, info, newSymNode(theProc),
-      addrOf
-    )
+    call.add srcDeref
+  elif env != nil:
+    call.add newSymNode(env)
+  body.add call
   n[bodyPos] = body
   result.ast = n
 
   incl result.flagsImpl, sfFromGeneric
   incl result.flagsImpl, sfGeneratedOp
-  # Under IC the `rttiDestroy` wrapper is generated independently in every cg
+  # Under IC the RTTI wrapper is generated independently in every cg
   # process that emits `typ`'s RTTI (the type-info is emit-everywhere). A plain
   # counter `disamb` renumbers per process, so the RTTI table baked in module A
   # references `rttiDestroy_c<n>` while module B (the =destroy owner) defines a
@@ -1819,8 +1904,9 @@ proc generateRttiDestructor(g: ModuleGraph; typ: PType; owner: PSym; kind: TType
   # (stable across processes) + `HookDisambBit`, exactly like `symPrototype` does
   # for the hook itself: same `typ` ⇒ same C name everywhere, and the bit makes
   # `emitsBodyInThisModule` emit the body in every demander (merge dedups). The
-  # `"rttiDestroy"` op-name keeps its key disjoint from the real `=destroy` hook's.
-  setHookDisamb(g, result, "rttiDestroy", typ)
+  # `"rttiDestroy"`/`"rttiTrace"`/`"rttiCopy"` op-name keeps its key disjoint
+  # from the real `=destroy`/`=trace`/`=copy` hook's.
+  setHookDisamb(g, result, hookName, typ)
 
 proc genHook(m: BModule; t: PType; info: TLineInfo; op: TTypeAttachedOp; result: var Builder) =
   let theProc = getAttachedOp(m.g.graph, t, op)
@@ -1832,8 +1918,8 @@ proc genHook(m: BModule; t: PType; info: TLineInfo; op: TTypeAttachedOp; result:
       localError(m.config, info,
         theProc.name.s & " needs to have the 'nimcall' calling convention")
 
-    if op == attachedDestructor:
-      let wrapper = generateRttiDestructor(m.g.graph, t, theProc.owner, attachedDestructor,
+    if op in {attachedDestructor, attachedTrace}:
+      let wrapper = generateRttiHook(m.g.graph, t, theProc.owner, op,
                 theProc.info, m.idgen, theProc)
       genProc(m, wrapper)
       result.add wrapper.loc.snippet
@@ -1853,12 +1939,26 @@ proc genHook(m: BModule; t: PType; info: TLineInfo; op: TTypeAttachedOp; result:
         internalError(m.config, info, "no attached trace proc found")
     result.add NimNil
 
+proc genCopyProc(m: BModule; s: PSym; t: PType; result: Rope) =
+  let wrapper = generateRttiHook(m.g.graph, t, s.owner, attachedAsgn,
+                                 s.info, m.idgen, s)
+  genProc(m, wrapper)
+  var desc = newBuilder("")
+  var paramBuilder: ProcParamBuilder
+  desc.addProcParams(paramBuilder):
+    desc.addUnnamedParam(paramBuilder, typ = CPointer)
+    desc.addUnnamedParam(paramBuilder, typ = CPointer)
+  let params = extract(desc)
+  let pt = procPtrTypeUnnamedNimCall(rettype = CVoid, params = params)
+  m.s[cfsTypeInit3].addFieldAssignmentWithValue(result, "copyImpl"):
+    m.s[cfsTypeInit3].add(cCast(pt, wrapper.loc.snippet))
+
 proc getObjDepth(t: PType): int16 =
   var x = t
   result = -1
   while x != nil:
     x = skipTypes(x, skipPtrs)
-    x = x[0]
+    x = x.baseClass
     inc(result)
 
 proc genDisplayElem(d: MD5Digest): uint32 =
@@ -1874,7 +1974,7 @@ proc genDisplay(result: var Builder, m: BModule; t: PType, depth: int) =
   while x != nil:
     x = skipTypes(x, skipPtrs)
     seqs[i] = cIntValue(genDisplayElem(MD5Digest(hashType(x, m.config))))
-    x = x[0]
+    x = x.baseClass
     inc i
 
   var arr: StructInitializer
@@ -1892,12 +1992,37 @@ proc genVTable(result: var Builder, seqs: seq[PSym]) =
       result.addField(table, ""):
         result.add(cCast(CPointer, seqs[i].loc.snippet))
 
-proc genTypeInfoV2OldImpl(m: BModule; t, origType: PType, name: Rope; info: TLineInfo) =
+proc genTypeInfoV2OldImpl(m: BModule; t, origType: PType, tiName: Rope; info: TLineInfo) =
+  ## The C++/HCR flavour: C++ has no designated initializers, so the RTTI record
+  ## is a bare variable that the module's `DatInit` fills field by field.
   cgsym(m, "TNimTypeV2")
-  m.s[cfsStrData].addDeclWithVisibility(Private):
-    m.s[cfsStrData].addVar(kind = Local, name = name, typ = "TNimTypeV2")
-  if m.config.cmd == cmdNifC:
-    m.icDataDefs.add (name, icNifName(m, origType))
+  let name = tiNameForHcr(m, tiName)
+  let dispatchMethods = toSeq(getMethodsPerType(m.g.graph, t))
+  if m.hcrOn:
+    # in C the vtable is stored in the type info itself, in C++ it is a pointer
+    declareTypeInfoForHcr(m, tiName, "TNimTypeV2",
+      trailingPointers = if m.compileToCpp: 0 else: dispatchMethods.len)
+  elif m.config.cmd == cmdNifC:
+    # Same emit-everywhere split as `genTypeInfoV2Impl`: every `cg` process that
+    # demands this type declares it `extern`, and the DEFINITION is a droppable
+    # `'d'` unit the merge stage gives a single owner. Without the split the bare
+    # `TNimTypeV2 x;` in each TU is a tentative definition — which C's linker
+    # merges but C++'s does not, so `nim cpp --ic:on` died at link with
+    # "multiple definition of NTIv2__…". The field ASSIGNMENTS stay in every
+    # TU's `DatInit`: they are top-level code, not a definition, and every module
+    # computes the same values.
+    m.s[cfsStrData].addDeclWithVisibility(Extern):
+      m.s[cfsStrData].addVar(kind = Local, name = tiName, typ = "TNimTypeV2")
+    m.s[cfsVars].add(cnifDefDirective(tiName, "d", icNifName(m, origType)))
+    var def = newBuilder("")
+    def.addDeclWithVisibility(Private):
+      def.addVar(kind = Local, name = tiName, typ = "TNimTypeV2")
+    m.s[cfsVars].add extract(def)
+    m.s[cfsVars].add(cnifEndDefs())
+    m.icDataDefs.add (tiName, icNifName(m, origType))
+  else:
+    m.s[cfsStrData].addDeclWithVisibility(Private):
+      m.s[cfsStrData].addVar(kind = Local, name = tiName, typ = "TNimTypeV2")
 
   var flags = 0
   if not canFormAcycle(m.g.graph, t): flags = flags or 1
@@ -1941,22 +2066,42 @@ proc genTypeInfoV2OldImpl(m: BModule; t, origType: PType, name: Rope; info: TLin
       genDisplay(m.s[cfsVars], m, t, objDepth)
     typeEntry.addFieldAssignment(name, "display", objDisplayStore)
 
-  let dispatchMethods = toSeq(getMethodsPerType(m.g.graph, t))
-  if dispatchMethods.len > 0:
+  if dispatchMethods.len > 0 and m.hcrOn:
+    # A method is called through the HCR runtime, and the pointers of the
+    # procs are set only after the type infos are filled in: ask the runtime
+    # for the methods' slots, which it hands out before they are registered.
+    for i in dispatchMethods:
+      genProcPrototype(m, i)
+    var vTable = dotField(name, "vTable")
+    if m.compileToCpp:
+      vTable = getTempName(m)
+      m.s[cfsVars].addArrayVar(kind = Global, name = vTable,
+        elementType = CPointer, len = dispatchMethods.len)
+      typeEntry.addFieldAssignment(name, "vTable", vTable)
+    for i, meth in dispatchMethods:
+      typeEntry.addAssignment(subscript(vTable, $i),
+        cCall("hcrGetProc", getModuleDllPath(m, meth), '"' & meth.loc.snippet & '"'))
+  elif dispatchMethods.len > 0:
+    # the prototypes first: they give the methods the names the table uses
+    for i in dispatchMethods:
+      genProcPrototype(m, i)
     let vTablePointerName = getTempName(m)
     m.s[cfsVars].addArrayVarWithInitializer(kind = Global,
         name = vTablePointerName,
         elementType = CPointer,
         len = dispatchMethods.len):
       genVTable(m.s[cfsVars], dispatchMethods)
-    for i in dispatchMethods:
-      genProcPrototype(m, i)
     typeEntry.addFieldAssignment(name, "vTable", vTablePointerName)
 
   m.s[cfsTypeInit3].add extract(typeEntry)
 
   if t.kind == tyObject and t.baseClass != nil and optEnableDeepCopy in m.config.globalOptions:
-    discard genTypeInfoV1(m, t, info)
+    let v1 = genTypeInfoV1(m, t, info)
+    if m.config.cmd == cmdNifC and not m.hcrOn:
+      # see `genTypeInfoV2Impl`
+      m.s[cfsVars].add(cnifDefDirective(tiName, "d", ""))
+      m.s[cfsVars].add(cnifUsesOf(v1))
+      m.s[cfsVars].add(cnifEndDefs())
 
 proc genTypeInfoV2Impl(m: BModule; t, origType: PType, name: Rope; info: TLineInfo) =
   cgsym(m, "TNimTypeV2")
@@ -2030,14 +2175,24 @@ proc genTypeInfoV2Impl(m: BModule; t, origType: PType, name: Rope; info: TLineIn
           typeEntry.addField(typeInit, name = "flags"):
             typeEntry.addIntValue(flags)
   if m.config.cmd == cmdNifC:
-    m.s[cfsVars].add(cnifDefDirective(name, "d", icNifName(m, origType)))
+    # 'u', not 'd': no root, its uses are marked (`rttiRef`) and it keeps the
+    # hooks it points to alive only while it is live itself. Under HCR its
+    # uses look it up by its string name (`hcrGetGlobal`): a root.
+    m.s[cfsVars].add(cnifDefDirective(name, if m.hcrOn: "d" else: "u",
+      icNifName(m, origType)))
     m.s[cfsVars].add extract(typeEntry)
     m.s[cfsVars].add(cnifEndDefs())
   else:
     m.s[cfsVars].add extract(typeEntry)
 
   if t.kind == tyObject and t.baseClass != nil and optEnableDeepCopy in m.config.globalOptions:
-    discard genTypeInfoV1(m, t, info)
+    let v1 = genTypeInfoV1(m, t, info)
+    if m.config.cmd == cmdNifC:
+      # deepCopy reaches the V1 info through this one's `typeInfoV1` field,
+      # which the V1 info's init sets: depend on it
+      m.s[cfsVars].add(cnifDefDirective(name, if m.hcrOn: "d" else: "u", ""))
+      m.s[cfsVars].add(cnifUsesOf(v1))
+      m.s[cfsVars].add(cnifEndDefs())
 
 proc myModuleOpenForCodegen(m: BModule; idx: FileIndex): bool {.inline.} =
   if moduleOpenForCodegen(m.g.graph, idx):
@@ -2054,15 +2209,19 @@ proc genTypeInfoV2(m: BModule; t: PType; info: TLineInfo): Rope =
     if m.hcrOn:
       wrapPar(x)
     else:
-      cAddr(x)
+      cAddr(rttiRef(m, x))
 
   let sig = hashType(origType, m.config)
   result = m.typeInfoMarkerV2.getOrDefault(sig)
   if result != "":
     return prefixTI(result)
 
+  let perModuleCg = m.config.cmd == cmdNifC and m.config.icBackendStage == "cg"
+  # Independently built HCR modules each keep their RTTI in their own DLL
+  # namespace. A batch is transient and must not affect where they find it.
+  let shareMarker = not (perModuleCg and m.hcrOn)
   let marker = m.g.typeInfoMarkerV2.getOrDefault(sig)
-  if marker.str != "":
+  if shareMarker and marker.str != "":
     cgsym(m, "TNimTypeV2")
     declareNimType(m, "TNimTypeV2", marker.str, marker.owner)
     # also store in local type section:
@@ -2072,13 +2231,12 @@ proc genTypeInfoV2(m: BModule; t: PType; info: TLineInfo): Rope =
   result = "NTIv2$1_" % [rope($sig)]
   m.typeInfoMarkerV2[sig] = result
 
-  let owner = t.skipTypes(typedescPtrs).itemId.module
+  let owner = t.skipTypes(typedescPtrs).bindingId.module
   # In the per-module backend (`cg`) RTTI is emit-everywhere like procs and
   # consts: every demanding module emits the `'d'` definition (deduped to one
   # owner by the merge stage). The owner-routing below would instead push the
   # definition into the owner module's *unwritten* backend module (discarded in
   # this process) and emit only an extern here, leaving the symbol undefined.
-  let perModuleCg = m.config.cmd == cmdNifC and m.config.icBackendStage == "cg"
   if not perModuleCg and owner != m.module.position and myModuleOpenForCodegen(m, FileIndex owner):
     # make sure the type info is created in the owner module
     discard genTypeInfoV2(m.g.mods[owner], origType, info)
@@ -2087,7 +2245,7 @@ proc genTypeInfoV2(m: BModule; t: PType; info: TLineInfo): Rope =
     declareNimType(m, "TNimTypeV2", result, owner)
     return prefixTI(result)
 
-  m.g.typeInfoMarkerV2[sig] = (str: result, owner: owner)
+  m.g.typeInfoMarkerV2[sig] = (str: result, owner: m.module.position.int32)
   if m.compileToCpp or m.hcrOn:
     genTypeInfoV2OldImpl(m, t, origType, result, info)
   else:
@@ -2129,6 +2287,113 @@ proc typeToC(t: PType): string =
       # be clashes with our special meanings
       result.addInt ord(c)
 
+type
+  RttiInitScope = object
+    ## what `beginRttiInit` swapped out of the module: the enclosing type
+    ## info's (or the module's DatInit's) sections and node array; plus the
+    ## marker procs of the type info whose init proc is being built
+    sections: array[cfsTypeInit1..cfsTypeInit3, Builder]
+    markers: Builder
+    typeNodes: int
+    typeNodesName: Rope
+    procUses: seq[string] # the enclosing definition's `icProcUses`
+
+proc beginRttiInit(m: BModule; scope: var RttiInitScope) =
+  ## The per-module backend emits V1 type info everywhere it is demanded, and
+  ## the merge stage keeps one `TNimType` definition. Its init code — the
+  ## `TNimNode` tree, field offsets, marker hookup — used to go into every
+  ## demanding module's DatInit regardless: Nimbus initialized 12.5k type infos
+  ## 74k times, in DatInit procs of up to 5 MB that the C compiler took minutes
+  ## each to optimize. Instead the init code goes into a proc of its own
+  ## (`endRttiInit`), a definition unit the merge stage gives a single owner;
+  ## every demanding module merely calls it.
+  for s in cfsTypeInit1..cfsTypeInit3:
+    scope.sections[s] = newBuilder("")
+    swap(m.s[s], scope.sections[s])
+  scope.markers = newBuilder("")
+  scope.typeNodes = m.typeNodes
+  scope.typeNodesName = m.typeNodesName
+  m.typeNodes = 0
+  m.typeNodesName = getTempName(m)
+  inc m.rttiInitDepth
+  scope.procUses = move m.icProcUses
+  inc m.icProcDepth
+
+proc emitRttiInit(m: BModule; name: Rope; markers: Snippet; body: var Builder;
+                  uses: seq[string])
+
+proc endRttiInit(m: BModule; scope: var RttiInitScope; name: Rope) =
+  ## Wraps the init code gathered since `beginRttiInit` into `<name>_init`,
+  ## restores the enclosing scope and calls the proc from there. The proc
+  ## guards against running twice: every TU that demands the type info calls
+  ## it, and with `nimTypeNames` a second run would even link the type info
+  ## into `nimTypeRoot`'s list again — as a cycle.
+  var body = newBuilder("")
+  if m.typeNodes > 0:
+    body.addArrayVar(kind = Global, name = m.typeNodesName,
+      elementType = cgsymValue(m, "TNimNode"), len = m.typeNodes)
+  for s in cfsTypeInit1..cfsTypeInit3:
+    body.add(extract(m.s[s]))
+  let markers = extract(scope.markers)
+  for s in cfsTypeInit1..cfsTypeInit3:
+    swap(m.s[s], scope.sections[s])
+  m.typeNodes = scope.typeNodes
+  m.typeNodesName = scope.typeNodesName
+  dec m.rttiInitDepth
+  let uses = move m.icProcUses
+  m.icProcUses = move scope.procUses
+  dec m.icProcDepth
+  if body.buf.len > 0: emitRttiInit(m, name, markers, body, uses)
+  if m.rttiInitDepth == 0 and m.rttiInitCalls.buf.len > 0:
+    m.s[cfsTypeInit3].add(extract(m.rttiInitCalls))
+
+proc emitRttiInit(m: BModule; name: Rope; markers: Snippet; body: var Builder;
+                  uses: seq[string]) =
+  let initName = name & "_init"
+  var header = newBuilder("")
+  header.addDeclWithVisibility(Private):
+    header.addProcHeader(ccNimCall, initName, CVoid, cProcParams())
+  let proto = extract(header)
+  m.s[cfsProcHeaders].add(proto)
+  m.s[cfsProcHeaders].finishProcHeaderAsProto()
+  # 'u': a unique proc body, so a split module may move it into any of its C
+  # files. It is no root: it lives while its type info does (see the call
+  # below). The prototype comes first so the unit starts like a proc, and the
+  # markers precede their use. The invisible use keeps the type info alive
+  # with the init that writes it.
+  m.s[cfsProcs].add(cnifDefDirective(initName, "u", ""))
+  m.s[cfsProcs].add(cnifUse(name))
+  for u in uses: m.s[cfsProcs].add(cnifUse(u))
+  m.s[cfsProcs].add(proto)
+  m.s[cfsProcs].finishProcHeaderAsProto()
+  m.s[cfsProcs].add(markers)
+  m.s[cfsProcs].add(proto)
+  m.s[cfsProcs].finishProcHeaderWithBody():
+    m.s[cfsProcs].addVar(kind = Global, name = "nimRttiDone", typ = NimBool,
+      initializer = NimFalse)
+    m.s[cfsProcs].addSingleIfStmt("nimRttiDone"):
+      m.s[cfsProcs].addReturn()
+    m.s[cfsProcs].addAssignment("nimRttiDone", NimTrue)
+    m.s[cfsProcs].add(extract(body))
+  m.s[cfsProcs].add(cnifEndDefs())
+  if m.rttiInitDepth > 0:
+    # built for an enclosing type info: its init runs this one first
+    m.s[cfsTypeInit3].addCallStmt(markCName(initName))
+  # The DatInit call belongs to the type info: a unit of the same name, so the
+  # init runs if and only if the type info is live (and only in its owner;
+  # every DatInit runs before any module's init code). A nested type info gets
+  # its own call too, as it can outlive the enclosing one.
+  # Under HCR the type info is no cnif unit (`declareTypeInfoForHcr`) and so
+  # never live: the call stays at the top level, a liveness root.
+  var call = newBuilder("")
+  if not m.hcrOn: call.add(cnifDefDirective(name, "u", ""))
+  call.addCallStmt(markCName(initName))
+  if not m.hcrOn: call.add(cnifEndDefs())
+  if m.rttiInitDepth > 0:
+    m.rttiInitCalls.add(extract(call))
+  else:
+    m.s[cfsTypeInit3].add(extract(call))
+
 proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
   let origType = t
   var t = skipTypes(origType, irrelevantForBackend + tyUserTypeClasses)
@@ -2137,15 +2402,19 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
     if m.hcrOn:
       wrapPar(x)
     else:
-      cAddr(x)
+      cAddr(rttiRef(m, x))
 
   let sig = hashType(origType, m.config)
   result = m.typeInfoMarker.getOrDefault(sig)
   if result != "":
     return prefixTI(result)
 
+  let perModuleCg = m.config.cmd == cmdNifC and m.config.icBackendStage == "cg"
+  # Independently built HCR modules each keep their RTTI in their own DLL
+  # namespace. A batch is transient and must not affect where they find it.
+  let shareMarker = not (perModuleCg and m.hcrOn)
   let marker = m.g.typeInfoMarker.getOrDefault(sig)
-  if marker.str != "":
+  if shareMarker and marker.str != "":
     when defined(icDbgRefc):
       if "catchableerror" in marker.str:
         echo "[icNti] ", marker.str, " in mod=", m.module.name.s,
@@ -2175,7 +2444,7 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
     declareNimType(m, "TNimType", result, old.int)
     return prefixTI(result)
 
-  var owner = t.skipTypes(typedescPtrs).itemId.module
+  var owner = t.skipTypes(typedescPtrs).bindingId.module
   # In the per-module backend (`cg`) V1 RTTI is emit-everywhere like procs,
   # consts and V2 type info: every demanding module emits the `'d'` definition
   # (deduped to one owner by the merge stage). The owner-routing below would
@@ -2183,7 +2452,6 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
   # module (discarded in this process) and emit only an extern here, leaving the
   # symbol undefined at link — the refc `NTI*` undefined-reference bug. (V2 got
   # this gate in 8e0dd4bfb; V1, only reached under `--mm:refc`, was missed.)
-  let perModuleCg = m.config.cmd == cmdNifC and m.config.icBackendStage == "cg"
   if not perModuleCg and owner != m.module.position and myModuleOpenForCodegen(m, FileIndex owner):
     dbgNti "extern:ownerRouted"
     # make sure the type info is created in the owner module
@@ -2200,6 +2468,10 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
   m.g.typeInfoMarker[sig] = (str: result, owner: owner)
   #rememberEmittedTypeInfo(m.g.graph, FileIndex(owner), $result)
 
+  let ntiName = result
+  var initScope = default(RttiInitScope)
+  if perModuleCg: beginRttiInit(m, initScope)
+
   case t.kind
   of tyEmpty, tyVoid: result = cIntValue(0)
   of tyPointer, tyBool, tyChar, tyCstring, tyString, tyInt..tyUInt64, tyVar, tyLent:
@@ -2209,6 +2481,7 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
     else: internalError(m.config, "genTypeInfoV1(" & $t.kind & ')')
   of tyUserTypeClasses:
     internalAssert m.config, t.isResolvedUserTypeClass
+    if perModuleCg: endRttiInit(m, initScope, ntiName)
     return genTypeInfoV1(m, t.skipModifier, info)
   of tyProc:
     if t.callConv != ccClosure:
@@ -2219,15 +2492,15 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
   of tySequence:
     genTypeInfoAux(m, t, t, result, info)
     if m.config.selectedGC in {gcMarkAndSweep, gcRefc, gcGo}:
-      let markerProc = genTraverseProc(m, origType, sig)
+      let markerProc = genTraverseProc(m, origType, sig, initScope.markers)
       m.s[cfsTypeInit3].addFieldAssignment(tiNameForHcr(m, result), "marker", markerProc)
   of tyRef:
     genTypeInfoAux(m, t, t, result, info)
     if m.config.selectedGC in {gcMarkAndSweep, gcRefc, gcGo}:
       # it may not be used in other places except in `genTraverseProc`,
       # we have to generate a typedesc for this case, not a weak one
-      discard getTypeDesc(m, origType.last)
-      let markerProc = genTraverseProc(m, origType, sig)
+      discard getTypeDesc(m, t.elementType)
+      let markerProc = genTraverseProc(m, origType, sig, initScope.markers)
       m.s[cfsTypeInit3].addFieldAssignment(tiNameForHcr(m, result), "marker", markerProc)
   of tyPtr, tyRange, tyUncheckedArray: genTypeInfoAux(m, t, t, result, info)
   of tyArray: genArrayInfo(m, t, result, info)
@@ -2252,11 +2525,20 @@ proc genTypeInfoV1(m: BModule; t: PType; info: TLineInfo): Rope =
   if op != nil:
     genDeepCopyProc(m, op, result)
 
+  if t.kind == tyObject:
+    var copyOp = getAttachedOp(m.g.graph, t, attachedAsgn)
+    if copyOp == nil:
+      copyOp = getAttachedOp(m.g.graph, origType, attachedAsgn)
+    if copyOp != nil and sfOverridden in copyOp.flags and
+        sfError notin copyOp.flags and not copyOp.ast.isGenericRoutine:
+      genCopyProc(m, copyOp, t, result)
+
   if optTinyRtti in m.config.globalOptions and t.kind == tyObject and sfImportc notin t.sym.flags:
     let v2info = genTypeInfoV2(m, origType, info)
     m.s[cfsTypeInit3].addDerefFieldAssignment(v2info, "typeInfoV1", cCast(CPointer, cAddr(result)))
     m.s[cfsTypeInit3].addFieldAssignment(result, "typeInfoV2", cCast(CPointer, v2info))
 
+  if perModuleCg: endRttiInit(m, initScope, ntiName)
   result = prefixTI(result)
 
 proc genTypeInfo*(config: ConfigRef, m: BModule; t: PType; info: TLineInfo): Rope =
@@ -2267,8 +2549,8 @@ proc genTypeInfo*(config: ConfigRef, m: BModule; t: PType; info: TLineInfo): Rop
 
 proc retrieveSym(n: PNode): PSym =
   case n.kind
-  of nkPostfix: result = retrieveSym(n[1])
-  of nkPragmaExpr, nkTypeDef: result = retrieveSym(n[0])
+  of nkPostfix: result = retrieveSym(n.secondSon)
+  of nkPragmaExpr, nkTypeDef: result = retrieveSym(n.firstSon)
   of nkSym: result = n.sym
   else: result = nil
 
@@ -2291,8 +2573,8 @@ proc genTypeSection(m: BModule, n: PNode) =
 # declarations where the type is already written separately before the initializer.
 proc genCppConstructorExpr(m: BModule, prc: BProc; typ: PType; didGenTemp: var bool): Snippet =
   var params = ""
-  if typ.itemId in m.g.graph.initializersPerType:
-    let call = m.g.graph.initializersPerType[typ.itemId]
+  if typ.bindingId in m.g.graph.initializersPerType:
+    let call = m.g.graph.initializersPerType[typ.bindingId]
     if call != nil:
       var p = prc
       if p == nil:

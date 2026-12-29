@@ -420,14 +420,13 @@ proc formatInt(n: SomeNumber; radix: int; spec: StandardFormatSpecifier): string
   if spec.align == '<':
     for i in result.len..<spec.minimumWidth:
       result.add(spec.fill)
-  else:
+  elif spec.minimumWidth > result.len:
     let toFill = spec.minimumWidth - result.len
     if spec.align == '^':
       let half = toFill div 2
       result = repeat(spec.fill, half) & result & repeat(spec.fill, toFill - half)
     else:
-      if toFill > 0:
-        result = repeat(spec.fill, toFill) & result
+      result = repeat(spec.fill, toFill) & result
 
 proc parseStandardFormatSpecifier*(s: string; start = 0;
                                    ignoreUnknownSuffix = false): StandardFormatSpecifier =
@@ -547,13 +546,14 @@ proc formatFloat(
     if sign:
       f = signStr & f
 
+  if spec.typ in {'A'..'Z'}:
+    # the uppercase presentation types only affect the number itself,
+    # the fill character must be left alone
+    f = toUpperAscii(f)
+
   # the default for numbers is right-alignment:
   let align = if spec.align == '\0': '>' else: spec.align
-  let res = alignString(f, spec.minimumWidth, align, spec.fill)
-  if spec.typ in {'A'..'Z'}:
-    result.add toUpperAscii(res)
-  else:
-    result.add res
+  result.add alignString(f, spec.minimumWidth, align, spec.fill)
 
 proc toFloatFormatMode(typ: char): FloatFormatMode =
   case typ

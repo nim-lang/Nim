@@ -123,13 +123,8 @@ discard """
 
 const
   upName* = ":up" # field name for the 'up' reference
-  paramName* = ":envP"
+  paramName* = closureEnvParamName
   envName* = ":env"
-
-proc newCall(a: PSym, b: PNode): PNode =
-  result = newNodeI(nkCall, a.info)
-  result.add newSymNode(a)
-  result.add b
 
 proc createClosureIterStateType*(g: ModuleGraph; iter: PSym; idgen: IdGenerator): PType =
   var n = newNodeI(nkRange, iter.info)
@@ -288,7 +283,6 @@ proc liftIterSym*(g: ModuleGraph; n: PNode; idgen: IdGenerator; owner: PSym): PN
     addVar(v, env)
     result.add(v)
   # add 'new' statement:
-  #result.add newCall(getSysSym(g, n.info, "internalNew"), env)
   result.add genCreateEnv(env)
   createTypeBoundOpsLL(g, env.typ, n.info, idgen, owner)
   result.add makeClosure(g, idgen, iter, env, n.info)
@@ -299,6 +293,13 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
   let s = n.sym
   let isEnv = s.name.id == getIdent(g.cache, ":env").id
   if illegalCapture(s):
+    when defined(icCaptureTrace):
+      # Under IC this fires from a backend process, and WHICH routine's lift
+      # got here is the whole question: a routine lowered twice in one
+      # process reports captures the first lift already rewrote.
+      writeStackTrace()
+      echo "CAPTURE owner=" & owner.name.s & " ownerOwner=" &
+        (if owner.owner != nil: owner.owner.name.s else: "nil")
     localError(g.config, n.info,
       ("'$1' is of type <$2> which cannot be captured as it would violate memory" &
        " safety, declared here: $3; using '-d:nimNoLentIterators' helps in some cases." &
@@ -326,7 +327,10 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
   # bare `void(*)(void)` proc representation but is then called with closure structs
   # (`eqdestroy__u2__stdZtypedthreads` type mismatch — broke megatest). So gate on
   # `cmdNifC`; normal builds keep the lazy (devel) behavior.
-  if g.config.cmd == cmdNifC:
+  #
+  # Only the hook based memory managers count the env; under --mm:refc a closure
+  # has no hooks, so there the flag would be a lie.
+  if g.config.cmd == cmdNifC and optSeqDestructors in g.config.globalOptions:
     incl(owner.typ, tfHasAsgn)
   if not isEnv:
     owner.typ.callConv = ccClosure
@@ -334,9 +338,9 @@ proc markAsClosure(g: ModuleGraph; owner: PSym; n: PNode) =
 type
   DetectionPass = object
     processed, capturedVars: IntSet
+    capturedMacroParams: seq[PSym] # a macro body uses copies of its params
     ownerToType: Table[int, PType]
     somethingToDo: bool
-    inTypeOf: bool
     graph: ModuleGraph
     idgen: IdGenerator
 
@@ -520,7 +524,9 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
       # variable 's' is actually captured:
       if interestingVar(s):
         if not c.capturedVars.contains(s.id):
-          if not c.inTypeOf: c.capturedVars.incl(s.id)
+          c.capturedVars.incl(s.id)
+          if s.kind == skParam and s.owner.kind == skMacro:
+            c.capturedMacroParams.add s
           let obj = c.getEnvTypeForOwner(ow, n.info).skipTypes({tyOwned, tyRef, tyPtr})
           #getHiddenParam(owner).typ.skipTypes({tyOwned, tyRef, tyPtr})
           discard addField(obj, s, c.graph.cache, c.idgen)
@@ -559,10 +565,15 @@ proc detectCapturedVars(n: PNode; owner: PSym; c: var DetectionPass) =
     detectCapturedVars(n[^1], owner, c)
   else:
     if n.isCallExpr and n[0].isTypeOf:
-      c.inTypeOf = true
+      # Never evaluated, so nothing in it is captured, and `liftCapturedVars`
+      # leaves it alone (#21737, #22548). Its locals must not create env fields
+      # or `up` fields either: lifting keeps them as raw syms, so detection run
+      # again over a cached lifted body (a routine transformed twice in one
+      # process) would derive an `up` field against a fresh env type and clash
+      # with the first one ("up references do not agree", #26934).
+      return
     for i in 0..<n.len:
       detectCapturedVars(n[i], owner, c)
-    c.inTypeOf = false
 
 type
   LiftingPass = object
@@ -623,6 +634,10 @@ proc setupEnvVar(owner: PSym; d: var DetectionPass;
       v.flags = {sfShadowed, sfGeneratedOp}
       v.typ = envVarType
       c.unownedEnvVars[owner.id] = newSymNode(v)
+  # Every use of the env var needs its own node: injectdestructors'
+  # `isLastRead` finds a use in the CFG by node identity, so a shared node
+  # makes all uses look like the first one (bug #26247).
+  result = newSymNode(result.sym, info)
 
 proc getUpViaParam(g: ModuleGraph; owner: PSym): PNode =
   let p = getHiddenParam(g, owner)
@@ -665,7 +680,14 @@ proc rawClosureCreation(owner: PSym;
 
     # add assignment statements for captured parameters:
     for i in 1..<owner.typ.n.len:
-      let local = owner.typ.n[i].sym
+      var local = owner.typ.n[i].sym
+      if owner.kind == skMacro:
+        # the body refers to the copy of the param that `addParamOrResult`
+        # created for it (#3855):
+        for p in d.capturedMacroParams:
+          if p.owner == owner and p.position == local.position:
+            local = p
+            break
       if local.id in d.capturedVars:
         let fieldAccess = indirectAccess(env, local, env.info)
         # add ``env.param = param``
@@ -681,6 +703,17 @@ proc rawClosureCreation(owner: PSym;
     if up != nil and upField.typ.skipTypes({tyOwned, tyRef, tyPtr}) == up.typ.skipTypes({tyOwned, tyRef, tyPtr}):
       result.add(newAsgnStmt(rawIndirectAccess(env, upField, env.info),
                  up, env.info))
+      # That assignment stores a real `ref`, so `injectDestructorCalls` has to
+      # find the up-field type's ops — otherwise it stays a raw pointer store,
+      # the enclosing env's refcount is one too low, and at teardown the two
+      # envs' mutually recursive `=destroy`s each believe they hold the last
+      # reference and recurse until the stack is gone. Whole-program cgen never
+      # noticed: some LATER lifting pass creates this very ref type's ops, and it
+      # runs before any routine's destructor injection. The per-module backend
+      # injects a routine right after lifting it (the `lower` stage), long before
+      # the module's top level is transformed at all (that is `cg`).
+      if up.typ != nil and up.typ.kind == tyRef and up.typ.elementType != nil:
+        createTypeBoundOpsLL(d.graph, up.typ, env.info, d.idgen, owner)
     #elif oldenv != nil and oldenv.typ == upField.typ:
     #  result.add(newAsgnStmt(rawIndirectAccess(env, upField, env.info),
     #             oldenv, env.info))
@@ -738,6 +771,10 @@ proc closureCreationForIter(owner: PSym, iter: PNode;
     if u != nil and u.typ.skipTypes({tyOwned, tyRef, tyPtr}) == expectedUpTyp:
       result.add(newAsgnStmt(rawIndirectAccess(vnode, upField, iter.info),
                  u, iter.info))
+      # See the identical call in `rawClosureCreation`: the up-field's ops must
+      # exist by the time this assignment is destructor-injected.
+      if u.typ != nil and u.typ.kind == tyRef and u.typ.elementType != nil:
+        createTypeBoundOpsLL(d.graph, u.typ, iter.info, d.idgen, owner)
     else:
       localError(d.graph.config, iter.info, "internal error: cannot create up reference for iter")
   result.add makeClosure(d.graph, d.idgen, iter.sym, vnode, iter.info)
@@ -885,7 +922,9 @@ proc semCaptureSym*(s, owner: PSym) =
     var o = start
     while o != nil and o.kind != skModule:
       if o == last: break
-      o.typ.callConv = ccClosure
+      # `o.typ` is still nil while the routine's own signature is checked,
+      # e.g. for a capturing lambda in a parameter default value (#26021)
+      if o.typ != nil: o.typ.callConv = ccClosure
       o = o.skipGenericOwner
 
   if interestingVar(s) and s.kind != skResult:
@@ -922,8 +961,11 @@ proc liftIterToProc*(g: ModuleGraph; fn: PSym; body: PNode; ptrType: PType;
   fn.transitionRoutineSymKind(oldKind)
   fn.typ.callConv = oldCC
 
-proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode; tooEarly: var bool;
+proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode;
+                  tooEarly, lifted: var bool;
                   idgen: IdGenerator; flags: TransformFlags): PNode =
+  ## Sets `lifted` if there was something to lift. This can only be done once
+  ## per routine: it changes `body` and the inner routines for good.
   let isCompileTime = sfCompileTime in fn.flags or fn.kind == skMacro
 
   if body.kind == nkEmpty or (jsNoLambdaLifting in g.config.legacyFeatures and
@@ -943,6 +985,7 @@ proc liftLambdas*(g: ModuleGraph; fn: PSym, body: PNode; tooEarly: var bool;
       addClosureParam(d, fn, body.info)
       d.somethingToDo = true
     if d.somethingToDo:
+      lifted = true
       var c = initLiftingPass(fn)
       result = liftCapturedVars(body, fn, d, c)
       # echo renderTree(result, {renderIds})
@@ -1001,7 +1044,16 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
   # static binding?
   var env: PSym = nil
   let op = call[0]
-  if op.kind == nkSym and op.sym.isIterator:
+  # bug #26805: a closure iterator nested in some routine can capture that
+  # routine's variables; its environment then needs an up reference that only
+  # the lifting pass of 'owner' can provide. For an 'owner' that is another
+  # inner routine this for loop is transformed before that pass ran (via
+  # 'transformBody' from 'detectCapturedVars', possibly even before the
+  # iterator's captures are known), so leave the closure creation to
+  # 'liftCapturedVars' by binding the iterator to a temporary.
+  let deferCreation = op.kind == nkSym and op.sym.isIterator and
+                      isInnerProc(op.sym) and op.sym.skipGenericOwner != owner
+  if op.kind == nkSym and op.sym.isIterator and not deferCreation:
     # createClosure()
     let iter = op.sym
 
@@ -1024,7 +1076,7 @@ proc liftForLoop*(g: ModuleGraph; body: PNode; idgen: IdGenerator; owner: PSym):
       for i in 0..<op.len-1:
         result.add op[i]
 
-  elif op.kind != nkSym: # might have side effects
+  elif op.kind != nkSym or deferCreation: # might have side effects
     # bug #25046
     # create a temp for the closure
     # var :closureTemp

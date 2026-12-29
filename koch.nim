@@ -11,20 +11,25 @@
 
 const
   # examples of possible values for repos: Head, ea82b54
-  NimbleStableCommit = "a399f502dec7ffcd905c1cf54b13274ad990bada"    # 0.24.1
-  AtlasStableCommit = "aa6fb162006f3015aa84c4305e15cb4d230f5ad6"     # 0.14.7
+  NimbleStableCommit = "9d01187fd7f350e91e108b5e4ad9373dfe3c8f6e"    # 0.28.1
+  AtlasStableCommit = "fa19ace5c5d176d0e19f9b6ad08239ce2ceea676"     # 0.16.4
   ChecksumsStableCommit = "5c132cd332cce5d64a0da9ac3e4c9664313dccb4" # 0.2.2
   SatStableCommit = "9d52513b3c68bfb929dbd687d4fb2836cfee6936"
 
-  NimonyStableCommit = "f831b953d7c21d9a4b11d0042039e7f84d7c8dc9" # unversioned \
+  NimonyStableCommit = "95afaa04c950bca65dd34054e39aba68956b14ff" # unversioned \
     # Note that Nimony uses Nim as a git submodule but we don't want to install
     # Nimony's dependency to Nim as we are Nim. So a `git clone` without --recursive
     # is **required** here.
-    # Commit from 2026-07-10 -- stable .bif file format
+    # Commit from 2026-09-11 -- nifmake names the command that failed. Its
+    # parallel path marked every child `Finished` whatever the exit code was,
+    # so a build that fanned out left the crash in the log and the command that
+    # produced it nowhere: a Windows CI `nim ic` run reported a bare SIGSEGV
+    # with no way to tell whether the child was `nifler` or `nim m`.
 
   # examples of possible values for fusion: #head, #ea82b54, 1.2.3
   FusionStableHash = "#562467452b32cb7a97410ea177f083e6d8405734"
   HeadHash = "#head"
+
 when not defined(windows):
   const
     Z3StableCommit = "65de3f748a6812eecd7db7c478d5fc54424d368b" # the version of Z3 that DrNim uses
@@ -76,7 +81,7 @@ Options:
   --skipIntegrityCheck     skips integrity check when booting the compiler
 Possible Commands:
   boot [options]           bootstraps with given command line options
-  bootic [options]         bootstraps via the incremental compiler (`nim ic`)
+  bootic [options]         bootstraps via the incremental compiler (`--ic:on`)
   distrohelper [bindir]    helper for distro packagers
   tools                    builds Nim related tools
   toolsNoExternal          builds Nim related tools (except external tools,
@@ -190,10 +195,37 @@ proc bundleChecksums(latest: bool) =
   let nimonyCommit = if latest: "HEAD" else: NimonyStableCommit
   cloneDependency(distDir, "https://github.com/nim-lang/nimony.git", nimonyCommit, allowBundled = true)
 
-  if not fileExists("bin/nifler".exe):
-    nimCompileFold("Compile nifler", "dist/nimony/src/nifler/nifler.nim", options = "-d:release")
-  if not fileExists("bin/nifmake".exe):
-    nimCompileFold("Compile nifmake", "dist/nimony/src/nifmake/nifmake.nim", options = "-d:release")
+  # These are host tools: their build must not be affected by whatever
+  # `nim.cfg`/`config.nims` happens to live above the Nim checkout. Projects that
+  # vendor Nim (nimbus-eth1/eth2, nimbos) do pass `--skipUserCfg --skipParentCfg`
+  # to `koch boot`, but `nimCompileFold` spawns a fresh `nim c` that would
+  # otherwise inherit the ambient configuration.
+  const nifOptions = "-d:release --noNimblePath --skipUserCfg --skipParentCfg"
+
+  # Rebuilding these only when the binary is ABSENT silently keeps the tools of
+  # the PREVIOUS pin: bump `NimonyStableCommit` in a checkout that already has
+  # `bin/nifler`, and the compiler links the new `dist/nimony/src/lib` while
+  # `nifler`/`nifmake` still speak the old one. A fresh CI checkout has no
+  # `bin/`, so it builds them and looks green — only the working tree that
+  # already has them breaks, which is the worst way round to find out. So stamp
+  # each tool with the nimony commit it came from and rebuild on a mismatch.
+  # If the commit cannot be determined (a bundled `dist` with no `.git`), fall
+  # back to the old build-if-absent rule rather than rebuilding every time.
+  let nimonyHead = block:
+    let (outp, status) = osproc.execCmdEx(
+      "git -C " & quoteShell(distDir / "nimony") & " rev-parse HEAD")
+    if status == 0: outp.strip else: ""
+
+  proc bundleNifTool(name, src: string) =
+    let stamp = "bin" / ("." & name & ".nimony-commit")
+    let builtFrom = if fileExists(stamp): readFile(stamp).strip else: ""
+    if not fileExists(("bin" / name).exe) or
+       (nimonyHead.len > 0 and builtFrom != nimonyHead):
+      nimCompileFold("Compile " & name, src, options = nifOptions)
+      if nimonyHead.len > 0: writeFile(stamp, nimonyHead)
+
+  bundleNifTool("nifler", "dist/nimony/src/nifler/nifler.nim")
+  bundleNifTool("nifmake", "dist/nimony/src/nifmake/nifmake.nim")
 
 proc bundleNimsuggest(args: string) =
   bundleChecksums(false)
@@ -313,7 +345,7 @@ proc installDeps(dep: string, commit = "") =
   of "libffi":
     # technically a nimble package, however to play nicely with --noNimblePath,
     # let's just clone it wholesale:
-    if commit.len == 0: commit = "bb2bdaf1a29a4bff6fbd8ae4695877cbb3ec783e"
+    if commit.len == 0: commit = "240db71d0e7f3da74958ac120f47fcc6f1b65b24"
     cloneDependency(distDir, "https://github.com/Araq/libffi", commit)
   else: doAssert false, "unsupported: " & dep
   # xxx: also add linenoise, niminst etc, refs https://github.com/nim-lang/RFCs/issues/206
@@ -345,6 +377,24 @@ proc thVersion(i: int): string =
 
 template doUseCpp(): bool = getEnv("NIM_COMPILE_TO_CPP", "false") == "true"
 
+proc splitIcArgs(args: string): tuple[useIc: bool, rest: string] =
+  ## Whether `args` turns on the incremental compiler (`--ic:on`, also spelled
+  ## `--incremental:on`), and `args` without those switches. Without one of
+  ## them `args` is returned unchanged.
+  result = (false, args)
+  var rest: seq[string] = @[]
+  var found = false
+  for a in parseCmdLine(args):
+    let colon = a.find({':', '='})
+    if a.startsWith("-") and colon > 0 and
+        a[0..<colon].strip(trailing = false, chars = {'-'}).normalize in
+          ["ic", "incremental", "symbolfiles"]:
+      result.useIc = a.substr(colon+1).normalize == "on"
+      found = true
+    else:
+      rest.add a
+  if found: result.rest = quoteShellCommand(rest)
+
 proc boot(args: string, skipIntegrityCheck: bool) =
   ## bootstrapping is a process that involves 3 steps:
   ## 1. use csourcesAny to produce nim1.exe. This nim1.exe is buggy but
@@ -353,12 +403,20 @@ proc boot(args: string, skipIntegrityCheck: bool) =
   ## 3. We use nim2.exe to build nim3.exe. nim3.exe is equal to nim2.exe except for timestamps.
   ## This step ensures a minimum amount of quality. We know that nim2.exe can be used
   ## for Nim compiler development.
+  ##
+  ## With `--ic:on` the steps 2 and 3 build through the incremental compiler.
+  ## nim1.exe cannot do that (`-d:nimKochBootstrap` disables it), so step 1
+  ## also rebuilds nim1.exe with itself, without `--ic:on`.
+  let (useIc, classicArgs) = splitIcArgs(args)
   var output = "compiler" / "nim".exe
   var finalDest = "bin" / "nim".exe
   # default to use the 'c' command:
   let useCpp = doUseCpp()
   let smartNimcache = (if "release" in args or "danger" in args: "nimcache/r_" else: "nimcache/d_") &
                       hostOS & "_" & hostCPU
+  let icNimcache = smartNimcache & "_ic"
+  # the bootstrap compiler that the first iteration produces with `--ic:on`
+  let nimi1 = ("compiler" / "nim_bootstrap").exe
 
   bundleChecksums(false)
 
@@ -389,13 +447,33 @@ proc boot(args: string, skipIntegrityCheck: bool) =
       if version.startsWith "Nim Compiler Version 0.20.0":
         extraOption.add " --lib:lib" # see https://github.com/nim-lang/Nim/pull/14291
 
-    # in order to use less memory, we split the build into two steps:
-    # --compileOnly produces a $project.json file and does not run GCC/Clang.
-    # jsonbuild then uses the $project.json file to build the Nim binary.
-    exec "$# $# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
-      [nimi, bootOptions, extraOption, smartNimcache, args]
-    exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
-      [nimi, smartNimcache, args]
+    if useIc and i > 0:
+      # `nim c --ic:on` drives the per-module build and the link itself (via
+      # `nifmake`): there is no `$project.json` for `jsonscript`. Every
+      # iteration starts from a clean cache: a warm one would keep the
+      # artifacts that the previous compiler produced.
+      removeDir icNimcache
+      # nor may a build that links nothing pass for a fixed point
+      removeFile output
+      exec "$# $# --nimcache:$# $# --noNimblePath compiler" / "nim.nim" %
+        [nimi, bootOptions, icNimcache, args]
+    else:
+      # in order to use less memory, we split the build into two steps:
+      # --compileOnly produces a $project.json file and does not run GCC/Clang.
+      # jsonbuild then uses the $project.json file to build the Nim binary.
+      exec "$# $# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
+        [nimi, bootOptions, extraOption, smartNimcache, classicArgs]
+      exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
+        [nimi, smartNimcache, classicArgs]
+      if useIc:
+        # nim1 is a bootstrap build without the incremental compiler: rebuild
+        # it with itself as a complete compiler
+        copyExe(output, nimi1)
+        exec "$# $# --nimcache:$# $# --noNimblePath --compileOnly compiler" / "nim.nim" %
+          [nimi1, bootOptions, smartNimcache, classicArgs]
+        exec "$# jsonscript --noNimblePath --nimcache:$# $# compiler" / "nim.nim" %
+          [nimi1, smartNimcache, classicArgs]
+        removeFile nimi1
 
     if sameFileContent(output, i.thVersion):
       copyExe(output, finalDest)
@@ -444,7 +522,7 @@ proc bootic(args: string, skipIntegrityCheck: bool) =
     # everything.
     if i > 0: removeDir smartNimcache
     let nimi = if i == 0: nimStart else: i.thVersion
-    exec "$# ic --nimcache:$# $# compiler" / "nim.nim" %
+    exec "$# c --ic:on --nimcache:$# $# compiler" / "nim.nim" %
       [nimi, smartNimcache, args]
     if sameFileContent(output, i.thVersion):
       copyExe(output, finalDest)
@@ -609,7 +687,7 @@ proc runIcTestFile(inp: string) =
   for fragment in content.split("#!EDIT!#"):
     let file = inp.replace(".nim", "_temp.nim")
     writeFile(file, fragment)
-    var cmd = nimExe & " ic --hint:Conf:off --warnings:off "
+    var cmd = nimExe & " c --ic:on --hint:Conf:off --warnings:off "
     cmd.add quoteShell(file)
     exec(cmd)
 
@@ -619,7 +697,11 @@ proc runIcTestFile(inp: string) =
 const icSuite = ["thallo", "tconverter", "timp", "tmiscs", "tparseutils",
                  "tcompiletimeglobal", "tsighashstable", "tpureenum", "tgenericoffer",
                  "tconverterreexport", "ttypeoffer", "ttransitiveoffer",
-                 "tmodsymref", "tmethupref", "temit", "ttraitparam"]
+                 "tmodsymref", "tmethupref", "temit", "tlocalpassc", "ttraitparam",
+                 "tnestasgn", "tconvvar", "tmacrocacheproc", "tlocalpasstarget",
+                 "tgetimplparams", "tseqimportcfloatalias", "tseqimportcuintalias",
+                 "tsinkfieldlastread", "tnrvofieldalias", "temitprocorder",
+                 "tforeignemit"]
 
 proc icTest(args: string) =
   temp("")
@@ -723,6 +805,7 @@ proc runCI(cmd: string) =
 
     execFold("Run nimdoc tests", "nim r nimdoc/tester")
     execFold("Run rst2html tests", "nim r nimdoc/rsttester")
+    execFold("Run nimbook tests", "nim r nimdoc/booktester")
     execFold("Run nimpretty tests", "nim r nimpretty/tester.nim")
     when defined(posix):
       # refs #18385, build with -d:release instead of -d:danger for testing

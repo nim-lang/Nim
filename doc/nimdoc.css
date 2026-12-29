@@ -553,6 +553,11 @@ ul.nested-toc-section {
 ul.nested-toc-section > li {
   margin-left: 1.25em; }
 
+ul.simple-toc-section a.current,
+ul.nested-toc-section a.current {
+  font-weight: bold;
+  color: var(--anchor-focus);
+}
 
 ol.arabic {
   list-style: decimal; }
@@ -1139,3 +1144,35 @@ span.pragmawrap {
 span.attachedType {
   display: none;
   visibility: hidden; }
+
+summary {
+  cursor: pointer;
+}
+
+.book-navigation {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 1rem;
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--hint);
+}
+
+.book-navigation a {
+  flex: 0 1 calc(50% - 0.5rem);
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.75rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.book-navigation .book-next {
+  margin-left: auto;
+  text-align: right;
+}
+
+.book-navigation a:focus-visible {
+  outline: 2px solid var(--anchor);
+  outline-offset: 3px;
+}

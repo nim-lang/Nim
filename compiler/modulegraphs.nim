@@ -11,13 +11,14 @@
 ## represents a complete Nim project. Single modules can either be kept in RAM
 ## or stored in a rod-file.
 
-import std/[intsets, tables, hashes, strtabs, os, strutils, parseutils, sets]
+import std/[algorithm, intsets, tables, hashes, strtabs, os, strutils, parseutils, sets]
 import ../dist/checksums/src/checksums/md5
 import ast, astalgo, options, lineinfos,idents, btrees, ropes, msgs, pathutils, packages, suggestsymdb
 
 when not defined(nimKochBootstrap):
   import ast2nif
-  import "../dist/nimony/src/lib" / [nifstreams, bitabs]
+  import nifstreams
+  import "../dist/nimony/src/lib" / bitabs
 
 import typekeys
 
@@ -35,6 +36,9 @@ type
     pureEnums*: seq[PSym]
     interf: TStrTable
     interfHidden: TStrTable
+    publicPending: bool ## Backend imports build the public table on lookup.
+    hiddenPending: bool ## The full interface is built from its ordered BIF
+                        ## record on first use by `prepareInterface`.
     uniqueName*: Rope
 
   Operators* = object
@@ -59,6 +63,13 @@ type
 
     typeInstCache*: Table[ItemId, seq[PType]] # A symbol's ItemId.
     procInstCache*: Table[ItemId, seq[PInstantiation]] # A symbol's ItemId.
+    typeInstIndex: Table[(ItemId, Hash), seq[PType]]
+    procInstIndex, procBindingIndex: Table[(ItemId, Hash), seq[PInstantiation]]
+      # Hash indexes over `typeInstCache` and `procInstCache`, keyed by the
+      # generic's ItemId and a hash that is equal for instances that a cache
+      # lookup could consider the same, so a lookup does not have to compare
+      # against every instance of the generic (bug #26684). Only add to the
+      # caches via `addTypeInst` and `addProcInst` so that they stay in sync.
     attachedOps*: array[TTypeAttachedOp, Table[ItemId, PSym]] # Type ID, destructors, etc.
     loadedOps: array[TTypeAttachedOp, Table[string, PSym]] # This can later by unified with `attachedOps` once it's stable
     opsLog*: seq[LogEntry]
@@ -76,8 +87,9 @@ type
                                   # `nim nifc`, bucketed only after every
                                   # module is loaded (`flushMethodReplays`)
     icImplDeps*: IntSet           # NeedsImpl edge tracking under `nim m`:
-                                  # module ids (FileIndex) whose routine BODIES
-                                  # this compilation consumed at compile time.
+                                  # module ids (FileIndex) whose routine bodies
+                                  # or generic type instances this compilation
+                                  # consumed at compile time.
                                   # Written to the `.edges` sidecar; deps.nim
                                   # then gates the dependent on those modules'
                                   # IMPL cookie instead of the iface cookie, so
@@ -88,16 +100,30 @@ type
                                   # consumer records an edge here: VM-compiled /
                                   # getImpl'ed bodies (recordIcImplDep from vm/
                                   # vmgen), expanded templates (semTemplateExpr)
-                                  # and instantiated generics (generateInstance).
+                                  # and instantiated generics (generateInstance,
+                                  # searchInstTypes).
                                   # Inline iterators / `inline` procs are NOT
-                                  # tracked: they are inlined at codegen, where
-                                  # the nifc backend's NIF-mtime invalidation
-                                  # already re-codegens their users.
-    icQualIfaces*: IntSet         # module positions whose interface tables were
-                                  # populated ONLY for qualified access through a
-                                  # module re-export (`import x; export x`); the
-                                  # Iface.module stays nil so a later direct
-                                  # import still takes the full load path
+                                  # tracked: they are inlined by the backend,
+                                  # whose `lower`/`cg` rules depend on the
+                                  # bodies they read (see `icBodyDeps`).
+    icBodyDeps*: IntSet           # backend `lower`/`cg` stages: module ids whose
+                                  # routine BODIES this process read (inlined
+                                  # iterators, embedded foreign definitions).
+                                  # Written to a sidecar so deps.nim can make
+                                  # the stage's rule depend on their NIFs.
+    icOfferedInstances*: HashSet[string] # backend: NIF names of the generic
+                                  # instances some loaded module `(offer)`s
+                                  # (see `cgen.homeEmitsInstance`)
+    icQualModules: Table[int, seq[PSym]] # module positions whose interface
+                                  # tables were populated for qualified access
+                                  # through a module re-export (`import x;
+                                  # export x`), and the module symbol made for
+                                  # each name the module is re-exported as; the
+                                  # symbols are not registered, so a later
+                                  # direct import still takes the full load path
+    vmInjecting*: bool            # the VM injects destructors: hooks that
+                                  # are missing are not lifted (that could
+                                  # conflict with hooks declared later)
     inVMTransform*: int           # >0 while the VM compiles a routine body
                                   # (vmgen.genProc's transformBody): hooks lifted
                                   # there (e.g. for closure-env types of LOADED
@@ -116,6 +142,9 @@ type
                                             # first module that included it
     importStack*: seq[FileIndex]  # The current import stack. Used for detecting recursive
                                   # module dependencies.
+    cycleGroups*: Table[FileIndex, FileIndex]
+      ## the modules that belong to a group of modules connected by
+      ## `import m {.cyclic.}`, mapped to the module the group was entered by
     backend*: RootRef # minor hack so that a backend can extend this easily
     config*: ConfigRef
     cache*: IdentCache
@@ -136,6 +165,10 @@ type
     systemModule*: PSym
     sysTypes*: array[TTypeKind, PType]
     compilerprocs*: TStrTable
+    missingCompilerProcs*: HashSet[string]
+                                  # `nim nifc` only: compilerproc names no
+                                  # loaded module defines, so the whole-program
+                                  # index scan in `loadCompilerProc` runs once
     exposed*: TStrTable
     packageTypes*: TStrTable
     emptyNode*: PNode
@@ -165,6 +198,32 @@ type
     onDefinitionResolveForward*: proc (graph: ModuleGraph; s: PSym; info: TLineInfo) {.nimcall.}
     onUsage*: proc (graph: ModuleGraph; s: PSym; info: TLineInfo) {.nimcall.}
     globalDestructors*: seq[PNode]
+    icModuleDtors*: seq[string]   # per-module backend: the C names of the
+                                  # other modules' global-destructor procs
+                                  # (`genIcModuleDestroyGlobals`), already in
+                                  # call order; only the main module's `cg`
+                                  # fills this, from the `.c.nif` meta heads
+    demandCycleBody*: proc (prc: PSym; forEffects: bool): bool {.closure.}
+      ## set while a cycle group (`import m {.cyclic.}`) is checked: effect
+      ## tracking asks for the deferred body of a routine of the group before it
+      ## uses the routine's effects. Returns true if the body is still being
+      ## checked, i.e. the call is a recursion via the modules of the group and
+      ## the routine's effects are incomplete. With `forEffects` it is also true,
+      ## without running the body, for a routine with a forward declaration
+      ## that follows the body of its module that is being checked.
+    demandRoutineBody*: proc (prc: PSym) {.closure.}
+      ## `--deferBodies:on` (doc/parallel_compiler.md §2.3 / §4.6): "this body
+      ## is needed NOW". A deferred unit's body is unsemmed until the module's
+      ## body pass runs, but the header pass can reach one before then — a
+      ## top-level `const x = f()` or `static:` block makes the VM compile `f`,
+      ## and `vmgen` goes through `transformBody`. That is the one place every
+      ## consumer of a semmed body passes through, so the demand is asked for
+      ## there rather than at each of sem's compile-time-evaluation entries,
+      ## where a missed one would be a miscompile.
+      ##
+      ## A closure, not the `{.nimcall.}` the hooks below are: running a unit
+      ## needs the module's `PContext`, and it nests, so `preparePContext` sets
+      ## it and `closePContext` puts the enclosing module's back.
     strongSemCheck*: proc (graph: ModuleGraph; owner: PSym; body: PNode) {.nimcall.}
     compatibleProps*: proc (graph: ModuleGraph; formal, actual: PType): bool {.nimcall.}
     idgen*: IdGenerator
@@ -178,9 +237,10 @@ type
     procGlobals*: seq[PNode]
     nifReplayActions*: Table[int32, seq[PNode]]  # module position -> replay actions for NIF
     nifExpansions*: Table[int32, seq[(PSym, TLineInfo)]]
-      # module position -> (template/macro sym, call-site info) for every expansion
-      # in that module. Templates/macros leave no trace in the sem'checked AST, so
-      # this side-channel (written into the `.bif`, see ast2nif) is what lets
+      # module position -> (template/macro/generic proc sym, call-site info) for every
+      # expansion in that module. Templates/macros leave no trace in the sem'checked AST
+      # (generic proc instantiations don't point to the original generic definition),
+      # so this side-channel (written into the `.bif`, see ast2nif) is what lets
       # `nim track --usages`/`--def` find them. Populated by `rememberExpansion`.
     cachedMods: IntSet
     hookClosure: IntSet # modules whose serialized hooks were already registered
@@ -198,10 +258,32 @@ type
                  close: TPassClose,
                  isFrontend: bool]
 
-proc resetForBackend*(g: ModuleGraph) =
-  g.compilerprocs = initStrTable()
+proc clearInstCaches*(g: ModuleGraph) =
+  ## Forgets all generic instances.
   g.typeInstCache.clear()
   g.procInstCache.clear()
+  g.typeInstIndex.clear()
+  g.procInstIndex.clear()
+  g.procBindingIndex.clear()
+
+proc clearInstCaches*(g: ModuleGraph; module: int) =
+  ## Forgets the instances of the generics that are declared in `module`.
+  template delKeys(tab, keyOf) =
+    var toDelete: seq[typeof(tab.keys)] = @[]
+    for k in tab.keys:
+      if keyOf(k).module == module: toDelete.add k
+    for k in toDelete: tab.del k
+  template id(k: ItemId): ItemId = k
+  template first(k: (ItemId, Hash)): ItemId = k[0]
+  delKeys(g.typeInstCache, id)
+  delKeys(g.procInstCache, id)
+  delKeys(g.typeInstIndex, first)
+  delKeys(g.procInstIndex, first)
+  delKeys(g.procBindingIndex, first)
+
+proc resetForBackend*(g: ModuleGraph) =
+  g.compilerprocs = initStrTable()
+  g.clearInstCaches()
   for a in mitems(g.attachedOps):
     a.clear()
   g.methodsPerGenericType.clear()
@@ -247,6 +329,31 @@ proc toBase64a(s: cstring, len: int): string =
     result.add cb64[a shr 2]
     result.add cb64[(a and 3) shl 4]
 
+when not defined(nimKochBootstrap):
+  proc materializeReexportedModule(g: ModuleGraph; mname, msuffix: string): PSym
+
+  proc moduleResolver(g: ModuleGraph): ModuleResolver =
+    result = proc(name, suffix: string): PSym =
+      materializeReexportedModule(g, name, suffix)
+
+proc prepareInterface(g: ModuleGraph; pos: int; hidden: bool) =
+  if hidden and g.config.cmd == cmdM:
+    # Private declarations and their order are outside the public fingerprint.
+    g.icImplDeps.incl pos
+  when not defined(nimKochBootstrap):
+    if (if hidden: g.ifaces[pos].hiddenPending else: g.ifaces[pos].publicPending):
+      # Resolving module aliases can grow g.ifaces. Build into a local before
+      # assigning the table, and keep it pending if the BIF is unavailable.
+      var tab = default(TStrTable)
+      if buildStoredInterface(ast.program, cachedModuleSuffix(g.config, FileIndex pos),
+                              hidden, tab, moduleResolver(g)):
+        if hidden:
+          g.ifaces[pos].interfHidden = move tab
+          g.ifaces[pos].hiddenPending = false
+        else:
+          g.ifaces[pos].interf = move tab
+          g.ifaces[pos].publicPending = false
+
 template interfSelect(iface: Iface, importHidden: bool): TStrTable =
   var ret = iface.interf.addr # without intermediate ptr, it creates a copy and compiler becomes 15x slower!
   if importHidden: ret = iface.interfHidden.addr
@@ -282,6 +389,7 @@ proc initModuleIter*(mi: var ModuleIter; g: ModuleGraph; m: PSym; name: PIdent):
   assert m.kind == skModule
   mi.modIndex = m.position
   mi.importHidden = optImportHidden in m.options
+  prepareInterface(g, mi.modIndex, mi.importHidden)
   result = initIdentIter(mi.ti, g.ifaces[mi.modIndex].interfSelect(mi.importHidden), name)
 
 proc nextModuleIter*(mi: var ModuleIter; g: ModuleGraph): PSym =
@@ -289,28 +397,59 @@ proc nextModuleIter*(mi: var ModuleIter; g: ModuleGraph): PSym =
 
 iterator allSyms*(g: ModuleGraph; m: PSym): PSym =
   let importHidden = optImportHidden in m.options
+  prepareInterface(g, m.position, importHidden)
   for s in g.ifaces[m.position].interfSelect(importHidden).data:
     if s != nil:
       yield s
 
-proc reexportedModuleSyms*(g: ModuleGraph; m: PSym): seq[(string, string)] =
-  ## (name, NIF module suffix) of MODULE syms in `m`'s interface — these are
-  ## re-exports (`import x; export x`, added by `reexportSym`) acting as
-  ## qualifiers (`m.x.sym`). Consumed by the NIF writer; semExport does not
-  ## put them into the nkExportStmt children, so the AST walk cannot see them.
+proc orderedInterface*(g: ModuleGraph; m: PSym; hidden = false): seq[PSym] =
+  ## Names are sorted; each identifier's symbols retain frontend lookup order.
+  ## Re-exporting must not depend on physical hash-table slots: a loaded table
+  ## can have a different layout while preserving every identifier's order.
   result = @[]
-  var seen = initIntSet()
+  prepareInterface(g, m.position, hidden)
+  let tab = if hidden: addr semtabAll(g, m) else: addr semtab(g, m)
+  var seen = initHashSet[int]()
+  var names: seq[PIdent] = @[]
+  for sym in items(tab[]):
+    if not seen.containsOrIncl(sym.name.id):
+      names.add sym.name
+  names.sort(proc(a, b: PIdent): int =
+    result = cmp(a.s[0], b.s[0])
+    if result == 0: result = cmpIgnoreStyle(a.s, b.s))
+  for name in names:
+    var it = default(TIdentIter)
+    var candidate = initIdentIter(it, tab[], name)
+    while candidate != nil:
+      result.add candidate
+      candidate = nextIdentIter(it, tab[])
+
+proc reexportedLocalSyms*(g: ModuleGraph; m: PSym): seq[ItemId] =
+  ## Symbols DEFINED in `m` that reached `m`'s interface through an explicit
+  ## `export s` rather than through a `*` marker on their declaration.
+  ##
+  ## `semExport` re-exports by `reexportSym`, which adds to the interface table
+  ## and does NOT set `sfExported` — so a symbol can be importable while its
+  ## declaration says otherwise. The NIF writer decides importability from
+  ## `sfExported` alone and therefore missed exactly these. `std/random` does it
+  ## (`proc initRand(): Rand` private, then `since (1, 5, 1): export initRand`),
+  ## which is why `--ic:on` could not compile anything that reached
+  ## `std/tempfiles` — `initRand()` was undeclared in the importer.
+  result = @[]
+  prepareInterface(g, m.position, false)
   for s in g.ifaces[m.position].interf.data:
-    if s != nil and s.kind == skModule and s.position != m.position and
-        not seen.containsOrIncl(s.position):
-      result.add (s.name.s, cachedModuleSuffix(g.config, FileIndex s.position))
+    if s != nil and s.kind != skModule and sfExported notin s.flags and
+        s.itemId.module == m.position:
+      result.add s.itemId
 
 proc someSym*(g: ModuleGraph; m: PSym; name: PIdent): PSym =
   let importHidden = optImportHidden in m.options
+  prepareInterface(g, m.position, importHidden)
   result = strTableGet(g.ifaces[m.position].interfSelect(importHidden), name)
 
 proc someSymAmb*(g: ModuleGraph; m: PSym; name: PIdent; amb: var bool): PSym =
   let importHidden = optImportHidden in m.options
+  prepareInterface(g, m.position, importHidden)
   var ti: TIdentIter = default(TIdentIter)
   result = initIdentIter(ti, g.ifaces[m.position].interfSelect(importHidden), name)
   if result != nil and nextIdentIter(ti, g.ifaces[m.position].interfSelect(importHidden)) != nil:
@@ -339,12 +478,97 @@ iterator procInstCacheItems*(g: ModuleGraph; s: PSym): PInstantiation =
     for t in mitems(x[]):
       yield t
 
+proc instTypeHash*(t: PType): Hash =
+  ## A hash of `t` that is equal for types that `compareTypes` with `dcEq`
+  ## considers the same: that requires the same kind after skipping aliases,
+  ## and for a static value that is an integer literal, the same value.
+  ## Everything else is deliberately left out of the hash.
+  if t == nil: return 0
+  var a = skipTypes(t, {tyAlias, tyInferred})
+  while a.kind == tyUserTypeClass and tfResolved in a.flags:
+    a = skipTypes(a.last, {tyAlias, tyInferred})
+  result = hash(ord(a.kind))
+  if a.kind == tyStatic and a.n != nil:
+    if a.n.kind in nkSignedIntLiterals:
+      result = result !& hash(1) !& hash(a.n.intVal)
+    elif a.n.kind in nkUnsignedIntLiterals:
+      result = result !& hash(2) !& hash(a.n.intVal)
+  result = !$result
+
+proc concreteTypesHash*(inst: TInstantiation): Hash =
+  ## Equal for instantiations that `sameInstantiation` considers the same.
+  result = hash(inst.concreteTypes.len)
+  for t in inst.concreteTypes:
+    result = result !& instTypeHash(t)
+  result = !$result
+
+proc bindingHash*(key: ItemId; value: PType): Hash {.inline.} =
+  ## The hash of a binding snapshot is the sum of the hashes of its bindings,
+  ## so that it does not depend on the order of the bindings.
+  !$(hash(key) !& instTypeHash(value))
+
+proc bindingsHash(inst: PInstantiation): Hash =
+  result = 0
+  for b in inst.bindings:
+    result = result +% bindingHash(b.key, b.value)
+
+proc typeInstHash(t: PType): Hash {.inline.} =
+  # `searchInstTypes` compares only as many arguments as the searched type
+  # has, so only the first argument can take part in the hash:
+  instTypeHash(t[FirstGenericParamAt])
+
+proc indexTypeInst*(g: ModuleGraph; generic: PSym; inst: PType) =
+  ## Makes the cached instance `inst` of `generic` visible to
+  ## `typeInstCandidates`; it must have its generic arguments by now.
+  g.typeInstIndex.mgetOrPut((generic.itemId, typeInstHash(inst)), @[]).add inst
+
+proc addTypeInst*(g: ModuleGraph; generic: PSym; inst: PType) =
+  ## Adds `inst` to the instances of the generic type `generic`. An instance
+  ## that does not have its generic arguments yet (it is cached early for
+  ## recursive instantiations) cannot match a lookup yet and has to be passed
+  ## to `indexTypeInst` once it does.
+  g.typeInstCache.mgetOrPut(generic.itemId, @[]).add inst
+  if inst.kidsLen > FirstGenericParamAt:
+    indexTypeInst(g, generic, inst)
+
+proc addProcInst*(g: ModuleGraph; generic: PSym; inst: PInstantiation) =
+  ## Adds the complete instantiation `inst` of the generic `generic`.
+  g.procInstCache.mgetOrPut(generic.itemId, @[]).add inst
+  g.procInstIndex.mgetOrPut((generic.itemId, concreteTypesHash(inst[])), @[]).add inst
+  if inst.bindings.len > 0:
+    # an empty snapshot never matches, see `sameBindingSnapshot`
+    g.procBindingIndex.mgetOrPut((generic.itemId, bindingsHash(inst)), @[]).add inst
+
+iterator typeInstCandidates*(g: ModuleGraph; s: PSym; key: PType): PType =
+  ## Yields the instances of the generic type `s` that may match `key`.
+  if key.kidsLen <= FirstGenericParamAt:
+    for t in typeInstCacheItems(g, s): yield t
+  else:
+    let k = (s.itemId, typeInstHash(key))
+    if g.typeInstIndex.contains(k):
+      let bucket = addr(g.typeInstIndex[k])
+      for t in bucket[]: yield t
+
+iterator procInstCandidates*(g: ModuleGraph; s: PSym; entry: TInstantiation): PInstantiation =
+  ## Yields the instances of the generic `s` that may be the same as `entry`.
+  let k = (s.itemId, concreteTypesHash(entry))
+  if g.procInstIndex.contains(k):
+    let bucket = addr(g.procInstIndex[k])
+    for inst in bucket[]: yield inst
+
+iterator procBindingCandidates*(g: ModuleGraph; s: PSym; h: Hash): PInstantiation =
+  ## Yields the instances of the generic `s` whose binding snapshot has the
+  ## hash `h` (see `bindingHash`).
+  let k = (s.itemId, h)
+  if g.procBindingIndex.contains(k):
+    let bucket = addr(g.procBindingIndex[k])
+    for inst in bucket[]: yield inst
 
 proc getAttachedOp*(g: ModuleGraph; t: PType; op: TTypeAttachedOp): PSym =
   ## returns the requested attached operation for type `t`. Can return nil
   ## if no such operation exists.
-  if g.attachedOps[op].contains(t.itemId):
-    result = g.attachedOps[op][t.itemId]
+  if g.attachedOps[op].contains(t.bindingId):
+    result = g.attachedOps[op][t.bindingId]
   elif g.config.cmd in {cmdNifC, cmdM}:
     # Fall back to key-based lookup for NIF-loaded hooks
     let key = typeKey(t, g.config, loadTypeCallback, loadSymCallback)
@@ -373,7 +597,7 @@ proc setAttachedOp*(g: ModuleGraph; module: int; t: PType; op: TTypeAttachedOp; 
     # references derived env-field syms that no module's NIF defines
     if g.loadedOps[op].getOrDefault(key) == nil:
       g.loadedOps[op][key] = value
-    g.attachedOps[op][t.itemId] = value
+    g.attachedOps[op][t.bindingId] = value
     return
   let existing = g.loadedOps[op].getOrDefault(key)
   if existing == nil:
@@ -411,7 +635,7 @@ proc setAttachedOp*(g: ModuleGraph; module: int; t: PType; op: TTypeAttachedOp; 
         break
     if not updated:
       g.opsLog.add LogEntry(kind: HookEntry, op: op, module: module, key: key, sym: value)
-  g.attachedOps[op][t.itemId] = value
+  g.attachedOps[op][t.bindingId] = value
 
 proc setAttachedOp*(g: ModuleGraph; module: int; typeId: ItemId; op: TTypeAttachedOp; value: PSym) =
   ## Overload that takes ItemId directly, useful for registering hooks from NIF index.
@@ -419,7 +643,7 @@ proc setAttachedOp*(g: ModuleGraph; module: int; typeId: ItemId; op: TTypeAttach
 
 proc setAttachedOpPartial*(g: ModuleGraph; module: int; t: PType; op: TTypeAttachedOp; value: PSym) =
   ## we also need to record this to the packed module.
-  g.attachedOps[op][t.itemId] = value
+  g.attachedOps[op][t.bindingId] = value
 
 proc completePartialOp*(g: ModuleGraph; module: int; t: PType; op: TTypeAttachedOp; value: PSym) {.inline.} =
   discard
@@ -432,10 +656,6 @@ proc addDispatchers*(g: ModuleGraph, value: PSym) =
   # TODO: add it for packed modules
   g.dispatchers.add value
 
-iterator resolveLazySymSeq(g: ModuleGraph, list: var seq[PSym]): PSym =
-  for it in list.mitems:
-    yield it
-
 proc setMethodsPerType*(g: ModuleGraph; id: ItemId, methods: seq[PSym]) =
   # TODO: add it for packed modules
   g.methodsPerType[id] = methods
@@ -445,19 +665,19 @@ proc addNifReplayAction*(g: ModuleGraph; module: int32; n: PNode) =
   g.nifReplayActions.mgetOrPut(module, @[]).add n
 
 iterator getMethodsPerType*(g: ModuleGraph; t: PType): PSym =
-  if g.methodsPerType.contains(t.itemId):
-    for it in mitems g.methodsPerType[t.itemId]:
+  if g.methodsPerType.contains(t.bindingId):
+    for it in mitems g.methodsPerType[t.bindingId]:
       yield it
 
 proc getToStringProc*(g: ModuleGraph; t: PType): PSym =
-  result = g.enumToStringProcs.getOrDefault(t.itemId)
+  result = g.enumToStringProcs.getOrDefault(t.bindingId)
   if result == nil and g.config.cmd in {cmdNifC, cmdM}:
     let key = typeKey(t, g.config, loadTypeCallback, loadSymCallback)
     result = g.loadedEnumToStringProcs.getOrDefault(key)
   assert result != nil
 
 proc setToStringProc*(g: ModuleGraph; t: PType; value: PSym) =
-  g.enumToStringProcs[t.itemId] = value
+  g.enumToStringProcs[t.bindingId] = value
   let key = typeKey(t, g.config, loadTypeCallback, loadSymCallback)
   # Stamp with the module that owns the generated proc, not the enum's def
   # module: the def module's process may never have generated it (same
@@ -465,12 +685,12 @@ proc setToStringProc*(g: ModuleGraph; t: PType; value: PSym) =
   g.opsLog.add LogEntry(kind: EnumToStrEntry, module: value.itemId.module.int, key: key, sym: value)
 
 iterator methodsForGeneric*(g: ModuleGraph; t: PType): (int, PSym) =
-  if g.methodsPerGenericType.contains(t.itemId):
-    for it in mitems g.methodsPerGenericType[t.itemId]:
+  if g.methodsPerGenericType.contains(t.bindingId):
+    for it in mitems g.methodsPerGenericType[t.bindingId]:
       yield (it[0], it[1])
 
 proc addMethodToGeneric*(g: ModuleGraph; module: int; t: PType; col: int; m: PSym) =
-  g.methodsPerGenericType.mgetOrPut(t.itemId, @[]).add (col, m)
+  g.methodsPerGenericType.mgetOrPut(t.bindingId, @[]).add (col, m)
   let key = typeKey(t, g.config, loadTypeCallback, loadSymCallback)
   let ownerModule = if t.sym != nil: t.sym.itemId.module.int else: module
   g.opsLog.add LogEntry(kind: MethodEntry, module: ownerModule, key: key, sym: m)
@@ -484,6 +704,49 @@ proc logMethodDef*(g: ModuleGraph; s: PSym) =
   if g.config.cmd in {cmdNifC, cmdM}:
     g.opsLog.add LogEntry(kind: MethodEntry, module: s.itemId.module.int,
                           key: "", sym: s)
+
+proc logCppMember*(g: ModuleGraph; s: PSym) =
+  ## Log a C++ `{.member.}`/`{.virtual.}`/`{.constructor.}` registration (and the
+  ## `importcpp` default-initializer flavour) so the NIF backend can rebuild
+  ## `memberProcsPerType`/`initializersPerType`, which live only in the sem
+  ## process. Without them the per-module backend emitted the struct WITHOUT its
+  ## in-class member declarations and the out-of-class definitions did not match
+  ## ("no declaration matches 'void Doo::memberProc()'").
+  ##
+  ## No type key: `replayCppMember` re-derives the type from the routine's
+  ## signature exactly as `semCppMember` does, so nothing has to survive the
+  ## round trip except the routine itself.
+  if g.config.cmd in {cmdNifC, cmdM}:
+    g.opsLog.add LogEntry(kind: CppMemberEntry, module: s.itemId.module.int,
+                          key: "", sym: s)
+
+proc replayCppMember*(g: ModuleGraph; s: PSym) =
+  ## Inverse of `logCppMember`, mirroring `semstmts.semCppMember`'s derivation.
+  if s == nil or s.typ == nil: return
+  if sfImportc notin s.flags:
+    var typ = if sfConstructor in s.flags: s.typ.returnType else: s.typ.firstParamType
+    if typ != nil and typ.kind == tyPtr and sfConstructor notin s.flags:
+      typ = typ.elementType
+    if typ != nil and typ.kind == tyObject:
+      let procs = addr g.memberProcsPerType.mgetOrPut(typ.bindingId, @[])
+      for prc in procs[]:
+        if prc == s: return
+      procs[].add s
+  else:
+    let typ = s.typ.returnType
+    if typ != nil and typ.kind == tyObject and
+        typ.bindingId notin g.initializersPerType and s.typ.n != nil:
+      # The default values sem read off the `nkIdentDefs` live on the param syms.
+      var call = newTree(nkCall, newSymNode(s))
+      var isInitializer = s.typ.n.len > 1
+      for i in 1 ..< s.typ.n.len:
+        let p = s.typ.n[i]
+        if p.kind != nkSym or p.sym.ast == nil or p.sym.ast.kind == nkEmpty:
+          isInitializer = false
+          break
+        call.add p.sym.ast
+      if isInitializer:
+        g.initializersPerType[typ.bindingId] = call
 
 proc registerLoadedMethod*(g: ModuleGraph; m: PSym) =
   ## Rebuild the dispatch buckets from a serialized method registration.
@@ -526,12 +789,6 @@ proc logGenericInstance*(g: ModuleGraph; inst: PSym) =
     let ownerModule = inst.itemId.module.int
     g.opsLog.add LogEntry(kind: GenericInstEntry, module: ownerModule, sym: inst)
 
-const
-  InstanceDisambBit* = 0x4000_0000'i32
-    ## Set in the `disamb` of routine instances whose value is content-derived
-    ## (see `setInstanceDisamb`); keeps them disjoint from the small counter
-    ## range ordinary symbols draw from, so the NIF name `name.disamb.module`
-    ## stays collision-free within a module.
 
 proc setInstanceDisamb*(g: ModuleGraph; inst, generic: PSym;
                         concreteTypes: openArray[PType]) =
@@ -569,12 +826,6 @@ proc setInstanceDisamb*(g: ModuleGraph; inst, generic: PSym;
       g.instDisambs[probe] = inst.itemId
       break
   inst.disamb = h
-
-const
-  HookDisambBit* = 0x2000_0000'i32
-    ## Set in the `disamb` of synthesized type-bound operators and `$enum`
-    ## procs whose value is content-derived (see `setHookDisamb`); disjoint
-    ## from both the small counter range and the `InstanceDisambBit` range.
 
 proc setHookDisamb*(g: ModuleGraph; hook: PSym; opName: string; typ: PType) =
   ## Under IC, replace a synthesized hook's counter-based `disamb` with a
@@ -642,6 +893,29 @@ proc loadCompilerProc*(g: ModuleGraph; name: string): PSym =
             strTableAdd(g.compilerprocs, result)
             return result
 
+        # `nim nifc`: a module loaded from a NIF is named by its mangled suffix
+        # (`thrkxstl4`), not by its source name, and its file index resolves to
+        # that suffix too — so the `"threadpool"` match below can never fire and
+        # `spawn`, expanded at codegen time, died on `system module needs:
+        # nimArgsPassingDone`. The backend loads the WHOLE program before
+        # codegen starts, so just consult every loaded module's index; a miss is
+        # final for the rest of the process (nothing more gets loaded) and is
+        # remembered, because `getCompilerProc` is also used as a mere presence
+        # probe and would otherwise rescan every index on every call.
+        if g.config.cmd == cmdNifC:
+          if name in g.missingCompilerProcs: return nil
+          for moduleIdx in 0..<g.ifaces.len:
+            let module = g.ifaces[moduleIdx].module
+            if module == nil or module.position.FileIndex == systemFileIdx: continue
+            if not fileExists(toNifFilename(g.config, module.position.FileIndex)):
+              continue
+            result = tryResolveCompilerProc(ast.program, name, module.position.FileIndex)
+            if result != nil:
+              strTableAdd(g.compilerprocs, result)
+              return result
+          g.missingCompilerProcs.incl name
+          return nil
+
         # Try threadpool module (some compilerprocs like FlowVar are there)
         # Find threadpool module by searching loaded modules
         for moduleIdx in 0..<g.ifaces.len:
@@ -668,10 +942,6 @@ proc hash*(u: SigHash): Hash =
 
 proc hash*(x: FileIndex): Hash {.borrow.}
 
-template getPContext(): untyped =
-  when c is PContext: c
-  else: c.c
-
 when defined(nimsuggest):
   template onUse*(info: TLineInfo; s: PSym; isGenericInstance = false) = discard
   template onDefResolveForward*(info: TLineInfo; s: PSym) = discard
@@ -691,18 +961,16 @@ proc createMagic*(g: ModuleGraph; idgen: IdGenerator; name: string, m: TMagic): 
 proc createMagic(g: ModuleGraph; name: string, m: TMagic): PSym =
   result = createMagic(g, g.idgen, name, m)
 
-proc uniqueModuleName*(conf: ConfigRef; m: PSym): string =
+proc uniqueModuleName*(conf: ConfigRef; m: PSym; path: AbsoluteFile): string =
   ## The unique module name is guaranteed to only contain {'A'..'Z', 'a'..'z', '0'..'9', '_'}
   ## so that it is useful as a C identifier snippet.
-  let fid = FileIndex(m.position)
-  let path = AbsoluteFile toFullPath(conf, fid)
   var isLib = false
   var rel = ""
   if path.string.startsWith(conf.libpath.string):
     isLib = true
-    rel = relativeTo(path, conf.libpath).string
+    rel = conf.relativeTo(path, conf.libpath).string
   else:
-    rel = relativeTo(path, conf.projectPath).string
+    rel = conf.relativeTo(path, conf.projectPath).string
 
   if not isLib and not belongsToProjectPackage(conf, m):
     # special handlings for nimble packages
@@ -733,6 +1001,27 @@ proc uniqueModuleName*(conf: ConfigRef; m: PSym): string =
       # We mangle upper letters too so that there cannot
       # be clashes with our special meanings of 'Z' and 'O'
       result.addInt ord(c)
+
+proc uniqueModuleName*(conf: ConfigRef; m: PSym): string =
+  uniqueModuleName(conf, m, AbsoluteFile toFullPath(conf, FileIndex(m.position)))
+
+proc loadsFromNif*(g: ModuleGraph; fileIdx: FileIndex): bool =
+  ## `nim m` loads an import from its precompiled NIF file. The members of the
+  ## current strongly-connected import group (`--icGroup`) are mutually
+  ## recursive with the main module and have no precompiled NIF yet, so they
+  ## are compiled from source in this same process.
+  when defined(nimKochBootstrap):
+    result = false
+  else:
+    result = g.config.cmd == cmdM and
+      not g.withinSystem and
+      not g.config.isDefined("nimscript") and
+      (g.config.icGroup.len == 0 or
+       toFullPath(g.config, fileIdx) notin g.config.icGroup)
+
+proc inSameCycleGroup*(g: ModuleGraph; a, b: FileIndex): bool =
+  let ga = g.cycleGroups.getOrDefault(a, InvalidFileIdx)
+  result = ga != InvalidFileIdx and ga == g.cycleGroups.getOrDefault(b, InvalidFileIdx)
 
 proc registerModule*(g: ModuleGraph; m: PSym) =
   assert m != nil
@@ -777,6 +1066,7 @@ proc initModuleGraphFields(result: ModuleGraph) =
   result.importDeps = initTable[FileIndex, seq[FileIndex]]()
   result.ifaces = @[]
   result.importStack = @[]
+  result.cycleGroups = initTable[FileIndex, FileIndex]()
   result.inclToMod = initTable[FileIndex, FileIndex]()
   result.owners = @[]
   result.suggestSymbols = initTable[FileIndex, SuggestFileSymbolDatabase]()
@@ -834,6 +1124,13 @@ proc recordIcImplDep*(g: ModuleGraph; s: PSym) =
   if g.config.cmd == cmdM and s != nil and s.kind in routineKinds and
      s.itemId.module >= 0 and not isBackendMinted(s.itemId):
     g.icImplDeps.incl module(s.itemId).int
+
+proc recordIcImplDep*(g: ModuleGraph; t: PType) =
+  ## Reusing a generic type instance embeds its defining module's type ID.
+  ## A body edit can change that ID without changing the interface cookie.
+  if g.config.cmd == cmdM and t != nil and t.itemId.module >= 0 and
+     not isBackendMinted(t.itemId):
+    g.icImplDeps.incl module(t.itemId).int
 
 proc dependsOn(a, b: int): int {.inline.} = (a shl 15) + b
 
@@ -916,6 +1213,7 @@ proc needsCompilation*(g: ModuleGraph, fileIdx: FileIndex): bool =
       return true
 
 proc getBody*(g: ModuleGraph; s: PSym): PNode {.inline.} =
+  if g.config.cmd == cmdNifC: g.icBodyDeps.incl s.itemId.module
   result = s.ast[bodyPos]
   if result != nil and nfLazyBody in result.flags and forceLazyBodyHook != nil:
     # Sanctioned body-access gate (see astdef.bodyPos): materialize the deferred
@@ -948,6 +1246,8 @@ when not defined(nimKochBootstrap):
           g.loadedOps[x.op][x.key] = x.sym
       of EnumToStrEntry:
         g.loadedEnumToStringProcs[x.key] = x.sym
+      of CppMemberEntry:
+        replayCppMember(g, x.sym)
       of MethodEntry:
         # only `methodDef` registrations (empty key) rebuild dispatch
         # buckets; the `addMethodToGeneric` flavor (typeKey key) announces
@@ -978,7 +1278,13 @@ when not defined(nimKochBootstrap):
       var isKnownFile = false
       let fileIdx = g.config.registerNifSuffix(string suffix, isKnownFile)
       if not g.hookClosure.containsOrIncl(fileIdx.int):
-        let precomp = loadNifModule(ast.program, suffix, interf, interfHidden, {})
+        # `SkipInterfaceTables`: `interf`/`interfHidden` here are scratch tables
+        # shared by every iteration and never read — this module is a
+        # dep-of-a-dep, so none of its symbols are visible to the module being
+        # semchecked. Building them called `loadSymFromIndexEntry` for every
+        # index entry of every closure member.
+        let precomp = loadNifModule(ast.program, suffix, interf, interfHidden,
+                                    {SkipInterfaceTables})
         registerLoadedHooks(g, precomp.logOps)
         # Record this transitively-loaded module so the sem driver applies its
         # VM-level load effects (macro-cache replay + `{.compileTime.}` global init)
@@ -1002,11 +1308,11 @@ when not defined(nimKochBootstrap):
         # both `secp` and `secp256k1`, proc offer). Direct-only rebuild left the
         # deep offer invisible when the clean instance lives a transitive hop away.
         for off in precomp.typeOffers:
-          g.typeInstCache.mgetOrPut(off.generic.itemId, @[]).add off.inst
+          g.addTypeInst(off.generic, off.inst)
         for off in precomp.genericOffers:
-          g.procInstCache.mgetOrPut(off.generic.itemId, @[]).add PInstantiation(
+          g.addProcInst(off.generic, PInstantiation(
             sym: off.inst, concreteTypes: off.concreteTypes,
-            genericParamsCount: off.genericParamsCount, compilesId: 0)
+            genericParamsCount: off.genericParamsCount, compilesId: 0))
         for d in precomp.deps: stack.add d
 
   proc materializeReexportedModule(g: ModuleGraph; mname, msuffix: string): PSym =
@@ -1023,24 +1329,25 @@ when not defined(nimKochBootstrap):
         g.ifaces[fIdx.int].module.name.s == mname:
       # properly registered already (directly imported earlier): reuse it
       return g.ifaces[fIdx.int].module
+    g.icQualModules.withValue(fIdx.int, aliases):
+      for m in aliases[]:
+        if m.name.s == mname: return m
+    let firstAlias = not g.icQualModules.hasKey(fIdx.int)
     result = PSym(kindImpl: skModule, itemId: itemId(int32(fIdx), 0'i32),
                   name: getIdent(g.cache, mname),
                   infoImpl: newLineInfo(fIdx, 1, 1),
                   positionImpl: int(fIdx))
     setOwner(result, getPackage(g.config, g.cache, fIdx))
-    if g.ifaces[fIdx.int].module == nil and
-        not g.icQualIfaces.containsOrIncl(fIdx.int):
+    g.icQualModules.mgetOrPut(fIdx.int, @[]).add result
+    if firstAlias and g.ifaces[fIdx.int].module == nil:
       var interf = initStrTable()
       var interfHidden = initStrTable()
       let precomp = loadNifModule(ast.program, ModuleSuffix(msuffix),
-                                  interf, interfHidden, {})
-      # chains: the re-exported module may itself re-export modules
-      for (n2, s2) in precomp.reexportedModules:
-        let inner = materializeReexportedModule(g, n2, s2)
-        if inner != nil:
-          strTableAdd(interf, inner)
+                                  interf, interfHidden, {}, moduleResolver(g))
+      for off in precomp.offeredNames: g.icOfferedInstances.incl off.inst
       g.ifaces[fIdx.int].interf = interf
       g.ifaces[fIdx.int].interfHidden = interfHidden
+      g.ifaces[fIdx.int].hiddenPending = true
 
   proc moduleFromNifFile*(g: ModuleGraph; fileIdx: FileIndex;
                           flags: set[LoadFlag] = {}): PrecompiledModule =
@@ -1073,30 +1380,59 @@ when not defined(nimKochBootstrap):
     setOwner(m, getPackage(g.config, g.cache, fileIdx))
     # Register module in graph
     registerModule(g, m)
+    # ... and, in the BACKEND, bind its NIF name to THIS symbol before anything
+    # in the file is decoded, so the loader never mints a second `skModule` for
+    # it (see `registerModuleSelfSym`). Backend-only: under `nim m` a module is
+    # loaded for its INTERFACE, and re-pointing the owner slot of every loaded
+    # symbol at the freshly built module sym changes what sem sees for an
+    # imported routine — `times.toDateTimeByWeek` then lost its inferred
+    # `raises` and the importer failed with "can raise an unlisted exception".
+    if g.config.cmd == cmdNifC:
+      registerModuleSelfSym(ast.program, cachedModuleSuffix(g.config, fileIdx), m)
 
-    result = loadNifModule(ast.program, fileIdx,
-                           g.ifaces[fileIdx.int].interf,
-                           g.ifaces[fileIdx.int].interfHidden, flags)
+    # Resolving module aliases can grow g.ifaces. Keep the tables local until
+    # loading finishes so no var argument points into a reallocated sequence.
+    var interf = initStrTable()
+    var interfHidden = initStrTable()
+    let lazyPublic = g.config.cmd == cmdNifC and AlwaysLoadInterface notin flags
+    let loadFlags = if lazyPublic: flags + {SkipInterfaceTables} else: flags
+    result = loadNifModule(ast.program, fileIdx, interf, interfHidden, loadFlags, moduleResolver(g))
+    g.ifaces[fileIdx.int].publicPending = lazyPublic
+    g.ifaces[fileIdx.int].interf = move interf
+    g.ifaces[fileIdx.int].interfHidden = move interfHidden
+    # The full interface stays lazy until `prepareInterface` is asked for it.
+    g.ifaces[fileIdx.int].hiddenPending = true
     result.module = m
-    for (mname, msuffix) in result.reexportedModules:
-      let ms = materializeReexportedModule(g, mname, msuffix)
-      if ms != nil:
-        strTableAdd(g.ifaces[fileIdx.int].interf, ms)
+    # Restore the module symbol's persisted flags (see ast2nif `(modflags)`);
+    # `cgen.genTopLevelStmt` gates the destructor pass on `sfInjectDestructors`.
+    if (result.moduleFlags and ModFlagInjectDestructors) != 0:
+      m.incl sfInjectDestructors
     # Re-establish include->module mapping so nimsuggest's `parentModule` can map
     # a query in an included file back to this (NIF-loaded) module and recompile
     # it, exactly as it does for a from-source module. Without this the include
     # relationship is invisible for NIF-served modules.
     for incPath in result.includes:
       g.addIncludeDep(fileIdx, fileInfoIdx(g.config, AbsoluteFile incPath))
+    # Hot code reloading lists every module's imports in its library
+    # (`cgen.registerModuleToMain`); a from-source compile records them as sem
+    # imports (`importPipelineModule`). A backend process does no sem, so take
+    # them from the NIF. Backend only: under `nim m` the table is this
+    # process's own sem result and is written out as `.s.deps`.
+    if g.config.hcrOn and g.config.cmd == cmdNifC:
+      for dep in result.deps:
+        var isKnownFile = false
+        let depIdx = registerNifSuffix(g.config, dep.string, isKnownFile)
+        let deps = addr g.importDeps.mgetOrPut(fileIdx, @[])
+        if depIdx notin deps[]: deps[].add depIdx
 
     # Rebuild `procInstCache` from this module's generic-instance OFFERS so a
     # consumer's `genericCacheGet` finds the instance and SKIPS re-running
     # `instantiateBody` in its own module scope (which lacks symbols visible only
     # at the generic's definition site — see ast2nif's `(offer …)`).
     for off in result.genericOffers:
-      g.procInstCache.mgetOrPut(off.generic.itemId, @[]).add PInstantiation(
+      g.addProcInst(off.generic, PInstantiation(
         sym: off.inst, concreteTypes: off.concreteTypes,
-        genericParamsCount: off.genericParamsCount, compilesId: 0)
+        genericParamsCount: off.genericParamsCount, compilesId: 0))
 
     # Rebuild `typeInstCache` from this module's generic TYPE-instance OFFERS so a
     # consumer's `searchInstTypes` reuses the baked instance (e.g. an SSZ
@@ -1104,7 +1440,11 @@ when not defined(nimKochBootstrap):
     # rather than re-instantiating it with a divergent bound — see ast2nif's
     # `(toffer …)`. Keyed by the generic body sym's itemId, as `searchInstTypes`.
     for off in result.typeOffers:
-      g.typeInstCache.mgetOrPut(off.generic.itemId, @[]).add off.inst
+      g.addTypeInst(off.generic, off.inst)
+
+    # The backend loads offers by name only; `cgen.homeEmitsInstance` asks them.
+    for off in result.offeredNames:
+      g.icOfferedInstances.incl off.inst
 
     # Mark module as cached
     g.cachedMods.incl fileIdx.int
@@ -1125,7 +1465,7 @@ when not defined(nimKochBootstrap):
         discard "dispatch buckets already rebuilt by registerLoadedHooks"
       of GenericInstEntry:
         raiseAssert "GenericInstEntry should not be in the NIF index"
-      of HookEntry, EnumToStrEntry:
+      of HookEntry, EnumToStrEntry, CppMemberEntry:
         discard "already done by registerLoadedHooks"
     # Register methods per type from NIF index
     discard "todo"
@@ -1208,6 +1548,13 @@ proc belongsToStdlib*(graph: ModuleGraph, sym: PSym): bool =
   # `nim c` build (system compiled from source) the ids match too, so this is a
   # no-op there.
   sym.getPackageSymbol.name.id == graph.systemModule.getPackageSymbol.name.id
+
+proc suggestDataComplete*(g: ModuleGraph; fileIdx: FileIndex): bool =
+  g.suggestSymbols.getOrDefault(fileIdx).isComplete
+
+proc setSuggestDataComplete*(g: ModuleGraph; fileIdx: FileIndex; complete: bool) =
+  g.suggestSymbols.mgetOrPut(fileIdx, newSuggestFileSymbolDatabase(fileIdx,
+    optIdeExceptionInlayHints in g.config.globalOptions)).isComplete = complete
 
 proc fileSymbols*(graph: ModuleGraph, fileIdx: FileIndex): SuggestFileSymbolDatabase =
   result = graph.suggestSymbols.getOrDefault(fileIdx, newSuggestFileSymbolDatabase(fileIdx, optIdeExceptionInlayHints in graph.config.globalOptions))

@@ -12,7 +12,7 @@
 import std / tables
 
 import ast, astalgo, msgs, types, magicsys, semdata, renderer, options,
-  lineinfos, modulegraphs, layeredtable
+  lineinfos, modulegraphs, layeredtable, nversion, int128
 
 when defined(nimPreviewSlimSystem):
   import std/assertions
@@ -23,13 +23,39 @@ proc checkPartialConstructedType(conf: ConfigRef; info: TLineInfo, t: PType) =
   if t.kind in {tyVar, tyLent} and t.elementType.kind in {tyVar, tyLent}:
     localError(conf, info, "type 'var var' is not allowed")
 
+proc typeClassContains*(t, x: PType; depth = 0): bool =
+  ## does the type class `t` (`A | B`, `A and B`, `not A`) contain `x` as
+  ## one of its alternatives?
+  result = false
+  if depth > 100: return true
+  for k in t.kids:
+    let k = k.skipTypes({tyAlias})
+    if k == x or (k.kind in {tyOr, tyAnd, tyNot} and typeClassContains(k, x, depth+1)):
+      return true
+
 proc checkConstructedType*(conf: ConfigRef; info: TLineInfo, typ: PType) =
-  var t = typ.skipTypes({tyDistinct})
+  var t = typ
+  var seen: seq[PType] = @[]
+  while t.kind == tyDistinct:
+    # `type x = distinct x` would make `skipTypes` loop forever (#5282)
+    for s in seen:
+      if s == t:
+        localError(conf, info, "illegal recursion in type '" & typeToString(typ) & "'")
+        return
+    seen.add t
+    t = t.skipModifier
   if t.kind in tyTypeClasses: discard
   elif t.kind in {tyVar, tyLent} and t.elementType.kind in {tyVar, tyLent}:
     localError(conf, info, "type 'var var' is not allowed")
   elif computeSize(conf, t) == szIllegalRecursion or isRecursiveStructuralType(t):
     localError(conf, info, "illegal recursion in type '" & typeToString(t) & "'")
+  elif (let st = t.skipTypes({tyGenericInst, tyAlias, tySink}); st.kind == tySet) and
+      st.elementType.kind notin {tyGenericParam, tyError} and
+      isOrdinalType(st.elementType, allowEnumWithHoles = true) and
+      lengthOrd(conf, st.elementType) > toInt128(MaxSetElements):
+    # (#8141)
+    localError(conf, info, "set is too large; use `std/sets` for ordinal " &
+      "types with more than 2^16 elements")
 
 proc searchInstTypes*(g: ModuleGraph; key: PType): PType =
   result = nil
@@ -37,8 +63,10 @@ proc searchInstTypes*(g: ModuleGraph; key: PType): PType =
   if not (genericTyp.kind == tyGenericBody and
       genericTyp.sym != nil): return
 
-  for inst in typeInstCacheItems(g, genericTyp.sym):
-    if inst.id == key.id: return inst
+  for inst in typeInstCandidates(g, genericTyp.sym, key):
+    if inst.id == key.id:
+      g.recordIcImplDep(inst)
+      return inst
     if inst.kidsLen < key.kidsLen:
       # XXX: This happens for prematurely cached
       # types such as Channel[empty]. Why?
@@ -55,14 +83,33 @@ proc searchInstTypes*(g: ModuleGraph; key: PType): PType =
                             flags = {ExactGenericParams, PickyCAliases}):
           break matchType
 
+      g.recordIcImplDep(inst)
       return inst
 
-proc cacheTypeInst(c: PContext; inst: PType) =
+proc isTypeClassAlias(genericBody: PType): bool =
+  ## Is it a generic type class like `Foo[T] = seq[T] or set[T]`, or an alias
+  ## of one like `Bar[T] = Foo[T]`? The generic arguments do not determine
+  ## what an instantiation of it is bound to.
+  var t = genericBody
+  var seen: seq[PType] = @[]
+  while t.kind == tyGenericBody:
+    # `type A[T] = A[T]` is illegal but not reported yet:
+    if t in seen: return false
+    seen.add t
+    t = t.typeBodyImpl.skipTypes({tyAlias})
+    if t.kind in {tyGenericInvocation, tyGenericInst}: t = t.genericHead
+  result = t.kind in {tyBuiltInTypeClass, tyCompositeTypeClass, tyAnd, tyOr,
+                      tyNot, tyAnything}
+
+proc cacheTypeInst(c: PContext; inst: PType): bool =
+  ## Returns whether `inst` was cached.
   let gt = inst[0]
   let t = if gt.kind == tyGenericBody: gt.typeBodyImpl else: gt
-  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses:
-    return
+  if t.kind in {tyStatic, tyError, tyGenericParam} + tyTypeClasses or
+      isTypeClassAlias(gt):
+    return false
   addToGenericCache(c, gt.sym, inst)
+  result = true
 
 type
   TReplTypeVars* = object
@@ -79,6 +126,9 @@ type
     isReturnType*: bool
     owner*: PSym              # where this instantiation comes from
     recursionLimit: int
+    probing*: bool            # probing instantiation (e.g. overload resolution):
+                              # don't emit diagnostics on failure; signal
+                              # failure via errorType/nil return instead
 
 proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): PType
 proc replaceTypeVarsS(cl: var TReplTypeVars, s: PSym, t: PType): PSym
@@ -180,35 +230,6 @@ proc prepareNode*(cl: var TReplTypeVars, n: PNode): PNode =
     for i in 0..<n.safeLen:
       result.add(prepareNode(cl, n[i]))
 
-proc isTypeParam(n: PNode): bool =
-  # XXX: generic params should use skGenericParam instead of skType
-  return n.kind == nkSym and
-         (n.sym.kind == skGenericParam or
-           (n.sym.kind == skType and sfFromGeneric in n.sym.flags))
-
-when false: # old workaround
-  proc reResolveCallsWithTypedescParams(cl: var TReplTypeVars, n: PNode): PNode =
-    # This is needed for tuninstantiatedgenericcalls
-    # It's possible that a generic param will be used in a proc call to a
-    # typedesc accepting proc. After generic param substitution, such procs
-    # should be optionally instantiated with the correct type. In order to
-    # perform this instantiation, we need to re-run the generateInstance path
-    # in the compiler, but it's quite complicated to do so at the moment so we
-    # resort to a mild hack; the head symbol of the call is temporary reset and
-    # overload resolution is executed again (which may trigger generateInstance).
-    if n.kind in nkCallKinds and sfFromGeneric in n[0].sym.flags:
-      var needsFixing = false
-      for i in 1..<n.safeLen:
-        if isTypeParam(n[i]): needsFixing = true
-      if needsFixing:
-        n[0] = newSymNode(n[0].sym.owner)
-        return cl.c.semOverloadedCall(cl.c, n, n, {skProc, skFunc}, {})
-
-    for i in 0..<n.safeLen:
-      n[i] = reResolveCallsWithTypedescParams(cl, n[i])
-
-    return n
-
 proc replaceObjBranches(cl: TReplTypeVars, n: PNode): PNode =
   result = n
   case n.kind
@@ -268,6 +289,49 @@ proc hasValuelessStatics(n: PNode): bool =
       if hasValuelessStatics(x):
         return true
 
+proc instCustomPragmas(cl: var TReplTypeVars, n: PNode): PNode =
+  ## the custom pragmas of a field of a generic object type for an instance:
+  ## a type param becomes the type it is bound to, `prepareNode` does the rest
+  proc substTypeParams(cl: var TReplTypeVars, n: PNode): PNode =
+    case n.kind
+    of nkSym:
+      result = n
+      if n.typ != nil and n.typ.kind == tyTypeDesc and n.typ.len > 0 and
+          n.typ.base.kind == tyGenericParam:
+        let t = replaceTypeVarsT(cl, n.typ)
+        if t.kind == tyTypeDesc and t.base.kind notin {tyGenericParam, tyNone}:
+          # the shape `ty(int16)` has outside of a generic:
+          result = if t.base.sym != nil: newSymNode(t.base.sym, n.info)
+                   else: newNodeI(nkType, n.info)
+          result.typ = t
+    of nkNone..pred(nkSym), succ(nkSym)..nkNilLit:
+      result = n
+    else:
+      result = shallowCopy(n)
+      for i in 0..<n.len: result[i] = substTypeParams(cl, n[i])
+  # only the arguments: a call of a pragma template has no value to compute
+  result = copyNode(n)
+  for it in n:
+    if it.kind in nkPragmaCallKinds and it.len > 0:
+      var call = copyNode(it)
+      call.typ = nil
+      call.add it[0]
+      for i in 1..<it.len: call.add prepareNode(cl, substTypeParams(cl, it[i]))
+      result.add call
+    else:
+      result.add it
+
+proc resetTypeTestPath(n: PNode): bool =
+  # `mIs` is resolved during semantic checking. Reset cached types along the
+  # path so nested type tests are checked again after generic substitution.
+  result = n.kind in nkCallKinds and n[0].kind == nkSym and
+    n[0].sym.magic == mIs
+  for i in ord(n.kind in nkCallKinds)..<n.safeLen:
+    result = resetTypeTestPath(n[i]) or result
+  if result:
+    n.typ = nil
+    n.flags.excl nfSem
+
 proc replaceTypeVarsN(cl: var TReplTypeVars, n: PNode; start=0; expectedType: PType = nil): PNode =
   if n == nil: return
   result = copyNode(n)
@@ -310,6 +374,9 @@ proc replaceTypeVarsN(cl: var TReplTypeVars, n: PNode; start=0; expectedType: PT
         # node-type agree (else a generic-object instance serializes a field
         # whose sym-type diverges from its node-type -> loader/computeSize crash).
         result.sym.typ = result.typ
+      if result.sym.customPragmas != nil:
+        # `field {.tag(N).}` in `R[N: static int]` is `tag(2)` in `R[2]`
+        result.sym.customPragmas = instCustomPragmas(cl, result.sym.customPragmas)
     # sym type can be nil if was gensym created by macro, see #24048
     if result.sym.typ != nil and result.sym.typ.kind == tyVoid:
       # don't add the 'void' field
@@ -324,6 +391,7 @@ proc replaceTypeVarsN(cl: var TReplTypeVars, n: PNode; start=0; expectedType: PT
         checkSonsLen(it, 2, cl.c.config)
         var cond = prepareNode(cl, it[0])
         if not cond.hasValuelessStatics:
+          discard resetTypeTestPath(cond)
           var e = cl.c.semConstExpr(cl.c, cond)
           if e.kind != nkIntLit:
             internalError(cl.c.config, e.info, "ReplaceTypeVarsN: when condition not a bool")
@@ -405,14 +473,15 @@ proc lookupTypeVar(cl: var TReplTypeVars, t: PType): PType =
   result = cl.typeMap.lookup(t)
   when defined(icDbgRefc):
     if t.kind in {tyGenericParam, tyTypeDesc}:
-      echo "[icBind] lookup ", t.kind, " ", typeToString(t), " uid=", t.uniqueId.module, ".",
-        t.uniqueId.item, " itemId=", t.itemId.module, ".", t.itemId.item,
+      echo "[icBind] lookup ", t.kind, " ", typeToString(t), " itemId=", t.itemId.module, ".",
+        t.itemId.item, " bindingId=", t.bindingId.module, ".", t.bindingId.item,
         " state=", t.state, " flags=", t.flags, " -> ",
         (if result != nil: typeToString(result) else: "MISS"),
         " allowMeta=", cl.allowMetaTypes
   if result == nil:
     if cl.allowMetaTypes or tfRetType in t.flags: return
-    localError(cl.c.config, t.sym.info, "cannot instantiate: '" & typeToString(t) & "'")
+    if not cl.probing:
+      localError(cl.c.config, t.sym.info, "cannot instantiate: '" & typeToString(t) & "'")
     result = errorType(cl.c)
     # In order to prevent endless recursions, we must remember
     # this bad lookup and replace it with errorType everywhere.
@@ -449,10 +518,14 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   var body = t.genericHead
   if body.kind != tyGenericBody:
     internalError(cl.c.config, cl.info, "no generic body")
+  if t.kidsLen > body.kidsLen or (cl.probing and t.kidsLen != body.kidsLen):
+    # Reject malformed arity during error recovery and incomplete invocations
+    # during overload probing before walking the body.
+    return errorType(cl.c)
   var header = t
   # search for some instantiation here:
   if cl.allowMetaTypes:
-    result = getOrDefault(cl.localCache, t.itemId)
+    result = getOrDefault(cl.localCache, t.bindingId)
   else:
     result = searchInstTypes(cl.c.graph, t)
 
@@ -460,14 +533,27 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
     when defined(reportCacheHits):
       echo "Generic instantiation cached ", typeToString(result), " for ", typeToString(t)
     return
+  var substituted = false
   for i in FirstGenericParamAt..<t.kidsLen:
     var x = t[i]
-    if x.kind in {tyGenericParam}:
-      x = lookupTypeVar(cl, x)
+    if x.kind == tyGenericParam or (x.kind == tyStatic and x.n == nil):
+      # an unresolved `static` parameter such as `n` in `B[n]` must be
+      # substituted too, otherwise the cache lookup below is skipped and
+      # every instantiation creates a new `B[3]` (bug #26680):
+      if x.kind == tyStatic:
+        x = cl.typeMap.lookup(x)
+        # only a binding to a known value; `n` can also be bound to its
+        # base type here (implicit generics like `dot(a: TVector)`):
+        if x != nil and not (x.kind == tyStatic and x.n != nil): x = nil
+      else:
+        x = lookupTypeVar(cl, x)
       if x != nil:
+        if cl.probing and x.kind == tyError:
+          return x
         if header == t: header = instCopyType(cl, t)
         header[i] = x
         propagateToOwner(header, x)
+        substituted = true
     else:
       # Under IC `t` may be a loaded dep type (Sealed/immutable); mutating it
       # would assert, so propagate into a copy. For non-Sealed types keep
@@ -478,7 +564,7 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
       if header == t and t.state == Sealed: header = instCopyType(cl, t)
       propagateToOwner(header, x)
 
-  if header != t:
+  if substituted:
     # search again after first pass:
     result = searchInstTypes(cl.c.graph, header)
     if result != nil and sameFlags(result, t):
@@ -486,7 +572,7 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
         echo "Generic instantiation cached ", typeToString(result), " for ",
           typeToString(t), " header ", typeToString(header)
       return
-  else:
+  elif header == t:
     header = instCopyType(cl, t)
 
   # The instantiating module owns the instance (and announces it as an offer):
@@ -494,15 +580,19 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   # type that references instantiation-site types — that is the IC parent->child
   # heap leak the write-barrier surfaces.
   result = newType(tyGenericInst, cl.c.idgen, cl.c.module, son = header.genericHead)
-  result.flags = header.flags
+  # `header` can have `tfHasMeta` from an argument not replaced yet (`seq[K]`).
+  # The instance is cached before its body is instantiated, and a type in the
+  # body that refers back to it would keep that flag (#27004).
+  result.flags = header.flags - tfInstClearedFlags
   # be careful not to propagate unnecessary flags here (don't use rawAddSon)
   # ugh need another pass for deeply recursive generic types (e.g. PActor)
   # we need to add the candidate here, before it's fully instantiated for
   # recursive instantions:
+  var cached = false
   if not cl.allowMetaTypes:
-    cacheTypeInst(cl.c, result)
+    cached = cacheTypeInst(cl.c, result)
   else:
-    cl.localCache[t.itemId] = result
+    cl.localCache[t.bindingId] = result
 
   let oldSkipTypedesc = cl.skipTypedesc
   cl.skipTypedesc = true
@@ -510,11 +600,13 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
   cl.typeMap = newTypeMapLayer(cl)
 
   for i in FirstGenericParamAt..<t.kidsLen:
-    var x = replaceTypeVarsT(cl):
+    var x = replaceTypeVarsT(cl,
       if header[i].kind == tyGenericInst:
         t[i]
       else:
-        header[i]
+        header[i])
+    if cl.probing and x.kind == tyError:
+      return x
     assert x.kind != tyGenericInvocation
     header[i] = x
     propagateToOwner(header, x)
@@ -524,13 +616,27 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
     # if one of the params is not concrete, we cannot do anything
     # but we already raised an error!
     rawAddSon(result, header[i], propagateHasAsgn = false)
+  if cached and result.kidsLen > FirstGenericParamAt:
+    # it has its generic arguments now, see `addTypeInst`:
+    indexTypeInst(cl.c.graph, result[0].sym, result)
 
   if body.kind == tyError:
     return
 
   let bbody = last body
   var newbody = replaceTypeVarsT(cl, bbody, isInstValue = true)
+  if cl.probing and newbody.kind == tyError:
+    return errorType(cl.c)
   cl.skipTypedesc = oldSkipTypedesc
+
+  if not cl.allowMetaTypes and newbody.kind notin tyTypeClasses and
+      isTypeClassAlias(body):
+    # The type class was bound to a concrete type, so that is the type we want.
+    # `Foo[char]` would be ambiguous: it can stand for both `seq[char]` and
+    # `set[char]`, but a `tyGenericInst` is identified by its arguments (#25346).
+    setToPreviousLayer(cl.typeMap)
+    return newbody
+
   let newbodyFlags = newbody.flags + (t.flags + body.flags - tfInstClearedFlags)
   if newbody.state != Sealed:
     newbody.flags = newbodyFlags
@@ -558,6 +664,15 @@ proc handleGenericInvocation(cl: var TReplTypeVars, t: PType): PType =
       # generics *when the type is constructed*:
       cl.c.graph.setAttachedOp(cl.c.module.position, newbody, attachedDeepCopy,
           cl.c.instTypeBoundOp(cl.c, dc, result, cl.info, attachedDeepCopy, 1))
+    elif dc == nil and bbody.kind in {tyRef, tyPtr} and
+        newbody.kind == bbody.kind and bbody.hasElementType:
+      # `SomeObj[T] = ref object`: the `deepCopy` is bound to the object
+      # (#14573)
+      let dcObj = cl.c.graph.getAttachedOp(bbody.elementType, attachedDeepCopy)
+      if dcObj != nil and sfFromGeneric notin dcObj.flags:
+        cl.c.graph.setAttachedOp(cl.c.module.position, newbody.elementType,
+            attachedDeepCopy,
+            cl.c.instTypeBoundOp(cl.c, dcObj, result, cl.info, attachedDeepCopy, 1))
     if newbody.typeInst == nil and newbody.state != Sealed:
       # doAssert newbody.typeInst == nil
       # An IC-loaded (Sealed) `newbody` keeps whatever `typeInst` its defining
@@ -676,7 +791,7 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
         # type
         #   Vector[N: static[int]] = array[N, float64]
         #   TwoVectors[Na, Nb: static[int]] = (Vector[Na], Vector[Nb])
-        result = getOrDefault(cl.localCache, t.itemId)
+        result = getOrDefault(cl.localCache, t.bindingId)
         if result != nil: return result
       inc cl.recursionLimit
 
@@ -691,21 +806,27 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       (et.kind == tyAnything and tfRetType notin et.flags):
     let lookup = cl.typeMap.lookup(et)
     if lookup != nil: return lookup
+    # a `static` that has its value already, like the bound of an inferred
+    # `array[n, T]`, is not in the bindings and needs none (#27081)
+    if cl.probing and not (et.kind == tyStatic and et.n != nil and
+        not containsGenericType(et)):
+      return errorType(cl.c)
 
   case t.kind
   of tyGenericInvocation:
     result = handleGenericInvocation(cl, t)
-    if result.last.kind == tyUserTypeClass:
+    if result.kind == tyGenericInst and result.last.kind == tyUserTypeClass:
       result.kind = tyUserTypeClassInst
 
   of tyGenericBody:
     if cl.allowMetaTypes: return
-    localError(
-      cl.c.config,
-      cl.info,
-      "cannot instantiate: '" &
-      typeToString(t, preferDesc) &
-      "'; Maybe generic arguments are missing?")
+    if not cl.probing:
+      localError(
+        cl.c.config,
+        cl.info,
+        "cannot instantiate: '" &
+        typeToString(t, preferDesc) &
+        "'; Maybe generic arguments are missing?")
     result = errorType(cl.c)
     #result = replaceTypeVarsT(cl, lastSon(t))
 
@@ -753,7 +874,10 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       elif tfUnresolved in t.flags or cl.skipTypedesc:
         result = result.base
     elif t.elementType.kind != tyNone:
-      result = makeTypeDesc(cl.c, replaceTypeVarsT(cl, t.elementType))
+      let inner = replaceTypeVarsT(cl, t.elementType)
+      if cl.probing and inner.kind == tyError:
+        return inner
+      result = makeTypeDesc(cl.c, inner)
 
   of tyUserTypeClass:
     result = t
@@ -768,11 +892,13 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       return
     bailout()
     result = instCopyType(cl, t)
-    cl.localCache[t.itemId] = result
+    cl.localCache[t.bindingId] = result
     for i in FirstGenericParamAt..<result.kidsLen:
       var r = result[i]
       if r != nil:
         r = replaceTypeVarsT(cl, r)
+        if cl.probing and r.kind == tyError:
+          return r
         result[i] = r
         propagateToOwner(result, r)
     result.n = replaceTypeVarsN(cl, result.n)
@@ -784,10 +910,18 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
   of tyGenericInst, tyUserTypeClassInst:
     bailout()
     result = instCopyType(cl, t)
-    cl.localCache[t.itemId] = result
+    cl.localCache[t.bindingId] = result
     for i in FirstGenericParamAt..<result.kidsLen:
-      result[i] = replaceTypeVarsT(cl, result[i])
+      let tmp = replaceTypeVarsT(cl, result[i])
+      if cl.probing and tmp.kind == tyError:
+        return tmp
+      result[i] = tmp
     propagateToOwner(result, result.last)
+
+    let body {.cursor.} = result.last
+    if not cl.allowMetaTypes and body != t.last and
+        body.typeInst == nil and body.state != Sealed:
+      body.typeInst = result
 
   else:
     if containsGenericType(t) or
@@ -799,7 +933,7 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       result = instCopyType(cl, t)
       result.size = -1 # needs to be recomputed
       #if not cl.allowMetaTypes:
-      cl.localCache[t.itemId] = result
+      cl.localCache[t.bindingId] = result
       let propagateInstValue = isInstValue and isRefPtrObject(t)
 
       for i, resulti in result.ikids:
@@ -811,6 +945,8 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
               "' inside of type definition: '" &
               t.owner.name.s & "'; Maybe generic arguments are missing?")
           var r = replaceTypeVarsT(cl, resulti, isInstValue = propagateInstValue)
+          if cl.probing and r.kind == tyError:
+            return r
           if result.kind == tyObject:
             # carefully coded to not skip the precious tyGenericInst:
             let r2 = r.skipTypes({tyAlias, tySink, tyOwned})
@@ -826,6 +962,13 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       of tyArray:
         let idx = result.indexType
         internalAssert cl.c.config, idx.kind != tyStatic
+        let idxB = idx.skipTypes({tyGenericInst, tyAlias, tySink})
+        if idxB.kind in {tyInt..tyInt64, tyUInt..tyUInt64} and
+            lengthOrd(cl.c.config, idxB) > high(uint16).int:
+          # like `array[int, T]`, e.g. a value passed to a non-static
+          # generic param (#10363)
+          localError(cl.c.config, cl.info,
+            "index type '" & typeToString(idxB) & "' for array is too large")
 
       of tyObject, tyTuple:
         propagateFieldFlags(result, result.n)
@@ -848,7 +991,7 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       result = t
 
       # Slow path, we have some work to do. CRUCIAL: only ever mutate a type that
-      # is LOCAL to the module we are instantiating in (`uniqueId.module ==
+      # is LOCAL to the module we are instantiating in (`itemId.module ==
       # idgen.module`). A type loaded from another module's NIF (foreign) already
       # had its object branches resolved when it was originally compiled; mutating
       # it in place here is an old→new heap write that re-homes the loaded type to
@@ -857,13 +1000,14 @@ proc replaceTypeVarsTAux(cl: var TReplTypeVars, t: PType, isInstValue = false): 
       # prior `state != Sealed` guard was insufficient: a freshly-LOADED type is
       # `Complete`, not `Sealed` (`Sealed` only means "already re-written to a NIF").
       if t.kind == tyRef and t.hasElementType and t.elementType.kind == tyObject and
-          t.elementType.n != nil and t.elementType.uniqueId.module == cl.c.idgen.module.int:
+          t.elementType.n != nil and t.elementType.itemId.module == cl.c.idgen.module.int:
         discard replaceObjBranches(cl, t.elementType.n)
 
       elif result.n != nil and t.kind == tyObject and result.state != Sealed and
-          result.uniqueId.module == cl.c.idgen.module.int:
+          result.itemId.module == cl.c.idgen.module.int:
         # Invalidate the type size as we may alter its structure
-        result.size = -1
+        if result.size != szIllegalRecursion:
+          result.size = -1
         result.n = replaceObjBranches(cl, result.n)
 
 proc initTypeVars*(p: PContext, typeMap: LayeredIdTable, info: TLineInfo;
@@ -904,7 +1048,9 @@ when false:
 proc recomputeFieldPositions*(t: PType; obj: PNode; currPosition: var int) =
   if t != nil and t.baseClass != nil:
     let b = skipTypes(t.baseClass, skipPtrs)
-    recomputeFieldPositions(b, b.n, currPosition)
+    # the base is not an object after an instantiation error (`nim check`)
+    if b.kind == tyObject:
+      recomputeFieldPositions(b, b.n, currPosition)
   case obj.kind
   of nkRecList:
     for i in 0..<obj.len: recomputeFieldPositions(nil, obj[i], currPosition)
@@ -921,16 +1067,19 @@ proc recomputeFieldPositions*(t: PType; obj: PNode; currPosition: var int) =
   else: discard "cannot happen"
 
 proc generateTypeInstance*(p: PContext, pt: LayeredIdTable, info: TLineInfo,
-                           t: PType): PType =
+                           t: PType, probing = false): PType =
   # Given `t` like Foo[T]
   # pt: Table with type mappings: T -> int
   # Desired result: Foo[int]
   # proc (x: T = 0); T -> int ---->  proc (x: int = 0)
   var typeMap = shallowCopy(pt) # use previous bindings without writing to them
   var cl = initTypeVars(p, typeMap, info, nil)
+  cl.probing = probing
   pushInfoContext(p.config, info)
   result = replaceTypeVarsT(cl, t)
   popInfoContext(p.config)
+  if result.kind == tyError:
+    return nil
   let objType = result.skipTypes(abstractInst)
   if objType.kind == tyObject:
     var position = 0
@@ -946,5 +1095,5 @@ proc prepareMetatypeForSigmatch*(p: PContext, pt: LayeredIdTable, info: TLineInf
   popInfoContext(p.config)
 
 template generateTypeInstance*(p: PContext, pt: LayeredIdTable, arg: PNode,
-                               t: PType): untyped =
-  generateTypeInstance(p, pt, arg.info, t)
+                               t: PType, probing = false): untyped =
+  generateTypeInstance(p, pt, arg.info, t, probing)

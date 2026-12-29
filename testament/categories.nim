@@ -14,7 +14,8 @@
 
 import important_packages
 import std/[strformat, strutils, tables]
-from std/sequtils import filterIt
+from std/sequtils import filterIt, mapIt
+from std/sha1 import secureHash, `$`
 
 const
   specialCategories = [
@@ -48,7 +49,7 @@ proc isTestFile*(file: string): bool =
 
 # --------------------- DLL generation tests ----------------------------------
 
-proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string, isOrc = false) =
+proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
   const rpath = when defined(macosx):
       " --passL:-rpath --passL:@loader_path"
     else:
@@ -79,16 +80,31 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string, isOrc =
     defer: putEnv(libpathenv, libpath)
 
   testSpec r, makeTest("tests/dll/client.nim", options & " --threads:on" & rpath, cat)
+  if "refc" notin options:
+    # with refc, a thread of a program that uses nimrtl does not set up its
+    # GC heap either, and hangs on its first allocation; not fixed yet
+    testSpec r, makeTest("tests/dll/nimrtl_threads.nim", options & " --threads:on" & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimrtl_thread_exception.nim", options & " --threads:on" & rpath, cat)
+    if "boehm" notin options:
+      # Boehm's GC has no setupForeignThreadGc
+      testSpec r, makeTest("tests/dll/nimrtl_foreign_thread.nim", options & " --threads:on" & rpath, cat)
+      # Typed `except` across nimrtl requires V2 RTTI (ORC/ARC) and goto exceptions.
+      testSpec r, makeTest("tests/dll/nimrtl_rtl_exceptions.nim", options & rpath, cat)
   testSpec r, makeTest("tests/dll/nimhcr_unit.nim", options & " --threads:off" & rpath, cat)
   testSpec r, makeTest("tests/dll/visibility.nim", options & " --threads:off" & rpath, cat)
 
   if "boehm" notin options:
     # hcr tests
 
-    var basicHcrTest = makeTest("tests/dll/nimhcr_basic.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
-    # test segfaults for now but compiles:
-    if isOrc: basicHcrTest.spec.action = actionCompile
-    testSpec r, basicHcrTest
+    testSpec r, makeTest("tests/dll/nimhcr_basic.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_methods.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_global_ref.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_threadvar.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_logging.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_async.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_exception_msg.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_unhandled.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
+    testSpec r, makeTest("tests/dll/nimhcr_compile.nim", options & " --threads:off --forceBuild --hotCodeReloading:on " & rpath, cat)
 
     # force build required - see the comments in the .nim file for more details
     var hcri = makeTest("tests/dll/nimhcr_integration.nim",
@@ -99,14 +115,37 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string, isOrc =
     hcri.testArgs = cmd.parseCmdLine
     testSpec r, hcri
 
+    # a reload that changes the type of a global is refused, and one that
+    # changes the type of a threadvar must stop, instead of reading the kept
+    # memory with the new layout; these rebuild themselves like
+    # nimhcr_integration
+    for name in ["nimhcr_layout", "nimhcr_layout_order", "nimhcr_layout_refuse",
+                 "nimhcr_layout_threadvar"]:
+      var t = makeTest("tests/dll/" & name & ".nim",
+                       options & " --threads:off --forceBuild --hotCodeReloading:on" & rpath, cat)
+      let tcache = nimcacheDir(t.name, t.options, getTestSpecTarget())
+      t.testArgs = prepareTestCmd(t.spec.getCmd, t.name, t.options, tcache,
+                                  getTestSpecTarget()).parseCmdLine
+      testSpec r, t
+
+    # the same, with the program built by the IC backend; once per memory
+    # manager, as each build takes long
+    if "-d:release" notin options:
+      var ict = makeTest("tests/dll/nimhcr_ic.nim",
+                         options & " --threads:off --ic:on --hotCodeReloading:on" & rpath, cat)
+      let iccache = nimcacheDir(ict.name, ict.options, getTestSpecTarget())
+      ict.testArgs = prepareTestCmd(ict.spec.getCmd, ict.name, ict.options, iccache,
+                                    getTestSpecTarget()).parseCmdLine
+      testSpec r, ict
+
 proc dllTests(r: var TResults, cat: Category, options: string) =
   # dummy compile result:
   var c = initResults()
 
   runBasicDLLTest c, r, cat, options & " --mm:refc"
   runBasicDLLTest c, r, cat, options & " -d:release --mm:refc"
-  runBasicDLLTest c, r, cat, options, isOrc = true
-  runBasicDLLTest c, r, cat, options & " -d:release", isOrc = true
+  runBasicDLLTest c, r, cat, options
+  runBasicDLLTest c, r, cat, options & " -d:release"
   when not defined(windows) and not defined(osx):
     # boehm library linking broken on macos 13
     # still cannot find a recent Windows version of boehm.dll:
@@ -142,6 +181,8 @@ proc gcTests(r: var TResults, cat: Category, options: string) =
       run filename, " -d:release --gc:boehm"
 
   testLegacyGc "gctest"
+  when not defined(windows) and not defined(android) and not defined(osx):
+    run "tboehm_signal", " --gc:boehm"
 
   test "foreign_thr"
   test "gcemscripten"
@@ -163,6 +204,12 @@ proc gcTests(r: var TResults, cat: Category, options: string) =
   test "cyclecollector"
   test "trace_globals"
   test "tfinalizers"
+  # `tseqfinalizer` asserts refc-specific element counts; its spec `matrix:`
+  # pins the `--mm:refc` legs, so a single `run` covers both.
+  run "tseqfinalizer", ""
+  test "tmove_case_object"
+  test "tdisable_orc"
+  test "tregionleak"
 
 # ------------------------- threading tests -----------------------------------
 
@@ -382,6 +429,8 @@ proc testStdlib(r: var TResults, pattern, options: string, cat: Category) =
     testSpec r, testObj
 
 # ----------------------------- nimble ----------------------------------------
+import packagebatches
+
 proc listPackagesAll(): seq[NimblePackage] =
   result = @[]
   var nimbleDir = getEnv("NIMBLE_DIR")
@@ -412,8 +461,10 @@ proc listPackages(packageFilter: string): seq[NimblePackage] =
       result = pkgs
     else:
       result = @[]
+      let batches = packageBatchAssignments(pkgs.mapIt(it.name),
+        testamentData0.testamentNumBatch)
       for i in 0..<pkgs.len:
-        if i mod testamentData0.testamentNumBatch == testamentData0.testamentBatch:
+        if batches[i] == testamentData0.testamentBatch:
           result.add pkgs[i]
 
 proc makeSupTest(test, options: string, cat: Category, debugInfo = ""): TTest =
@@ -422,10 +473,15 @@ proc makeSupTest(test, options: string, cat: Category, debugInfo = ""): TTest =
 
 import std/private/gitutils
 
+const packageTimeout = 15.0 * 60
+  ## Seconds that the clone, the install and the test commands of one package may
+  ## take together. A package that hangs is killed and reported as `reTimeout`
+  ## instead of blocking the whole batch until the CI job is cancelled.
+
 proc testNimblePackages(r: var TResults; cat: Category; packageFilter: string) =
   let nimbleExe = findExe("nimble")
   doAssert nimbleExe != "", "Cannot run nimble tests: Nimble binary not found."
-  doAssert execCmd("$# update" % nimbleExe) == 0, "Cannot run nimble tests: Nimble update failed."
+  doAssert execCmd("$# update  --packageListOnly" % nimbleExe) == 0, "Cannot run nimble tests: Nimble update failed."
   let packageFileTest = makeSupTest("PackageFileParsed", "", cat)
   let packagesDir = "pkgstemp"
   createDir(packagesDir)
@@ -433,15 +489,24 @@ proc testNimblePackages(r: var TResults; cat: Category; packageFilter: string) =
   try:
     let pkgs = listPackages(packageFilter)
     for i, pkg in pkgs:
+      echo "Testing package [$#/$#] $#" % [$i, $pkgs.len, pkg.name]
       inc r.total
       var test = makeSupTest(pkg.name, "", cat, "[$#/$#] " % [$i, $pkgs.len])
       let buildPath = packagesDir / pkg.name
+      let deadline = test.startTime + packageTimeout
       template tryCommand(cmd: string, workingDir2 = buildPath, reFailed = reInstallFailed, maxRetries = 1): string =
         var outp: string = ""
+        var timedOut = false
         let ok = retryCall(maxRetry = maxRetries, backoffDuration = 10.0):
           var status: int
-          (outp, status) = execCmdEx(cmd, workingDir = workingDir2)
-          status == QuitSuccess
+          echo "[$#] $#" % [pkg.name, cmd]
+          (outp, status, timedOut) = execCmdExTimeout(cmd, workingDir2, deadline - epochTime())
+          status == QuitSuccess or timedOut # do not retry a command that hung
+        if timedOut:
+          r.finishTest(test, targetC, "", "", cmd & "\n" & outp &
+            "\nTimed out: the package was not done after $# seconds; the command and its child processes were killed" %
+            $int(packageTimeout), reTimeout)
+          continue
         if not ok:
           r.finishTest(test, targetC, "", "", cmd & "\n" & outp, reFailed)
           continue
@@ -516,7 +581,16 @@ proc testNimblePackages(r: var TResults; cat: Category; packageFilter: string) =
 # accumulated file set is materialised before each `#!STEP`. A `#!STEP`'s
 # attributes are `;`-separated, each either `key: value` or a bare flag:
 #   expect: <stdout>   noop   body-edit   iface-edit   modules: <n>   clean
+#   fails: <substring>   no-oracle
 # The last step always also runs the clean==incremental check.
+#
+# Every successful step is ALSO compiled with `nim c` and run, and the two
+# outputs must agree (`no-oracle` opts out). This is the only check in the suite
+# that is not IC-against-IC; without it a consistently wrong IC passes
+# everything. `#!DELETE <file>` removes a module, `#!FLAGS <switches>` changes
+# the compiler switches from that point on, and `fails: <text>` asserts that
+# BOTH compilers reject the program with that text (with `no-oracle`: only
+# `nim ic`, for a deliberate IC-only rejection).
 
 type MetamorphicError = object of CatchableError
   resultKind: TResultEnum
@@ -548,12 +622,18 @@ proc changedPaths(prev, cur: Table[string, string]): seq[string] =
   for k in prev.keys:
     if k notin cur: result.add k
 
-proc isProvenance(path: string): bool =
+proc isProvenance(path, before, after: string): bool =
   ## Build-provenance sidecars that legitimately differ between a fresh build and
   ## an edit-accumulated one (they record build history, not codegen). Excluded
   ## only from the cross-build clean==incremental comparison — a *no-op* edit must
-  ## still leave even these untouched.
-  path.endsWith(".frontend.build.nif")
+  ## still leave even these untouched. The backend build file lists the
+  ## body dependencies the previous run discovered (`.bodydeps`), which a clean
+  ## build has not seen yet. The link arguments end with the stamp of the
+  ## program the link wrote; the lines before it must still agree.
+  if path == "ic_link_args.txt":
+    result = before[0 .. before.rfind('\n')] == after[0 .. after.rfind('\n')]
+  else:
+    result = path.endsWith(".frontend.build.nif") or path.endsWith(".backend.build.nif")
 
 proc stableBinary(path: string): string =
   ## Contents of a linked executable past its header region, for comparing whether
@@ -581,25 +661,63 @@ proc changedModuleCount(changed: seq[string]): int =
 
 proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options: string) =
   var test = TTest(cat: cat, name: file, options: options,
-                   spec: initSpec(file), startTime: epochTime())
+                   spec: parseSpec(file), startTime: epochTime())
   test.spec.targets = {targetC}
   inc r.total
+
+  # Metamorphic tests bypass `testSpec`, so honour Testament's batch selection
+  # here before creating their build directory or invoking `nim ic`.
+  if not test.spec.inCurrentBatch:
+    finishTest(r, test, targetC, "", "", "", reDisabled)
+    inc r.skipped
+    return
 
   # Absolute paths: `nim ic` runs with `workingDir = buildDir`, so a relative
   # `--nimcache` would resolve against the build dir, not where we read it back.
   let buildDir = (file.changeFileExt("") & "_mm").absolutePath
   let nc = buildDir / "nc"
   let bin = buildDir / "prog".addFileExt(ExeExt)
+  # The ORACLE: the same sources compiled by the classic backend. Every
+  # invariant this runner checked before was IC-against-IC (clean == incremental,
+  # no-op changes nothing, ...), which a *consistently* wrong IC satisfies
+  # perfectly — that is how a whole class of silent miscompilations (top-level
+  # destructors never injected; `nfFirstWrite`/`nfLastRead` dropped by the
+  # serializer, so every first assignment to a destructor-bearing local became
+  # `=sink` over zeroed memory) stayed invisible. `nim c` is the reference the
+  # suite was missing.
+  let ncRef = buildDir / "ncref"
+  let binRef = buildDir / "progref".addFileExt(ExeExt)
   removeDir(buildDir)
   createDir(buildDir)
 
+  when defined(macosx):
+    # Mach-O debug maps contain object-file mtimes outside the header skipped
+    # by stableBinary. Make those timestamps (and their signature hashes)
+    # deterministic for the clean-vs-incremental comparison.
+    let hadZeroArDate = existsEnv("ZERO_AR_DATE")
+    let zeroArDate = getEnv("ZERO_AR_DATE")
+    putEnv("ZERO_AR_DATE", "1")
+    defer:
+      if hadZeroArDate: putEnv("ZERO_AR_DATE", zeroArDate)
+      else: delEnv("ZERO_AR_DATE")
+
+  # Command-line options apply to every step, including the classic oracle.
+  # `#!FLAGS` replaces only the per-step switches.
+  let compilerOptions = parseCmdLine(options)
+  var extraFlags: seq[string] = @[]
+
   template compileIc(): untyped =
-    execCmdEx2(compilerPrefix, ["ic", "--hint:Conf:off", "--warnings:off",
-      "--nimcache:" & nc, "--out:" & bin, "main.nim"],
+    execCmdEx2(compilerPrefix, @["ic", "--hint:Conf:off", "--warnings:off",
+      "--nimcache:" & nc, "--out:" & bin] & compilerOptions & extraFlags & @["main.nim"],
+      workingDir = buildDir)
+
+  template compileRef(): untyped =
+    execCmdEx2(compilerPrefix, @["c", "--hint:Conf:off", "--warnings:off",
+      "--nimcache:" & ncRef, "--out:" & binRef] & compilerOptions & extraFlags & @["main.nim"],
       workingDir = buildDir)
 
   # Parse the source into a flat op list: ("file", name, content) | ("step", attrs, "").
-  type OpKind = enum opFile, opStep
+  type OpKind = enum opFile, opStep, opDelete, opFlags
   type Op = object
     kind: OpKind
     a, b: string
@@ -615,6 +733,18 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
       if s.startsWith("#!FILE"):
         flushFile()
         curName = s["#!FILE".len .. ^1].strip
+      elif s.startsWith("#!DELETE"):
+        # Remove a module from the virtual file system AND from disk. Deleting a
+        # still-imported file moves no mtime, so nothing in an mtime-keyed build
+        # re-fires: `nim ic` used to relink a stale binary where `nim c` reports
+        # `cannot open file`. Untestable until the format could express it.
+        flushFile()
+        ops.add Op(kind: opDelete, a: s["#!DELETE".len .. ^1].strip)
+      elif s.startsWith("#!FLAGS"):
+        # Change the compiler switches for the following steps. Config changes
+        # are not files, so an mtime-keyed build cannot see them either.
+        flushFile()
+        ops.add Op(kind: opFlags, a: s["#!FLAGS".len .. ^1].strip)
       elif s.startsWith("#!STEP"):
         flushFile()
         ops.add Op(kind: opStep, a: s["#!STEP".len .. ^1].strip)
@@ -630,11 +760,21 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
   var prevSnap = initTable[string, string]()
   var prevBin = ""
   var stepIdx = 0
+  var deleted: seq[string] = @[]
   try:
     for o in ops:
-      if o.kind == opFile:
+      case o.kind
+      of opFile:
         vfs[o.a] = o.b
         continue
+      of opDelete:
+        vfs.del o.a
+        deleted.add o.a
+        continue
+      of opFlags:
+        extraFlags = o.a.splitWhitespace()
+        continue
+      of opStep: discard
       inc stepIdx
       let where = "step " & $stepIdx
       # Parse step attributes.
@@ -646,8 +786,44 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
         if c >= 0: attrs[p[0 ..< c].strip] = p[c+1 .. ^1].strip
         else: attrs[p] = ""
 
-      for fn, content in vfs: writeFile(buildDir / fn, content)
+      for fn in deleted:
+        removeFile(buildDir / fn)
+      deleted.setLen 0
+      # Preserve unchanged fixtures' mtimes so no-op steps exercise cache reuse.
+      for fn, content in vfs:
+        let path = buildDir / fn
+        if not fileExists(path) or readFile(path) != content:
+          createDir(path.parentDir)
+          writeFile(path, content)
       let (_, cout, ccode) = compileIc()
+
+      # `fails: <substring>` — the build MUST fail, with that text in its output.
+      # Without this every step had to succeed, so the whole error path was
+      # untested: a `nim m` that errored still wrote its `.s.bif`, nifmake then
+      # saw the rule satisfied, and the NEXT run reported success for a program
+      # that does not compile.
+      if "fails" in attrs:
+        if ccode == 0:
+          mmRaise(reBuildFailed, "a failed build", where & ": `nim ic` unexpectedly succeeded")
+        let want = attrs["fails"]
+        if want.len > 0 and want notin cout:
+          mmRaise(reOutputsDiffer, want, where & ": error text did not contain it:\n" & cout)
+        # The oracle must reject it too, else the test is asserting an IC-only
+        # error rather than a real one. `no-oracle` declares exactly that: a
+        # deliberate IC-only rejection (e.g. an unused inline iterator's illegal
+        # capture, which `nim c` only diagnoses on expansion).
+        if "no-oracle" notin attrs:
+          let (_, refOut, refCode) = compileRef()
+          if refCode == 0:
+            mmRaise(reBuildFailed, "`nim c` to fail too",
+              where & ": `nim ic` failed but `nim c` accepted the program:\n" & cout)
+          if want.len > 0 and want notin refOut:
+            mmRaise(reOutputsDiffer, want,
+              where & ": `nim c` failed differently:\n" & refOut)
+        prevSnap = snapshotDir(nc)
+        prevBin = ""
+        continue
+
       if ccode != 0:
         mmRaise(reBuildFailed, "", where & ": `nim ic` failed:\n" & cout)
       let (_, rout, rcode) = execCmdEx2(bin.absolutePath, [], workingDir = buildDir)
@@ -657,6 +833,22 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
         let want = attrs["expect"].replace("\\n", "\n")
         if rout.strip == want.strip: discard
         else: mmRaise(reOutputsDiffer, want, where & " output:\n" & rout.strip)
+
+      # ORACLE: same sources through the classic backend, same observable
+      # behaviour. Unlike `expect:` this needs no foresight from the test author —
+      # it compares everything the program does, not only what someone thought to
+      # print, which is exactly what a silently-skipped destructor evades.
+      block oracle:
+        if "no-oracle" in attrs: break oracle
+        let (_, refCout, refCcode) = compileRef()
+        if refCcode != 0:
+          mmRaise(reBuildFailed, "", where & ": `nim c` (oracle) failed:\n" & refCout)
+        let (_, refRout, refRcode) = execCmdEx2(binRef.absolutePath, [],
+                                                workingDir = buildDir)
+        if refRout.strip != rout.strip or refRcode != rcode:
+          mmRaise(reOutputsDiffer, "`nim c` output:\n" & refRout.strip,
+            where & ": `nim ic` disagrees with `nim c`\n  ic  (exit " & $rcode &
+            "):\n" & rout.strip & "\n  c   (exit " & $refRcode & "):\n" & refRout.strip)
 
       let snap = snapshotDir(nc)
       let binBytes = stableBinary(bin)
@@ -698,8 +890,25 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
           mmRaise(reOutputsDiffer, "clean binary == incremental binary",
             where & ": clean rebuild produced a different binary")
         var diff: seq[string] = @[]
+        # Earlier programs/configurations and unused shared modules remain cached.
+        # Compare all clean shared inputs and the active program's outputs;
+        # no-op checks still cover every file in the accumulated cache.
+        let activePrefix = "configs" / $secureHash(snap["ic_build_args.txt"]) & DirSep
+        let backendPrefix = snap["ic_link_args.txt"].splitLines[0].relativePath(nc) & DirSep
+        let mainPrefix = activePrefix / "sem" / "main" /
+          backendPrefix[0 ..< backendPrefix.len - 1].extractFilename & DirSep
         for p in changedPaths(snap, cleanSnap):
-          if not isProvenance(p): diff.add p
+          let inactiveConfig = p.startsWith("configs" & DirSep) and
+            not p.startsWith(activePrefix)
+          let inactiveBackend = p.startsWith(activePrefix / "backend" & DirSep) and
+            not p.startsWith(backendPrefix)
+          let inactiveMain = p.startsWith(activePrefix / "sem" / "main" & DirSep) and
+            not p.startsWith(mainPrefix)
+          let unusedShared = p notin cleanSnap and
+            (p.startsWith("parsed" & DirSep) or p.parentDir == activePrefix / "sem")
+          if not (inactiveConfig or inactiveBackend or inactiveMain or unusedShared or
+              isProvenance(p, snap.getOrDefault(p), cleanSnap.getOrDefault(p))):
+            diff.add p
         if diff.len != 0:
           mmRaise(reOutputsDiffer, "clean cache == incremental cache",
             where & ": clean rebuild differs in " & $diff.len & " cache file(s): " & diff.join(", "))
@@ -755,6 +964,12 @@ proc processSingleTest(r: var TResults, cat: Category, options, test: string, ta
     let target = if cat.string.normalize == "js": targetJS else: targetC
     targets = {target}
   doAssert fileExists(test), test & " test does not exist"
+  # `testament r <file>` must dispatch metamorphic IC tests the same way
+  # `testament cat ic` does, otherwise a single-test run tries to parse the
+  # header as an ordinary spec and rejects it.
+  if isMetamorphicIcTest(readFile(test)):
+    runMetamorphicIcTest(r, test, cat, options)
+    return
   testSpec r, makeTest(test, options, cat), targets
 
 proc isJoinableSpec(spec: TSpec): bool =

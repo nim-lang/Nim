@@ -89,8 +89,46 @@ proc sameInstantiation(a, b: TInstantiation): bool =
 proc genericCacheGet(g: ModuleGraph; genericSym: PSym, entry: TInstantiation;
                      id: CompilesId): PSym =
   result = nil
-  for inst in procInstCacheItems(g, genericSym):
+  for inst in procInstCandidates(g, genericSym, entry):
     if (inst.compilesId == 0 or inst.compilesId == id) and sameInstantiation(entry, inst[]):
+      return inst.sym
+
+proc sameBindingSnapshot(pt: LayeredIdTable; inst: PInstantiation): bool =
+  if inst.bindings.len == 0:
+    return false
+  const flags = {ExactTypeDescValues, ExactGcSafety, PickyCAliases}
+  for binding in inst.bindings:
+    let value = lookupById(pt, binding.key)
+    if value == nil or
+        (value != binding.value and
+         not compareTypes(value, binding.value, flags = flags)):
+      return false
+  # Reject a binding that wasn't visible in the saved mapping. Duplicate keys
+  # in parent layers are harmless because lookupById resolves the top layer.
+  for key, _ in pt.pairs:
+    var found = false
+    for binding in inst.bindings:
+      if key == binding.key:
+        found = true
+        break
+    if not found: return false
+  result = true
+
+proc genericCacheGetFromBindings(g: ModuleGraph; genericSym: PSym,
+                                 pt: LayeredIdTable; id: CompilesId;
+                                 module: PSym): PSym =
+  result = nil
+  # same set of keys as the snapshot `generateInstance` takes:
+  var keys: seq[ItemId] = @[]
+  var h: Hash = 0
+  for key, _ in pt.pairs:
+    if key notin keys:
+      keys.add key
+      h = h +% bindingHash(key, lookupById(pt, key))
+  for inst in procBindingCandidates(g, genericSym, h):
+    if inst.sym != nil and inst.sym.itemId.module == module.position and
+        (inst.compilesId == 0 or inst.compilesId == id) and
+        sameBindingSnapshot(pt, inst):
       return inst.sym
 
 when false:
@@ -195,6 +233,21 @@ proc fixupInstantiatedSymbols(c: PContext, s: PSym) =
       pushOwner(c, oldPrc)
       pushInfoContext(c.config, oldPrc.info)
       openScope(c)
+      # the body refers to the generic params, bring their instantiated
+      # values into scope like `generateInstance` does (#6622):
+      let gp = s.ast[genericParamsPos]
+      if gp.isGenericParams:
+        let concrete = c.generics[i].inst.concreteTypes
+        for j in 0..<min(gp.len, concrete.len):
+          if gp[j].kind != nkSym or concrete[j] == nil: continue
+          let q = gp[j].sym
+          let t = concrete[j]
+          let a = newSym(if t.kind == tyStatic: skConst else: skType,
+                         q.name, c.idgen, oldPrc, q.info)
+          a.flagsImpl.incl {sfUsed, sfFromGeneric}
+          a.typ = t
+          if t.kind == tyStatic: a.ast = t.n
+          addDecl(c, a)
       var n = oldPrc.ast
       n[bodyPos] = copyTree(getBody(c.graph, s))
       instantiateBody(c, n, oldPrc.typ.n, oldPrc, s)
@@ -208,6 +261,38 @@ proc sideEffectsCheck(c: PContext, s: PSym) =
     if {sfNoSideEffect, sfSideEffect} * s.flags ==
         {sfNoSideEffect, sfSideEffect}:
       localError(s.info, errXhasSideEffects, s.name.s)
+
+proc checkInstConstraints(c: PContext; t: PType; info: TLineInfo) =
+  ## `Foo[string]` in an instantiated signature must still satisfy the
+  ## constraints of `Foo`'s generic params (#4084).
+  var t = t
+  while t != nil and t.kind in {tyVar, tyLent, tySink, tyPtr, tyRef, tySequence,
+                                tyOpenArray, tyVarargs, tyAlias}:
+    t = t.elementType
+  if t == nil or t.kind != tyGenericInst or t.isMetaType: return
+  let body = t.genericHead
+  if body.kind != tyGenericBody or body.sym == nil: return
+  var hasConstraint = false
+  for _, p in genericBodyParams(body):
+    if p.kind != tyGenericParam: return # static params etc. are not checked
+    if p.len > 0: hasConstraint = true
+  if not hasConstraint: return
+  for i in 1..<t.len-1:
+    if t[i].kind in {tyStatic, tyTypeDesc}: return
+  var n = newNodeI(nkBracketExpr, info)
+  n.add newSymNode(body.sym, info)
+  for i in 1..<t.len-1:
+    n.add newNodeIT(nkType, info, makeTypeDesc(c, t[i]))
+  var m = newCandidate(c, body)
+  m.isNoCall = true
+  matches(c, n, copyTree(n), m)
+  if m.state != csMatch:
+    localError(c.config, info, "cannot instantiate " & typeToString(t) &
+      "; it does not satisfy the constraints of " & body.sym.name.s)
+
+proc checkSignatureConstraints(c: PContext; procType: PType; info: TLineInfo) =
+  for i in 0..<procType.signatureLen:
+    checkInstConstraints(c, procType[i], info)
 
 proc instGenericContainer(c: PContext, info: TLineInfo, header: PType,
                           allowMetaTypes = false): PType =
@@ -318,7 +403,7 @@ proc instantiateProcType(c: PContext, pt: LayeredIdTable,
     when defined(icDbgRefc):
       echo "[icInst] ", prc.name.s, " param ", oldParam.name.s,
         ": ", typeToString(resulti), " (kind=", resulti.kind,
-        " uid=", resulti.uniqueId.module, ".", resulti.uniqueId.item,
+        " itemId=", resulti.itemId.module, ".", resulti.itemId.item,
         " flags=", resulti.flags, ") -> ", typeToString(paramType),
         " (kind=", paramType.kind, ")"
 
@@ -332,7 +417,11 @@ proc instantiateProcType(c: PContext, pt: LayeredIdTable,
           # `copyTree` shares types; see the `resulti` comment above.
           def.typ = copyType(def.typ, c.idgen, def.typ.owner)
         def.typ.incl tfNonConstExpr
-      if not isIntLit(def.typ):
+      if def.kind == nkNilLit and def.typ != nil and def.typ.kind in tyTypeClasses:
+        # `x: int | typeof(nil) = nil`: the `nil` takes the instantiated
+        # parameter type, the type class the call bound (#27024)
+        def.typ = nil
+      elif not isIntLit(def.typ):
         def = prepareNode(cl, def)
 
       # allow symchoice since node will be fit later
@@ -376,6 +465,10 @@ proc instantiateProcType(c: PContext, pt: LayeredIdTable,
   eraseVoidParams(result)
   skipIntLiteralParams(result, c.idgen)
 
+  # The signature belongs to the INSTANCE, not to the generic it was copied
+  # from: `instCopyType` above kept the generic's owner, and every parameter has
+  # already been re-owned with `setOwner(param, prc)`.
+  setOwner(result, prc)
   prc.typ = result
   popInfoContext(c.config)
 
@@ -427,17 +520,29 @@ proc generateInstance(c: PContext, fn: PSym, pt: LayeredIdTable,
   # hashes only signatures now, so a generic body edit moves only the impl
   # cookie, and just the modules that instantiated it re-sem.
   recordIcImplDep(c.graph, fn)
+  let canUseBindingCache = c.inGenericContext == 0 and c.matchedConcept == nil
+  if canUseBindingCache:
+    result = genericCacheGetFromBindings(c.graph, fn, pt, c.compilesContextId,
+                                         c.module)
+    if result != nil:
+      if result.kind == skMethod: finishMethod(c, result)
+      return
   # generates an instantiated proc
   if c.instCounter > 50:
     globalError(c.config, info, "generic instantiation too nested")
   inc c.instCounter
   let currentTypeofContext = c.inTypeofContext
   c.inTypeofContext = 0
+  # the `cast` sections of the call site do not apply to the instance:
+  let oldUncheckedAccess = c.inUncheckedAccess
+  let oldUncheckedAssign = c.inUncheckedAssignSection
+  c.inUncheckedAccess = 0
+  c.inUncheckedAssignSection = 0
   defer:
     dec c.instCounter
     c.inTypeofContext = currentTypeofContext
-  # careful! we copy the whole AST including the possibly nil body!
-  var n = copyTree(fn.ast)
+    c.inUncheckedAccess = oldUncheckedAccess
+    c.inUncheckedAssignSection = oldUncheckedAssign
   # NOTE: for access of private fields within generics from a different module
   # we set the friend module:
   let producer = getModule(fn)
@@ -456,7 +561,6 @@ proc generateInstance(c: PContext, fn: PSym, pt: LayeredIdTable,
     setOwner(result, c.module)
   else:
     setOwner(result, fn)
-  result.ast = n
   pushOwner(c, result)
 
   # mixin scope:
@@ -464,11 +568,10 @@ proc generateInstance(c: PContext, fn: PSym, pt: LayeredIdTable,
   fillMixinScope(c)
 
   openScope(c)
-  let gp = n[genericParamsPos]
+  let gp = fn.ast[genericParamsPos]
   if gp.kind != nkGenericParams:
     # bug #22137
     globalError(c.config, info, "generic instantiation too nested")
-  n[namePos] = newSymNode(result)
   pushInfoContext(c.config, info, fn.detailedInfo)
   var entry = TInstantiation.new
   entry.sym = result
@@ -484,18 +587,33 @@ proc generateInstance(c: PContext, fn: PSym, pt: LayeredIdTable,
     entry.concreteTypes[i] = s.typ
     inc i
   entry.genericParamsCount = i
+  if canUseBindingCache:
+    for key, _ in pt.pairs:
+      var seen = false
+      for binding in entry.bindings:
+        if binding.key == key:
+          seen = true
+          break
+      if not seen:
+        entry.bindings.add (key, lookupById(pt, key))
   c.matchedConcept = nil
   pushProcCon(c, result)
   instantiateProcType(c, pt, result, info)
+  checkSignatureConstraints(c, result.typ, info)
   for _, param in paramTypes(result.typ):
     entry.concreteTypes[i] = param
     inc i
   #echo "INSTAN ", fn.name.s, " ", typeToString(result.typ), " ", entry.concreteTypes.len
   if tfTriggersCompileTime in result.typ.flags:
     incl(result, sfCompileTime)
-  n[genericParamsPos] = c.graph.emptyNode
   var oldPrc = genericCacheGet(c.graph, fn, entry[], c.compilesContextId)
   if oldPrc == nil:
+    # The signature has to be instantiated before the cache can be queried,
+    # but cache hits don't need a private copy of the generic's full AST.
+    var n = copyTree(fn.ast)
+    result.ast = n
+    n[namePos] = newSymNode(result)
+    n[genericParamsPos] = c.graph.emptyNode
     # we MUST not add potentially wrong instantiations to the caching mechanism.
     # This means recursive instantiations behave differently when in
     # a ``compiles`` context but this is the lesser evil. See

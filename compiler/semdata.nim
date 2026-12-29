@@ -38,6 +38,7 @@ type
     nestedLoopCounter*: int   # whether we are in a loop or not
     nestedBlockCounter*: int  # whether we are in a block or not
     breakInLoop*: bool        # whether we are in a loop without block
+    inFieldsLoop*: bool       # whether the innermost loop is a 'fields' loop
     next*: PProcCon           # used for stacking procedure contexts
     mappingExists*: bool
     mapping*: SymMapping
@@ -97,11 +98,50 @@ type
     case mode*: ImportMode
     of importAll: discard
     of importSet:
-      imported*: IntSet          # of PIdent.id
+      imported*: IntSet          # of PSym.id
+      importedNames*: IntSet     # of PIdent.id; `from m {.cyclic.} import x`
+                                 # names symbols that do not exist yet
     of importExcept:
       exceptSet*: IntSet         # of PIdent.id
 
   PContext* = ref TContext
+  BodyTaskState* = enum
+    btPending,   ## enqueued by the header pass, not started
+    btRunning,   ## being semmed right now (recursion guard, §2.3)
+    btDone
+
+  BodyTask* = object
+    ## One deferred routine body — doc/parallel_compiler.md's unit of work
+    ## (§2.2), and later the unit of parallelism. Stage 1 runs these on one
+    ## thread, so what the record carries is not "state to ship to a worker"
+    ## but state the header pass is about to move past: everything a body sem
+    ## reads from `PContext` that is POSITIONAL. That is the same list
+    ## `tryExpr` snapshots (`semexprs`), plus the option stack.
+    ##
+    ## `scope` and `procCon` are the interesting ones. A routine's parameters
+    ## live in a scope opened by `semProcAux` and its `result` in a `PProcCon`;
+    ## deferring the body means detaching both from `PContext`'s stacks rather
+    ## than closing them, and re-attaching them at drain. The scope object
+    ## survives because this record holds it, and its `parent` chain still ends
+    ## at the module's top-level scope, which does not move.
+    key*: uint64                ## §2.3: `(module, ordinal)`, ordinal = the
+                                ## declaration's position in the header pass.
+                                ## Dispatch order is key order, which is what
+                                ## makes the output scheduling-independent.
+    state*: BodyTaskState
+    owner*: PSym                ## the routine
+    def*: PNode                 ## its definition; `owner.ast`, except that
+                                ## forward-decl reconciliation can rebind
+                                ## `owner`, so keep the node explicitly
+    resultType*: PType
+    isInlineIterator*: bool
+    scope*: PScope
+    procCon*: PProcCon
+    optionStack*: seq[POptionEntry]
+    options*: TOptions
+    notes*, warningAsErrors*: TNoteKinds
+    features*: set[Feature]
+
   TContext* = object of TPassContext # a context represents the module
                                      # that is currently being compiled
     enforceVoidContext*: PType
@@ -179,6 +219,9 @@ type
     lastTLineInfo*: TLineInfo
     sideEffects*: Table[int, seq[(TLineInfo, PSym)]] # symbol.id index
     inUncheckedAssignSection*: int
+    inUncheckedAccess*: int   # inside `{.cast(uncheckedAccess).}`: the fields
+                              # of a sum type are accessible outside of a
+                              # pattern matching `case`
     importModuleLookup*: Table[int, seq[int]] # (module.ident.id, [module.id])
     forwardTypeUpdates*: seq[(PSym, PType, PNode)]
       # top-level owner, type, and type node for delayed retries inside a
@@ -186,6 +229,12 @@ type
     forwardFieldUpdates*: seq[(PType, PNode, PType)]
       # object/tuple field definitions whose default values mention forward
       # types and need delayed const checking
+    forwardFlagUpdates*: seq[(PType, PType)]
+      # (owner, son) pairs whose `propagateToOwner` ran on a not yet reified
+      # forward type and has to be redone in the final pass
+    staleTypeFlags*: IntSet
+      # ids of the owners in `forwardFlagUpdates`; their flags are provisional
+      # too, so reading them makes the reader provisional in turn
     inTypeofContext*: int
 
     semAsgnOpr*: proc (c: PContext; n: PNode; k: TNodeKind): PNode {.nimcall.}
@@ -201,6 +250,32 @@ type
     hasSymRedefs*: bool
       # set once a redefinition mapping has been installed; makes `getGenSym`
       # consult the proc-con mapping for non-gensym symbols too.
+
+    bodyTasks*: seq[BodyTask]
+      # `--deferBodies:on` (doc/parallel_compiler.md stage 1): top-level routine
+      # bodies whose sem was postponed to the end of this module's header pass.
+      # Append-only, and already in key order because the header pass declares
+      # in source order — so stage 1 drains it front to back and needs no queue.
+      # `concurrency.TaskQueue` is what stage 4 replaces this with, once there
+      # is more than one worker to order.
+    bodyTaskIndex*: Table[ItemId, int]
+      # routine -> its entry in `bodyTasks`, for the on-demand path: a `const`
+      # or `static:` in the header pass can need a body that has not run yet
+      # (§4.6 step 2), and `transformBody` asks for it through
+      # `graph.demandRoutineBody`.
+    prevDemandRoutineBody*: proc (prc: PSym) {.closure.}
+      # the enclosing module's hook, restored by `closePContext`: an import is
+      # compiled from inside the importer's pass, so these nest.
+    deferAllBodies*: bool
+      # the declaration phase of a cycle group (`import m {.cyclic.}`): routine
+      # bodies are deferred like under `--deferBodies:on`, so that they can
+      # refer to declarations of the other modules of the group.
+    cyclePartners*: seq[PContext]
+      # the other modules of this module's cycle group; their deferred bodies
+      # are drained before a statement that could observe them.
+    cycleFromImports*: seq[PNode]
+      # the `from m import x` statements of this module that import from a
+      # module of its cycle group; `x` is resolved once `m` declared it.
 
   TBorrowState* = enum
     bsNone, bsReturnNotMatch, bsNoDistinct, bsGeneric, bsNotSupported, bsMatch
@@ -306,7 +381,7 @@ proc getGenSym*(c: PContext; s: PSym): PSym =
     it = it.next
   result = s
 
-proc considerGenSyms*(c: PContext; n: PNode) =
+proc considerGenSymsAux(c: PContext; n: PNode) =
   if n == nil:
     discard "can happen for nkFormalParams/nkArgList"
   elif n.kind == nkSym:
@@ -315,7 +390,16 @@ proc considerGenSyms*(c: PContext; n: PNode) =
       n.sym = s
   else:
     for i in 0..<n.safeLen:
-      considerGenSyms(c, n[i])
+      considerGenSymsAux(c, n[i])
+
+proc considerGenSyms*(c: PContext; n: PNode) =
+  var it = c.p
+  while it != nil:
+    if it.mappingExists:
+      # Save a tree traversal when no mapping exists
+      considerGenSymsAux(c, n)
+      return
+    it = it.next
 
 proc newOptionEntry*(conf: ConfigRef): POptionEntry =
   result = POptionEntry(
@@ -360,6 +444,7 @@ proc newContext*(graph: ModuleGraph; module: PSym): PContext =
     unknownIdents: initIntSet(),
     shadowDiscardedDefs: initIntSet(),
     realizedDefs: initIntSet(),
+    staleTypeFlags: initIntSet(),
     cache: graph.cache,
     graph: graph,
     signatures: initStrTable(),
@@ -462,6 +547,11 @@ proc makeTypeWithModifier*(c: PContext,
   else:
     result = newTypeS(modifier, c, skipIntLit(baseType, c.idgen))
 
+proc ownedRefsEnabled*(c: PContext): bool {.inline.} =
+  ## `owned` is a real type constructor (rather than erased) under the old
+  ## `--newruntime` switch or `--experimental:ownedRefs`.
+  result = optOwnedRefs in c.config.globalOptions or ownedRefs in c.features
+
 proc makeVarType*(c: PContext, baseType: PType; kind = tyVar): PType =
   if baseType.kind == kind:
     result = baseType
@@ -470,7 +560,7 @@ proc makeVarType*(c: PContext, baseType: PType; kind = tyVar): PType =
 
 proc makeTypeSymNode*(c: PContext, typ: PType, info: TLineInfo): PNode =
   let typedesc = newTypeS(tyTypeDesc, c)
-  incl typedesc.flagsImpl, tfCheckedForDestructor
+  typedesc.inclDerived {tfCheckedForDestructor}
   internalAssert(c.config, typ != nil)
   typedesc.addSonSkipIntLit(typ, c.idgen)
   let sym = newSym(skType, c.cache.idAnon, c.idgen, getCurrOwner(c), info,
@@ -549,7 +639,7 @@ template rangeHasUnresolvedStatic*(t: PType): bool =
 proc errorType*(c: PContext): PType =
   ## creates a type representing an error state
   result = newTypeS(tyError, c)
-  result.flagsImpl.incl tfCheckedForDestructor
+  result.inclDerived {tfCheckedForDestructor}
 
 proc errorNode*(c: PContext, n: PNode): PNode =
   result = newNodeI(nkEmpty, n.info)
@@ -649,10 +739,10 @@ template addExport*(c: PContext; s: PSym) =
   addExport(c.graph, c.module, s)
 
 proc addToGenericProcCache*(c: PContext; s: PSym; inst: PInstantiation) =
-  c.graph.procInstCache.mgetOrPut(s.itemId, @[]).add inst
+  c.graph.addProcInst(s, inst)
 
 proc addToGenericCache*(c: PContext; s: PSym; inst: PType) =
-  c.graph.typeInstCache.mgetOrPut(s.itemId, @[]).add inst
+  c.graph.addTypeInst(s, inst)
 
 proc sealRodFile*(c: PContext) =
   if c.config.symbolFiles != disabledSf:
@@ -663,12 +753,12 @@ proc sealRodFile*(c: PContext) =
     c.idgen.sealed = true # no further additions are allowed
 
 proc rememberExpansion*(c: PContext; info: TLineInfo; expandedSym: PSym) =
-  ## Templates and macros are very special in Nim; these have
-  ## inlining semantics so after semantic checking they leave no trace
-  ## in the sem'checked AST. This is very bad for IDE-like tooling
-  ## ("find all usages of this template" would not work). We need special
-  ## logic to remember macro/template expansions. This is done here and
-  ## delegated to the "NIF" file mechanism.
+  ## Templates and macros are inlined and leave no trace in the
+  ## sem'checked AST, and generic procs do not leave enough information
+  ## referencing the generic definition for tools to use for definitions
+  ## and usages, since they are instantiated by the compiler.
+  ## This is pecial logic that helps remember macro/template/generic proc
+  ## expansions, saving the data for the "NIF" file mechanism to handle.
   ##
   ## We only bother when a NIF file is actually going to be written (IC / `nim m`,
   ## `--compress`, semantic BIF output, or a running suggestion engine); a plain
@@ -691,13 +781,24 @@ proc renderNotLValue*(n: PNode): string =
   elif n.kind in {nkHiddenStdConv, nkHiddenSubConv} and n.len == 2:
     result = typeToString(n.typ.skipTypes(abstractVar)) & "(" & result & ")"
 
+proc notLValueHint*(n: PNode): string =
+  ## Extra line for an argument that is rejected for a `var` parameter because
+  ## it is a conversion: not every conversion keeps the l-value of its operand.
+  let n = if n.kind == nkHiddenDeref: n[0] else: n
+  if n.kind in {nkHiddenStdConv, nkHiddenSubConv, nkConv} and n.len == 2:
+    result = "the conversion does not keep the l-value of '" & $n[1] &
+      "'; copy it into a local variable, pass that and assign it back"
+  else:
+    result = ""
+
 proc isSsoStringIndex*(conf: ConfigRef; n: PNode): bool =
   result = conf.usesSso() and n.kind == nkBracketExpr and n.len >= 1 and
       n[0].typ != nil and
       n[0].typ.skipTypes(abstractVar + abstractInst - {tyTypeDesc}).kind == tyString
 
 proc isAssignable(c: PContext, n: PNode): TAssignableResult =
-  result = parampatterns.isAssignable(c.p.owner, n)
+  # only used for arguments of `var` parameters
+  result = parampatterns.isAssignable(c.p.owner, n, forVar = true)
 
 proc newHiddenAddrTaken(c: PContext, n: PNode, isOutParam: bool): PNode =
   if n.kind == nkHiddenDeref and not (c.config.backend == backendCpp or
@@ -743,6 +844,12 @@ proc analyseIfAddressTaken(c: PContext, n: PNode, isOutParam: bool): PNode =
   else:
     result = newHiddenAddrTaken(c, n, isOutParam)
 
+proc skipHiddenConvAndDeref*(n: PNode): PNode =
+  ## Skips what an implicit converter call can be wrapped in: a `var` or `lent`
+  ## result is dereferenced, and a result passed to an openArray is converted.
+  result = n
+  while result.kind in {nkHiddenDeref, nkHiddenStdConv}: result = result[^1]
+
 proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
   checkMinSonsLen(n, 1, c.config)
   if n[0].typ == nil:
@@ -755,8 +862,7 @@ proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
 
   template checkIfConverterCalled(c: PContext, n: PNode) =
     ## Checks if there is a converter call which wouldn't be checked otherwise
-    # Call can sometimes be wrapped in a deref
-    let node = if n.kind == nkHiddenDeref: n[0] else: n
+    let node = skipHiddenConvAndDeref(n)
     if node.kind == nkHiddenCallConv:
       analyseIfAddressTakenInCall(c, node, true)
   # get the real type of the callee

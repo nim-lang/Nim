@@ -69,11 +69,7 @@ proc processCmdLine(pass: TCmdLinePass, cmd: string; config: ConfigRef) =
         config.commandLine.add ':'
         config.commandLine.add p.val.quoteShell
 
-      if p.key == "": # `-` was passed to indicate main project is stdin
-        p.key = "-"
-        if processArgument(pass, p, argsCount, config): break
-      else:
-        processSwitch(pass, p, config)
+      processSwitch(pass, p, config)
     of cmdArgument:
       config.commandLine.add " "
       config.commandLine.add p.key.quoteShell
@@ -120,7 +116,7 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
   # so `loadConfigs` replays it instead of re-parsing the `nim.cfg` chain — the
   # driver runs on the exact same config its children will. See icconfig.nim.
   when not defined(nimKochBootstrap):
-    if conf.cmd in {cmdIc, cmdTrack}:
+    if conf.cmd in {cmdIc, cmdTrack} or isIcDriver(conf):
       ensureIcConfig(conf)
 
   var graph = newModuleGraph(cache, conf)
@@ -150,9 +146,9 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
     if conf.cmd == cmdTcc:
       tccgen.run(conf, conf.arguments)
   if optRun in conf.globalOptions:
-    let output = conf.absOutFile
     case conf.cmd
-    of cmdBackends, cmdTcc:
+    of cmdBackends, cmdTcc, cmdIc:
+      let output = conf.absOutFile
       let nimRunExe = getNimRunExe(conf)
       var cmdPrefix = ""
       if nimRunExe.len > 0: cmdPrefix.add nimRunExe.quoteShell
@@ -161,7 +157,11 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
       of backendJs:
         # D20210217T215950:here this flag is needed for node < v15.0.0, otherwise
         # tasyncjs_fail` would fail, refs https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode
-        if cmdPrefix.len == 0: cmdPrefix = findNodeJs().quoteShell
+        if cmdPrefix.len == 0:
+          let nodejs = findNodeJs()
+          if nodejs.len == 0:
+            rawMessage(conf, errGenerated, "NodeJS not found in PATH; please install it first, see https://nodejs.org/en/download")
+          cmdPrefix = nodejs.quoteShell
         cmdPrefix.add " --unhandled-rejections=strict"
       else: raiseAssert $conf.backend
       if cmdPrefix.len > 0: cmdPrefix.add " "
@@ -173,7 +173,7 @@ proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
       if conf.arguments.len > 0:
         # reserved for future use
         rawMessage(conf, errGenerated, "'$1 cannot handle arguments" % [$conf.cmd])
-      openDefaultBrowser($output)
+      openDefaultBrowser($conf.absOutFile)
     else:
       # support as needed
       rawMessage(conf, errGenerated, "'$1 cannot handle --run" % [$conf.cmd])

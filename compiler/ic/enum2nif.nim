@@ -885,6 +885,7 @@ proc toNifTag*(s: TMagic): string =
   of mNodeId: "nodeid"
   of mPrivateAccess: "privateaccess"
   of mZeroDefault: "zerodefault"
+  of mSymCustomPragmas: "symcustompragmas"
 
 
 proc parse*(t: typedesc[TMagic]; s: string): TMagic =
@@ -1167,6 +1168,7 @@ proc parse*(t: typedesc[TMagic]; s: string): TMagic =
   of "nodeid": mNodeId
   of "privateaccess": mPrivateAccess
   of "zerodefault": mZeroDefault
+  of "symcustompragmas": mSymCustomPragmas
   else: mNone
 
 
@@ -1475,6 +1477,7 @@ proc genFlags*(s: set[TNodeFlag]; dest: var string) =
     of nfLazyType: dest.add "l1"
     of nfLazyBody: discard  # process-local placeholder; never serialized
     of nfBroadcast: dest.add "v"
+    of nfFreshDeref: dest.add "q"
 
 
 proc parse*(t: typedesc[TNodeFlag]; s: string): set[TNodeFlag] =
@@ -1528,6 +1531,7 @@ proc parse*(t: typedesc[TNodeFlag]; s: string): set[TNodeFlag] =
         result.incl nfPreventCg
         inc i
       else: result.incl nfIsPtr
+    of 'q': result.incl nfFreshDeref
     of 'r': result.incl nfNoRewrite
     of 's':
       if i+1 < s.len and s[i+1] == '0':
@@ -1591,6 +1595,7 @@ proc genFlags*(s: set[TTypeFlag]; dest: var string) =
     of tfIsOutParam: dest.add "i5"
     of tfSendable: dest.add "s0"
     of tfImplicitStatic: dest.add "i6"
+    of tfSumType: dest.add "s1"
 
 
 proc parse*(t: typedesc[TTypeFlag]; s: string): set[TTypeFlag] =
@@ -1700,6 +1705,9 @@ proc parse*(t: typedesc[TTypeFlag]; s: string): set[TTypeFlag] =
     of 's':
       if i+1 < s.len and s[i+1] == '0':
         result.incl tfSendable
+        inc i
+      elif i+1 < s.len and s[i+1] == '1':
+        result.incl tfSumType
         inc i
       else: result.incl tfShallow
     of 't':

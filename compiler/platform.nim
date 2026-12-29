@@ -14,7 +14,7 @@
 # Feel free to test for your excentric platform!
 
 import
-  std/strutils
+  std/[envvars, strutils]
 
 when defined(nimPreviewSlimSystem):
   import std/assertions
@@ -27,7 +27,7 @@ type
     osIrix, osNetbsd, osFreebsd, osOpenbsd, osDragonfly, osCrossos, osAix, osPalmos, osQnx,
     osAmiga, osAtari, osNetware, osMacos, osMacosx, osIos, osHaiku, osAndroid, osVxWorks
     osGenode, osJS, osNimVM, osStandalone, osNintendoSwitch, osFreeRTOS, osZephyr,
-    osNuttX, osAny
+    osNuttX, osAny, osIllumos, osWasiP1
 
 type
   TInfoOSProp* = enum
@@ -124,7 +124,7 @@ const
       pathSep: ":", dirSep: "/",
       scriptExt: ".sh", curDir: ".",
       exeExt: "", extSep: ".",
-      props: {ospNeedsPIC}),
+      props: {ospNeedsPIC, ospPosix}),
      (name: "QNX",
       parDir: "..", dllFrmt: "lib$1.so", altDirSep: "/", objExt: ".o",
       newLine: "\x0A", pathSep: ":", dirSep: "/", scriptExt: ".sh", curDir: ".",
@@ -136,7 +136,7 @@ const
      (name: "Atari",
       parDir: "..", dllFrmt: "$1.dll", altDirSep: "/", objExt: ".o",
       newLine: "\x0A", pathSep: ":", dirSep: "/", scriptExt: "", curDir: ".",
-      exeExt: ".tpp", extSep: ".", props: {ospNeedsPIC}),
+      exeExt: ".tpp", extSep: ".", props: {ospNeedsPIC, ospPosix}),
      (name: "Netware",
       parDir: "..", dllFrmt: "$1.nlm", altDirSep: "/", objExt: "",
       newLine: "\x0D\x0A", pathSep: ":", dirSep: "/", scriptExt: ".sh",
@@ -148,7 +148,7 @@ const
       objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
       scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
       props: {ospNeedsPIC, ospPosix, ospLacksThreadVars}),
-     (name: "iOS", parDir: "..", dllFrmt: "lib$1.so", altDirSep: "/",
+     (name: "iOS", parDir: "..", dllFrmt: "lib$1.dylib", altDirSep: "/",
       objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
       scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
       props: {ospNeedsPIC, ospPosix}),
@@ -202,6 +202,14 @@ const
       objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
       scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
       props: {}),
+     (name: "illumos", parDir: "..", dllFrmt: "lib$1.so", altDirSep: "/",
+      objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
+      scriptExt: ".sh", curDir: ".", exeExt: "", extSep: ".",
+      props: {ospNeedsPIC, ospPosix}),
+     (name: "wasip1", parDir: "..", dllFrmt: "$1.wasm", altDirSep: "/",
+      objExt: ".o", newLine: "\x0A", pathSep: ":", dirSep: "/",
+      scriptExt: ".sh", curDir: ".", exeExt: ".wasm", extSep: ".",
+      props: {ospPosix}),
      ]
 
 type
@@ -295,6 +303,9 @@ proc listCPUnames*(): seq[string] =
     result.add CPU[i].name
 
 proc setTargetFromSystem*(t: var Target) =
-  t.hostOS = nameToOS(system.hostOS)
+  # Nim's compile-time hostOS reports Linux on Android. Detect the Android
+  # runtime before choosing the compiler's default target, so `android` is set
+  # while the Linux compatibility alias remains available.
+  t.hostOS = if getEnv("ANDROID_ROOT").len > 0: osAndroid else: nameToOS(system.hostOS)
   t.hostCPU = nameToCPU(system.hostCPU)
   t.setTarget(t.hostOS, t.hostCPU)

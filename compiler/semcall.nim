@@ -77,7 +77,7 @@ proc isAttachableRoutineTo(prc: PSym, arg: PType): bool =
       # has default value, parameter is not considered in type attachment
       continue
     let t = nominalRoot(prc.typ[i])
-    if t != nil and t.itemId == arg.itemId:
+    if t != nil and t.bindingId == arg.bindingId:
       # parameter `i` is a nominal type in this module
       # attachable if the nominal root `t` has the same id as `arg`
       return true
@@ -246,14 +246,14 @@ proc effectProblem(f, a: PType; result: var string; c: PContext) =
         result.add "\n  The `.raises` requirements differ. Annotate the " &
             "proc with {.raises: [].} to get extended error information."
       of efTagsDiffer:
-        result.add "\n  The `.tags` requirements differ."
+        result.addUnlistedEffect(f, a, c.config)
       of efTagsUnknown:
         result.add "\n  The `.tags` requirements differ. Annotate the " &
             "proc with {.tags: [].} to get extended error information."
       of efEffectsDelayed:
         result.add "\n  The `.effectsOf` annotations differ."
       of efTagsIllegal:
-        result.add "\n  The `.forbids` requirements caught an illegal tag."
+        result.addForbiddenEffect(f, a, c.config)
       when defined(drnim):
         if not c.graph.compatibleProps(c.graph, f, a):
           result.add "\n  The `.requires` or `.ensures` properties are incompatible."
@@ -357,6 +357,10 @@ proc presentFailedCandidates(c: PContext, n: PNode, errors: CandidateErrors):
           candidates.add renderNotLValue(nArg)
           candidates.add "' is immutable, not 'var'"
           candidates.add "\n"
+          let hint = notLValueHint(nArg)
+          if hint.len > 0:
+            candidates.add "  " & hint
+            candidates.add "\n"
         of kTypeMismatch:
           doAssert nArg != nil
           if nArg.kind in nkSymChoices:
@@ -377,32 +381,38 @@ proc presentFailedCandidates(c: PContext, n: PNode, errors: CandidateErrors):
             candidates.add "\n"
         of kGenericParamTypeMismatch:
           let pos = err.firstMismatch.arg
-          doAssert n[0].kind == nkBracketExpr and pos < n[0].len
-          let arg = n[0][pos]
-          doAssert arg != nil
           var wanted = err.firstMismatch.formal.typ
           if wanted.kind == tyGenericParam and wanted.genericParamHasConstraints:
             wanted = wanted.genericConstraint
-          let got = arg.typ.skipTypes({tyTypeDesc})
-          doAssert err.firstMismatch.formal != nil
-          doAssert wanted != nil
-          doAssert got != nil
-          candidates.add "  generic parameter mismatch, expected "
-          candidates.addTypeDeclVerboseMaybe(c.config, wanted)
-          candidates.add " but got '"
-          candidates.add renderTree(arg)
-          candidates.add "' of type: "
-          candidates.addTypeDeclVerboseMaybe(c.config, got)
-          if nArg.kind in nkSymChoices:
+          if not (n[0].kind == nkBracketExpr and pos < n[0].len):
+            # the explicit generic arguments are gone, e.g. for a call that
+            # was produced from an object field's default value (#24904)
+            candidates.add "  generic parameter mismatch, expected "
+            candidates.addTypeDeclVerboseMaybe(c.config, wanted)
             candidates.add "\n"
-            candidates.add ambiguousIdentifierMsg(nArg, indent = 2)
-          if got != nil and got.kind == tyProc and wanted.kind == tyProc:
-            # These are proc mismatches so,
-            # add the extra explict detail of the mismatch
-            candidates.addPragmaAndCallConvMismatch(wanted, got, c.config)
-          if got != nil:
-            effectProblem(wanted, got, candidates, c)
-          candidates.add "\n"
+          else:
+            let arg = n[0][pos]
+            doAssert arg != nil
+            let got = arg.typ.skipTypes({tyTypeDesc})
+            doAssert err.firstMismatch.formal != nil
+            doAssert wanted != nil
+            doAssert got != nil
+            candidates.add "  generic parameter mismatch, expected "
+            candidates.addTypeDeclVerboseMaybe(c.config, wanted)
+            candidates.add " but got '"
+            candidates.add renderTree(arg)
+            candidates.add "' of type: "
+            candidates.addTypeDeclVerboseMaybe(c.config, got)
+            if nArg.kind in nkSymChoices:
+              candidates.add "\n"
+              candidates.add ambiguousIdentifierMsg(nArg, indent = 2)
+            if got != nil and got.kind == tyProc and wanted.kind == tyProc:
+              # These are proc mismatches so,
+              # add the extra explict detail of the mismatch
+              candidates.addPragmaAndCallConvMismatch(wanted, got, c.config)
+            if got != nil:
+              effectProblem(wanted, got, candidates, c)
+            candidates.add "\n"
         of kUnknown: discard "do not break 'nim check'"
       else:
         candidates.add("  first type mismatch at position: " & $err.firstMismatch.arg)
@@ -436,6 +446,9 @@ proc presentFailedCandidates(c: PContext, n: PNode, errors: CandidateErrors):
           if err.firstMismatch.kind == kVarNeeded:
             candidates.add renderNotLValue(nArg)
             candidates.add "' is immutable, not 'var'"
+            let hint = notLValueHint(nArg)
+            if hint.len > 0:
+              candidates.add "\n  " & hint
           else:
             candidates.add renderTree(nArg)
             candidates.add "' is of type: "
@@ -689,14 +702,14 @@ proc bracketNotFoundError(c: PContext; n: PNode; flags: TExprFlags) =
       baseFilter + {skIterator}
     else: baseFilter
   # this will add the errors:
-  var r = resolveOverloads(c, n, n, filter, flags, errors, true)
+  discard resolveOverloads(c, n, n, filter, flags, errors, true)
   if errors.len == 0:
     localError(c.config, n.info, "could not resolve: " & $n)
   else:
     notFoundError(c, n, errors)
 
 proc instGenericConvertersArg*(c: PContext, a: PNode, x: TCandidate) =
-  let a = if a.kind == nkHiddenDeref: a[0] else: a
+  let a = skipHiddenConvAndDeref(a)
   if a.kind == nkHiddenCallConv and a[0].kind == nkSym:
     let s = a[0].sym
     if s.isGenericRoutineStrict:
@@ -727,18 +740,24 @@ proc markConvertersUsed*(c: PContext, n: PNode) =
     if a.kind == nkHiddenCallConv and a[0].kind == nkSym:
       markUsed(c, a.info, a[0].sym)
 
+proc commitGenericExpansions(c: PContext, m: TCandidate) =
+  for expansion in m.pendingGenericExpansions:
+    rememberExpansion(c, expansion.info, expansion.sym)
+
 proc indexTypesMatch(c: PContext, f, a: PType, arg: PNode): PNode =
   var m = newCandidate(c, f)
   result = paramTypesMatch(m, f, a, arg, nil)
   if m.genericConverter and result != nil:
     instGenericConvertersArg(c, result, m)
+  if result != nil:
+    commitGenericExpansions(c, m)
   when defined(icDbg):
     if result == nil and f != nil and a != nil and f.kind == tyEnum:
       echo "INDEXMISMATCH f=", typeToString(f), " itemId=", f.itemId,
-        " uniqueId=", f.uniqueId, " mod=", toFullPath(c.config, f.itemId.module.FileIndex),
+        " bindingId=", f.bindingId, " mod=", toFullPath(c.config, f.itemId.module.FileIndex),
         " sym=", (if f.sym != nil: $f.sym.itemId else: "nil"), " state=", f.state
       let a2 = a.skipTypes({tyRange})
-      echo "  a=", typeToString(a), " itemId=", a2.itemId, " uniqueId=", a2.uniqueId,
+      echo "  a=", typeToString(a), " itemId=", a2.itemId, " bindingId=", a2.bindingId,
         " mod=", toFullPath(c.config, a2.itemId.module.FileIndex),
         " sym=", (if a2.sym != nil: $a2.sym.itemId else: "nil"), " state=", a2.state
 
@@ -750,6 +769,7 @@ proc inferWithMetatype(c: PContext, formal: PType,
   if m.genericConverter and result != nil:
     instGenericConvertersArg(c, result, m)
   if result != nil:
+    commitGenericExpansions(c, m)
     # This almost exactly replicates the steps taken by the compiler during
     # param matching. It performs an embarrassing amount of back-and-forth
     # type jugling, but it's the price to pay for consistency and correctness
@@ -868,6 +888,20 @@ proc compactVoidArgs(n: PNode): PNode =
       if n[i] != nil:
         result.add n[i]
 
+proc eraseVoidParamArgs(call: PNode; callee: PSym) =
+  ## `void` parameters are erased from instantiated signatures, so must be
+  ## the references to `void` typed parameters passed to them (#3833)
+  let formals = callee.typ.n
+  if formals == nil or call.len <= formals.len: return
+  var i = 1
+  while i < call.len:
+    let arg = call[i]
+    if arg != nil and arg.kind == nkSym and arg.sym.kind == skParam and
+        arg.typ != nil and arg.typ.kind == tyVoid:
+      call.delSon(i)
+    else:
+      inc i
+
 proc semResolvedCall(c: PContext, x: var TCandidate,
                      n: PNode, flags: TExprFlags;
                      expectedType: PType = nil): PNode =
@@ -895,6 +929,7 @@ proc semResolvedCall(c: PContext, x: var TCandidate,
       else:
         c.inheritBindings(x, expectedType)
         finalCallee = generateInstance(c, x.calleeSym, x.bindings, n.info)
+        eraseVoidParamArgs(x.call, finalCallee)
     else:
       # For macros and templates, the resolved generic params
       # are added as normal params.
@@ -915,6 +950,8 @@ proc semResolvedCall(c: PContext, x: var TCandidate,
           x.call.add tn
         else:
           internalAssert c.config, false
+  if finalCallee.instantiatedFrom != nil:
+    rememberExpansion(c, info, finalCallee.instantiatedFrom)
   markUsed(c, info, finalCallee, isGenericInstance = true)
   onUse(info, finalCallee, isGenericInstance = true)
 
@@ -924,16 +961,17 @@ proc semResolvedCall(c: PContext, x: var TCandidate,
   result[0] = newSymNode(finalCallee, getCallLineInfo(result[0]))
   if finalCallee.magic notin {mArrGet, mArrPut}:
     result.typ = finalCallee.typ.returnType
+    if result.typ != nil and result.typ.kind == tyAnything and
+        finalCallee.kind in {skProc, skFunc, skMethod, skConverter} and
+        c.inGenericContext == 0:
+      # the routine is still being checked and its `auto` return type
+      # has not been inferred yet (#13736)
+      localError(c.config, n.info, "cannot infer the return type of '" &
+        finalCallee.name.s & "': it is called recursively before a " &
+        "'return' or 'result' assignment determines it")
+      result.typ = errorType(c)
   updateDefaultParams(c, result)
-
-proc canDeref(n: PNode): bool {.inline.} =
-  result = n.len >= 2 and (let t = n[1].typ;
-    t != nil and t.skipTypes({tyGenericInst, tyAlias, tySink}).kind in {tyPtr, tyRef})
-
-proc tryDeref(n: PNode): PNode =
-  result = newNodeI(nkHiddenDeref, n.info)
-  result.typ = n.typ.skipTypes(abstractInst)[0]
-  result.add n
+  commitGenericExpansions(c, x)
 
 proc semOverloadedCall(c: PContext, n, nOrig: PNode,
                        filter: TSymKinds, flags: TExprFlags;
@@ -1029,6 +1067,8 @@ proc explicitGenericInstantiation(c: PContext, n: PNode, s: PSym, doError: bool)
         result.typ = makeTypeFromExpr(c, result.copyTree)
       elif doError:
         notFoundError(c, n, errors)
+    else:
+      rememberExpansion(c, getCallLineInfo(n), s)
   elif a.kind in {nkClosedSymChoice, nkOpenSymChoice}:
     # choose the generic proc with the proper number of type parameters.
     result = newNodeI(a.kind, getCallLineInfo(n))

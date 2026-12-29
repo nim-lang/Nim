@@ -173,10 +173,13 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
         expSign = -1
 
       inc(i)
-    if s[i] notin {'0'..'9'}:
+    if i >= s.len or s[i] notin {'0'..'9'}:
       return 0
     while i < s.len and s[i] in {'0'..'9'}:
-      exponent = exponent * 10 + (ord(s[i]) - ord('0'))
+      # saturate instead of overflowing; anything this large is already
+      # far outside the range of a float and handled by the check below.
+      if exponent < 100_000_000:
+        exponent = exponent * 10 + (ord(s[i]) - ord('0'))
       inc(i)
       while i < s.len and s[i] == '_': inc(i) # underscores are allowed and ignored
 
@@ -185,7 +188,8 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
   var absExponent = abs(realExponent)
 
   # if exponent greater than can be represented: +/- zero or infinity
-  if absExponent > 999:
+  # only sure for a short mantissa: a long one shifts the magnitude and may wrap integer
+  if absExponent > 999 and kdigits + fdigits <= 19:
     if integer == 0:
       number = 0.0
     elif expNegative:
@@ -217,6 +221,7 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
   var t: array[500, char] # flaviu says: 325 is the longest reasonable literal
   var ti = 0
   let maxlen = t.high - "e+000".len # reserve enough space for exponent
+  var dropped = 0 # digits that do not fit: they scale the mantissa by 10^dropped
 
   let endPos = i
   result = endPos
@@ -224,16 +229,23 @@ proc nimParseBiggestFloat(s: openArray[char], number: var BiggestFloat,
   # re-parse without error checking, any error should be handled by the code above.
   if i < endPos and s[i] == '.': i.inc
   while i < endPos and s[i] in {'0'..'9','+','-'}:
-    if ti < maxlen:
+    if s[i] == '0' and ti == ord(hasSign) + 1 and t[ord(hasSign)] == '0':
+      discard # leading zeros do not change the value
+    elif ti < maxlen:
       t[ti] = s[i]; inc(ti)
+    else:
+      inc(dropped)
     inc(i)
     while i < endPos and s[i] in {'.', '_'}: # skip underscore and decimal point
       inc(i)
 
   # insert exponent
+  # at most 494 digits are kept: 10^+-999 is already out of range
+  realExponent = clamp(realExponent + dropped, -999, 999)
+  absExponent = abs(realExponent)
   t[ti] = 'E'
   inc(ti)
-  t[ti] = if expNegative: '-' else: '+'
+  t[ti] = if realExponent < 0: '-' else: '+'
   inc(ti, 4)
 
   # insert adjusted exponent

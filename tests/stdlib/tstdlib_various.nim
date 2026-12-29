@@ -27,7 +27,7 @@ Hi Andreas! How do you feel, Rumpf?
 [2, 3, 4, 5]
 [2, 3, 4, 5, 6]
 [1, 2, 3, 4, 5, 6]
-<h1><a href="http://force7.de/nim">Nim</a></h1>
+<h1><a href="http://force7.de/nim" aria-label="Test">Nim</a></h1>
 '''
 """
 
@@ -103,6 +103,22 @@ block tpermutations:
     echo v
   while v.prevPermutation():
     echo v
+
+
+block tpermutationsNaN:
+  # issue #23541: bare >=/<= are false with NaN, nextPermutation cycled forever
+  var v = [1.0, NaN, NaN]
+  var n = 0
+  while v.nextPermutation():
+    inc n
+    doAssert n < 10
+  doAssert n == 0
+
+  var w = [3.0, 2.0, 1.0]
+  var m = 0
+  while w.prevPermutation():
+    inc m
+  doAssert m == 5
 
 
 
@@ -219,7 +235,7 @@ block tsqlparser:
 
 block txmlgen:
   var nim = "Nim"
-  echo h1(a(href="http://force7.de/nim", nim))
+  echo h1(a(href="http://force7.de/nim", `aria-label`="Test", nim))
 
 
 

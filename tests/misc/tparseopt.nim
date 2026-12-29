@@ -33,7 +33,7 @@ cmdShortOption key: j value: '4'
 cmdArgument key: ok value: ''
 parseopt stdin
 cmdShortOption key: j value: '4'
-cmdShortOption key:  value: ''
+cmdArgument key: - value: ''
 '''
 joinable: false
 """

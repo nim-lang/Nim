@@ -238,6 +238,7 @@ proc fromJson*[T](a: var T, b: JsonNode, opt = Joptions()) =
       a = T()
       fromJson(a[], b, opt)
   elif T is array:
+    checkJson b.kind == JArray
     checkJson a.len == b.len, "Json array size doesn't match for " & $T
     var i = 0
     for ai in mitems(a):
@@ -248,6 +249,7 @@ proc fromJson*[T](a: var T, b: JsonNode, opt = Joptions()) =
     for val in b.getElems:
       incl a, jsonTo(val, E)
   elif T is seq:
+    checkJson b.kind == JArray
     a.setLen b.len
     for i, val in b.getElems:
       fromJson(a[i], val, opt)
@@ -362,9 +364,7 @@ proc fromJsonHook*[K: string|cstring, V](t: var (Table[K, V] | OrderedTable[K, V
     assert foo.t == [("one", 1), ("two", 2)].toTable
     assert foo.ot == [("one", 1), ("three", 3)].toOrderedTable
 
-  assert jsonNode.kind == JObject,
-          "The kind of the `jsonNode` must be `JObject`, but its actual " &
-          "type is `" & $jsonNode.kind & "`."
+  checkJson jsonNode.kind == JObject, $jsonNode.kind
   clear(t)
   for k, v in jsonNode:
     t[k] = jsonTo(v, V, opt)
@@ -403,9 +403,7 @@ proc fromJsonHook*[A](s: var SomeSet[A], jsonNode: JsonNode, opt = Joptions()) =
     assert foo.hs == ["hash", "set"].toHashSet
     assert foo.os == ["ordered", "set"].toOrderedSet
 
-  assert jsonNode.kind == JArray,
-          "The kind of the `jsonNode` must be `JArray`, but its actual " &
-          "type is `" & $jsonNode.kind & "`."
+  checkJson jsonNode.kind == JArray, $jsonNode.kind
   clear(s)
   for v in jsonNode:
     incl(s, jsonTo(v, A, opt))
@@ -472,9 +470,13 @@ proc fromJsonHook*(a: var StringTableRef, b: JsonNode) =
     assert t[] == newStringTable("name", "John", "surname", "Doe",
                                  modeCaseSensitive)[]
 
+  checkJson b.kind == JObject, $b.kind
+  checkJson b.hasKey("mode") and b.hasKey("table"),
+    "Expecting keys 'mode' and 'table' for StringTableRef got " & b.pretty()
+  let b2 = b["table"]
+  checkJson b2.kind == JObject, $b2.kind
   var mode = jsonTo(b["mode"], StringTableMode)
   a = newStringTable(mode)
-  let b2 = b["table"]
   for k,v in b2: a[k] = jsonTo(v, string)
 
 proc toJsonHook*(a: StringTableRef): JsonNode =

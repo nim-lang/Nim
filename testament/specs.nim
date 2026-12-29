@@ -24,6 +24,7 @@ var compilerPrefix* = findExe("nim")
 let isTravis* = existsEnv("TRAVIS")
 let isAppVeyor* = existsEnv("APPVEYOR")
 let isAzure* = existsEnv("TF_BUILD")
+let isGithubActions* = existsEnv("GITHUB_ACTIONS")
 
 var skips*: seq[string]
 
@@ -104,6 +105,28 @@ type
     inlineErrors*: seq[InlineError] # line information to error message
     debugInfo*: string # debug info to give more context
     retries*: int # number of retry attempts after the test fails
+
+proc cmdTarget*(cmd: string): set[TTarget] =
+  ## The backend that a spec's `cmd` hardcodes, as in `nim cpp $file`. Empty if
+  ## `cmd` does not determine it: it uses `$target`, selects the backend via a
+  ## switch, or does not invoke a compile command of Nim.
+  result = {}
+  if "$target" in cmd: return
+  var args = ""
+  for prefix in [compilerPrefix & " ", "$nim "]:
+    if cmd.startsWith(prefix):
+      args = cmd[prefix.len .. ^1]
+      break
+  var command = ""
+  for arg in args.splitWhitespace:
+    if arg.startsWith("--backend") or arg.startsWith("-b:"): return
+    if command.len == 0 and not arg.startsWith("-"): command = arg
+  case command.normalize
+  of "c", "cc", "compile", "compiletoc": result = {targetC}
+  of "cpp", "compiletocpp": result = {targetCpp}
+  of "objc", "compiletooc": result = {targetObjC}
+  of "js", "compiletojs": result = {targetJS}
+  else: discard
 
 proc getCmd*(s: TSpec): string =
   if s.cmd.len == 0:
@@ -313,7 +336,11 @@ proc initSpec*(filename: string): TSpec =
 
 proc isCurrentBatch*(testamentData: TestamentData; filename: string): bool =
   if testamentData.testamentNumBatch != 0:
-    hash(filename) mod testamentData.testamentNumBatch == testamentData.testamentBatch
+    let count = testamentData.testamentNumBatch
+    # String hashes can be negative. Normalize the remainder so every test maps
+    # to one of the non-negative batch indexes instead of silently mapping to
+    # no batch at all.
+    ((hash(filename) mod count) + count) mod count == testamentData.testamentBatch
   else:
     true
 
@@ -434,8 +461,10 @@ proc parseSpec*(filename: string): TSpec =
           if isTravis: result.err = reDisabled
         of "appveyor": # deprecated
           if isAppVeyor: result.err = reDisabled
-        of "azure":
+        of "azure": # deprecated
           if isAzure: result.err = reDisabled
+        of "github":
+          if isGithubActions: result.err = reDisabled
         else:
           # Check whether the value exists as an OS or CPU that is
           # defined in `compiler/platform`.

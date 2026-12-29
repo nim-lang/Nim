@@ -73,3 +73,9 @@ template genericTemplate[N, Z](f: Foo[N, Z], ll = 3, zz = 12): int = N
 static:
   echo genericTemplate(x)
 
+macro staticArrayLen7359[N: static[int]](bar: array[N, int]): untyped = # bug #7359
+  var baz: array[N, NimNode]
+  result = newStmtList()
+  result.add newIntLitNode(N)
+
+doAssert staticArrayLen7359([1, 2, 3]) == 3

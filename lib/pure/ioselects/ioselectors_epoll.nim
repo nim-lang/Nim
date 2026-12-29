@@ -7,12 +7,24 @@
 #    distribution, for details about the copyright.
 #
 
-# This module implements Linux epoll().
+# This module implements Linux and illumos epoll().
 
 import std/[posix, times, epoll]
 
 # Maximum number of events that can be returned
 const MAX_EPOLL_EVENTS = 64
+
+# illumos uses Linux-compatible flags here, not its native O_* values.
+var
+  EFD_CLOEXEC {.importc, header: "<sys/eventfd.h>".}: cint
+  EFD_NONBLOCK {.importc, header: "<sys/eventfd.h>".}: cint
+  TFD_CLOEXEC {.importc, header: "<sys/timerfd.h>".}: cint
+  TFD_NONBLOCK {.importc, header: "<sys/timerfd.h>".}: cint
+
+when not defined(android):
+  var
+    SFD_CLOEXEC {.importc, header: "<sys/signalfd.h>".}: cint
+    SFD_NONBLOCK {.importc, header: "<sys/signalfd.h>".}: cint
 
 when not defined(android):
   type
@@ -34,7 +46,10 @@ when not defined(android):
       ssi_utime*: uint64
       ssi_stime*: uint64
       ssi_addr*: uint64
-      pad* {.importc: "__pad".}: array[0..47, uint8]
+      when defined(illumos):
+        pad* {.importc: "ssi_pad".}: array[0..47, uint8]
+      else:
+        pad* {.importc: "__pad".}: array[0..47, uint8]
 
 proc timerfd_create(clock_id: ClockId, flags: cint): cint
      {.cdecl, importc: "timerfd_create", header: "<sys/timerfd.h>".}
@@ -47,6 +62,23 @@ proc eventfd(count: cuint, flags: cint): cint
 when not defined(android):
   proc signalfd(fd: cint, mask: var Sigset, flags: cint): cint
        {.cdecl, importc: "signalfd", header: "<sys/signalfd.h>".}
+
+when defined(linux) and not defined(android) and not (defined(mips) or
+    defined(mipsel) or defined(mips64) or defined(mips64el) or
+    defined(alpha) or defined(ia64)):
+  # pidfd_open(2) has this number on every architecture that uses the common
+  # syscall table; it is not taken from <sys/syscall.h> because older headers
+  # do not define it
+  const SYS_pidfd_open = clong(434)
+  proc pidfdOpen(n: clong): cint
+       {.cdecl, importc: "syscall", varargs, header: "<unistd.h>".}
+  const hasPidfd = true
+else:
+  const hasPidfd = false
+
+const pidfdParam = -1
+  ## `param` of a process key whose descriptor is a pidfd; a signalfd keeps
+  ## the pid there
 
 when hasThreadSupport:
   type
@@ -83,7 +115,7 @@ proc newSelector*[T](): Selector[T] =
   # Start with a reasonable size, checkFd() will grow this on demand
   let numFD = initialNumFD()
 
-  var epollFD = epoll_create1(O_CLOEXEC)
+  var epollFD = epoll_create1(EPOLL_CLOEXEC)
   if epollFD < 0:
     raiseOSError(osLastError())
 
@@ -112,7 +144,7 @@ proc close*[T](s: Selector[T]) =
     raiseIOSelectorsError(osLastError())
 
 proc newSelectEvent*(): SelectEvent =
-  let fdci = eventfd(0, O_CLOEXEC or O_NONBLOCK)
+  let fdci = eventfd(0, EFD_CLOEXEC or EFD_NONBLOCK)
   if fdci == -1:
     raiseIOSelectorsError(osLastError())
   result = cast[SelectEvent](allocShared0(sizeof(SelectEventImpl)))
@@ -229,11 +261,12 @@ proc unregister*[T](s: Selector[T], fd: int|SocketHandle) =
           var epv = EpollEvent()
           if epoll_ctl(s.epollFD, EPOLL_CTL_DEL, fdi.cint, addr epv) != 0:
             raiseIOSelectorsError(osLastError())
-          var nmask, omask: Sigset
-          discard sigemptyset(nmask)
-          discard sigemptyset(omask)
-          discard sigaddset(nmask, SIGCHLD)
-          unblockSignals(nmask, omask)
+          if pkey.param != pidfdParam:
+            var nmask, omask: Sigset
+            discard sigemptyset(nmask)
+            discard sigemptyset(omask)
+            discard sigaddset(nmask, SIGCHLD)
+            unblockSignals(nmask, omask)
           dec(s.count)
         if posix.close(cint(fdi)) != 0:
           raiseIOSelectorsError(osLastError())
@@ -270,7 +303,7 @@ proc registerTimer*[T](s: Selector[T], timeout: int, oneshot: bool,
   var
     newTs: Itimerspec
     oldTs: Itimerspec
-  let fdi = timerfd_create(CLOCK_MONOTONIC, O_CLOEXEC or O_NONBLOCK).int
+  let fdi = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC or TFD_NONBLOCK).int
   if fdi == -1:
     raiseIOSelectorsError(osLastError())
 
@@ -314,7 +347,7 @@ when not defined(android):
     discard sigaddset(nmask, cint(signal))
     blockSignals(nmask, omask)
 
-    let fdi = signalfd(-1, nmask, O_CLOEXEC or O_NONBLOCK).int
+    let fdi = signalfd(-1, nmask, SFD_CLOEXEC or SFD_NONBLOCK).int
     if fdi == -1:
       raiseIOSelectorsError(osLastError())
 
@@ -331,6 +364,27 @@ when not defined(android):
 
   proc registerProcess*[T](s: Selector, pid: int,
                            data: T): int {.discardable.} =
+    when hasPidfd:
+      # A pidfd becomes readable when the process ends, also when it ended
+      # before this call. With a signalfd, a SIGCHLD that arrives before the
+      # signal is blocked below is lost, and the exit is never reported.
+      let pidfd = pidfdOpen(SYS_pidfd_open, cint(pid), cuint(0))
+      if pidfd != -1:
+        let fdi = pidfd.int
+        s.checkFd(fdi)
+        doAssert(s.fds[fdi].ident == InvalidIdent)
+        var epv = EpollEvent(events: EPOLLIN)
+        epv.data.u64 = fdi.uint
+        if epoll_ctl(s.epollFD, EPOLL_CTL_ADD, pidfd, addr epv) != 0:
+          raiseIOSelectorsError(osLastError())
+        s.setKey(fdi, {Event.Process, Event.Oneshot}, pidfdParam, data)
+        inc(s.count)
+        return fdi
+      let err = osLastError()
+      # ENOSYS: Linux before 5.3; EPERM: seccomp filters that do not know the
+      # syscall yet. Both fall back to the signalfd.
+      if cint(err) != ENOSYS and cint(err) != EPERM:
+        raiseIOSelectorsError(err)
     var
       nmask: Sigset
       omask: Sigset
@@ -340,7 +394,7 @@ when not defined(android):
     discard sigaddset(nmask, posix.SIGCHLD)
     blockSignals(nmask, omask)
 
-    let fdi = signalfd(-1, nmask, O_CLOEXEC or O_NONBLOCK).int
+    let fdi = signalfd(-1, nmask, SFD_CLOEXEC or SFD_NONBLOCK).int
     if fdi == -1:
       raiseIOSelectorsError(osLastError())
 
@@ -358,6 +412,7 @@ when not defined(android):
 
 proc registerEvent*[T](s: Selector[T], ev: SelectEvent, data: T) =
   let fdi = int(ev.efd)
+  s.checkFd(fdi)
   doAssert(s.fds[fdi].ident == InvalidIdent, "Event is already registered in the queue!")
   s.setKey(fdi, {Event.User}, 0, data)
   var epv = EpollEvent(events: EPOLLIN or EPOLLRDHUP)
@@ -428,15 +483,19 @@ proc selectInto*[T](s: Selector[T], timeout: int,
               raiseIOSelectorsError(osLastError())
             rkey.events.incl(Event.Signal)
           elif Event.Process in pkey.events:
-            var data = SignalFdInfo()
-            if posix.read(cint(fdi), addr data,
-                          sizeof(SignalFdInfo)) != sizeof(SignalFdInfo):
-              raiseIOSelectorsError(osLastError())
-            if cast[int](data.ssi_pid) == pkey.param:
+            if pkey.param == pidfdParam:
+              # a readable pidfd means the process has ended
               rkey.events.incl(Event.Process)
             else:
-              inc(i)
-              continue
+              var data = SignalFdInfo()
+              if posix.read(cint(fdi), addr data,
+                            sizeof(SignalFdInfo)) != sizeof(SignalFdInfo):
+                raiseIOSelectorsError(osLastError())
+              if cast[int](data.ssi_pid) == pkey.param:
+                rkey.events.incl(Event.Process)
+              else:
+                inc(i)
+                continue
           elif Event.User in pkey.events:
             var data: uint64 = 0
             if posix.read(cint(fdi), addr data,
@@ -495,7 +554,7 @@ template isEmpty*[T](s: Selector[T]): bool =
   (s.count == 0)
 
 proc contains*[T](s: Selector[T], fd: SocketHandle|int): bool {.inline.} =
-  return s.fds[fd.int].ident != InvalidIdent
+  return fd.int < s.numFD and s.fds[fd.int].ident != InvalidIdent
 
 proc getData*[T](s: Selector[T], fd: SocketHandle|int): var T =
   let fdi = int(fd)

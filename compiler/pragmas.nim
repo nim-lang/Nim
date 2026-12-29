@@ -58,6 +58,9 @@ const
     wPragma, wEmit, wUnroll,
     wLinearScanEnd, wPatterns, wTrMacros, wEffects, wNoForward, wReorder, wComputedGoto,
     wExperimental, wDoctype, wThis, wUsed, wInvariant, wAssume, wAssert}
+  moduleWidePragmas* = {wCompile, wLink, wPassl, wPassc, wLocalPassc}
+    ## pragmas that act on the module's C compilation or on the link;
+    ## only valid as a statement of the module itself, not inside a routine
   stmtPragmasTopLevel* = {wChecks, wObjChecks, wFieldChecks, wRangeChecks,
     wBoundChecks, wOverflowChecks, wNilChecks, wStaticBoundchecks,
     wStyleChecks, wAssertions,
@@ -635,7 +638,9 @@ proc semAsmOrEmit*(con: PContext, n: PNode, marker: char): PNode =
         # XXX what to do here if 'amb' is true?
         if e != nil:
           incl(e.flagsImpl, sfUsed)
-          if isDefined(con.config, "nimPreviewAsmSemSymbol"):
+          if isDefined(con.config, "nimPreviewAsmSemSymbol") and
+              not (e.kind == skParam and e.typ.kind == tyStatic):
+            # (the value of a `static` param would end up as verbatim text)
             result.add con.semExprWithType(con, newSymNode(e), {efTypeAllowed})
           else:
             result.add newSymNode(e)
@@ -815,7 +820,8 @@ proc semCustomPragma(c: PContext, n: PNode, sym: PSym): PNode =
   trySuggestPragmas(c, callNode[0])
 
   let r = c.semOverloadedCall(c, callNode, n, {skTemplate}, {efNoUndeclared})
-  if r.isNil or sfCustomPragma notin r[0].sym.flags:
+  if r.isNil or r.len == 0 or r[0].kind != nkSym or
+      sfCustomPragma notin r[0].sym.flags:
     invalidPragma(c, n)
     return n
 
@@ -826,7 +832,7 @@ proc semCustomPragma(c: PContext, n: PNode, sym: PSym): PNode =
 
   result = r
   # Transform the nkCall node back to its original form if possible
-  if n.kind == nkIdent and r.len == 1:
+  if n.kind in nkIdentKinds and r.len == 1:
     # pragma() -> pragma
     result = result[0]
   elif n.kind == nkExprColonExpr and r.len == 2:
@@ -894,7 +900,11 @@ proc singlePragma(c: PContext, sym: PSym, n: PNode, i: var int,
     i.inc(userPragma.ast.len - 1) # inc by -1 is ok, user pragmas was empty
   else:
     let k = whichKeyword(ident)
-    if k in validPragmas:
+    if k in moduleWidePragmas and k in validPragmas and
+        sym != nil and sym.kind != skModule:
+      localError(c.config, it.info, "the '" & ident.s &
+        "' pragma applies to the whole module and must be at module level, not inside a routine")
+    elif k in validPragmas:
       checkPragmaUse(c, key.info, k, ident.s, (if sym != nil: sym else: c.module))
       case k
       of wExportc, wExportCpp:
@@ -1167,7 +1177,7 @@ proc singlePragma(c: PContext, sym: PSym, n: PNode, i: var int,
         let s = expectStrLit(c, it)
         appendToModule(sym, n)
         extccomp.addLocalCompileOption(c.config, s, toFullPathConsiderDirty(c.config, sym.info.fileIndex))
-        recordPragma(c, it, "localpassl", s)
+        recordPragma(c, it, "localpassc", s)
       of wPush:
         processPush(c, n, i + 1)
         result = true
@@ -1336,6 +1346,11 @@ proc singlePragma(c: PContext, sym: PSym, n: PNode, i: var int,
       else: invalidPragma(c, it)
     elif comesFromPush and whichKeyword(ident) != wInvalid:
       discard "ignore the .push pragma; it doesn't apply"
+    elif validPragmas == procTypePragmas and k in procPragmas:
+      # `proc p(): proc() {.importc.}` attaches the pragma to the return type
+      localError(c.config, it.info, "invalid pragma for a proc type: " &
+        renderTree(it, {renderNoComments}) &
+        "; if it is meant for the routine, put its proc return type in parentheses")
     else:
       # semCustomPragma gives appropriate error for invalid pragmas
       n[i] = semCustomPragma(c, it, sym)

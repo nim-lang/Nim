@@ -113,7 +113,7 @@ nimCsourcesHash(){
 }
 
 nimBuildCsourcesIfNeeded(){
-  # goal: allow cachine each tagged version independently
+  # goal: allow caching each tagged version independently
   # to avoid rebuilding, so that tools like `git bisect`
   # can grab a cached past version without rebuilding.
   nimDefineVars

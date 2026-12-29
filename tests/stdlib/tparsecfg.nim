@@ -136,3 +136,116 @@ block: # bug #25674
   dict.setSectionKey("", "key", "value\c")
   var s = newStringStream()
   dict.writeConfig(s)
+
+proc events(s: string): seq[string] =
+  ## Collects at most 16 events, so that a parser that stops advancing fails the
+  ## comparison instead of hanging the test.
+  var p: CfgParser
+  p.open(newStringStream(s), "test.cfg")
+  for _ in 0 ..< 16:
+    let e = p.next()
+    case e.kind
+    of cfgEof: break
+    of cfgSectionStart: result.add "S:" & e.section
+    of cfgKeyValuePair: result.add "K:" & e.key & "=" & e.value
+    of cfgOption: result.add "O:" & e.key & "=" & e.value
+    of cfgError: result.add "E"
+  p.close()
+
+block: # open() applies lineOffset, close() closes the input stream
+  var p: CfgParser
+  p.open(newStringStream("a=1"), "test.cfg")
+  doAssert p.getLine == 1
+  p.close()
+
+  var q: CfgParser
+  let input = newStringStream("a=1")
+  q.open(input, "test.cfg", 5)
+  doAssert q.getLine == 6
+  doAssert input.data == "a=1"
+  q.close()
+  doAssert input.data == ""
+
+block: # single-character escapes in a quoted string
+  for (escape, expected) in [
+      ("\\n", "\n"), ("\\r", "\r"), ("\\c", "\r"), ("\\l", "\L"),
+      ("\\f", "\f"), ("\\e", "\e"), ("\\a", "\a"), ("\\b", "\b"),
+      ("\\v", "\v"), ("\\t", "\t"), ("\\\"", "\""), ("\\\\", "\\")]:
+    doAssert events("k=\"a" & escape & "b\"") == @["K:k=a" & expected & "b"], escape
+
+block: # hexadecimal and decimal escapes in a quoted string
+  for (escape, expected) in [("\\x41", "A"), ("\\x414", "A4"), ("\\x7", "\7"),
+      ("\\65", "A"), ("\\65B", "AB"), ("\\0065", "A"), ("\\255", "\255")]:
+    doAssert events("k=\"" & escape & "\"") == @["K:k=" & expected], escape
+  doAssert events("k=\"\\256\"")[0] == "E"
+
+block: # an empty or one-character string is not a long string
+  doAssert events("k=\"\"") == @["K:k="]
+  doAssert events("k=\"a\"") == @["K:k=a"]
+  doAssert events("k=\"\"\nj=\"x\"") == @["K:k=", "K:j=x"]
+  doAssert events("k=\"a\"\nj=2") == @["K:k=a", "K:j=2"]
+
+block: # triple-quoted long strings
+  doAssert events("k=\"\"\"abc\"\"\"") == @["K:k=abc"]
+  doAssert events("k=\"\"\"\nabc\"\"\"") == @["K:k=abc"], "leading newline is skipped"
+  doAssert events("k=\"\"\"a\"b\"\"c\"\"\"") == @["K:k=a\"b\"\"c"]
+  doAssert events("k=\"\"\"a\nb\"\"\"") == @["K:k=a\nb"]
+  doAssert events("k=\"\"\"a\r\nb\"\"\"") == @["K:k=a\nb"]
+  doAssert events("k=\"\"\"v\"\"\"\nj=2") == @["K:k=v", "K:j=2"]
+  doAssert events("k=\"\"\"v\"\"\"") == @["K:k=v"]
+  var p: CfgParser
+  p.open(newStringStream("k=\"\"\"v\"\"\"\nj=2"), "test.cfg")
+  doAssert p.next().kind == cfgKeyValuePair
+  doAssert p.getLine == 2, "the newline after the closing quotes is counted"
+  p.close()
+
+block: # raw strings do not process escapes, symbols may start with r
+  doAssert events("k=r\"a\\nb\"") == @["K:k=a\\nb"]
+  doAssert events("k=R\"a\\\\b\"") == @["K:k=a\\\\b"]
+  doAssert events("rabc=1") == @["K:rabc=1"]
+  doAssert events("k=rabc") == @["K:k=rabc"]
+  doAssert events("r=1") == @["K:r=1"]
+
+block: # command-line options and stray tokens
+  doAssert events("--opt:val") == @["O:opt=val"]
+  doAssert events("--opt=val") == @["O:opt=val"]
+  # After an invalid token the parser moves on, so the loop in the module
+  # documentation reaches cfgEof.
+  let stray = events("=x")
+  doAssert stray.len < 16 and "E" in stray
+  let bracket = events("a=1\n]\nb=2")
+  doAssert bracket.len < 16 and "E" in bracket and bracket[^1] == "K:b=2"
+
+block: # writeConfig escapes values
+  var dict = newConfig()
+  for (value, written) in [("a:b\\c", "k=\"a:b\\\\c\""), ("a\r\nb", "k=\"a\\c\\lb\""),
+      ("a\r\n", "k=\"a\\c\\l\""), ("a\nb", "k=\"a\\nb\""),
+      ("say \"hi\" now", "k=\"\"\"say \"hi\" now\"\"\"")]:
+    dict.setSectionKey("", "k", value)
+    doAssert $dict == written & "\n", value
+    doAssert loadConfig(newStringStream($dict)).getSectionValue("", "k") == value, value
+
+block: # writeConfig quotes sections and command keys that are not symbols
+  var dict = newConfig()
+  dict.setSectionKey("a:b", "k", "v")
+  doAssert $dict == "[\"a:b\"]\nk=v\n"
+  for (key, written) in [("k", "k=v"), ("-", "-=v"), ("ab", "ab=v"), ("a-b", "a-b=v"), ("-x", "-x=v"),
+      ("--opt", "--opt:v"), ("--a:b", "--\"a:b\":v"), ("--a!", "--\"a!\":v"),
+      ("--!", "--\"!\":v")]:
+    var d = newConfig()
+    d.setSectionKey("", key, "v")
+    doAssert $d == written & "\n", key
+    doAssert loadConfig(newStringStream($d)).getSectionValue("", key) == "v", key
+
+block: # deleting sections and keys
+  var dict = newConfig()
+  dict.setSectionKey("one", "a", "1")
+  dict.setSectionKey("two", "a", "1")
+  dict.setSectionKey("two", "b", "2")
+  dict.delSection("one")
+  doAssert toSeq(dict.sections) == @["two"]
+  dict.delSectionKey("two", "a")
+  doAssert dict.getSectionValue("two", "a", "absent") == "absent"
+  doAssert dict.getSectionValue("two", "b") == "2"
+  dict.delSectionKey("two", "b")
+  doAssert dict.getSectionValue("two", "b", "absent") == "absent"

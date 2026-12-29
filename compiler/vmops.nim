@@ -48,9 +48,6 @@ import vmconv, vmmarshal
 template mathop(op) {.dirty.} =
   registerCallback(c, "stdlib.math." & astToStr(op), `op Wrapper`)
 
-template osop(op) {.dirty.} =
-  registerCallback(c, "stdlib.os." & astToStr(op), `op Wrapper`)
-
 template oscommonop(op) {.dirty.} =
   registerCallback(c, "stdlib.oscommon." & astToStr(op), `op Wrapper`)
 
@@ -103,47 +100,37 @@ template wrap2s(op, modop) {.dirty.} =
     setResult(a, op(getString(a, 0), getString(a, 1)))
   modop op
 
-template wrap2si(op, modop) {.dirty.} =
-  proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-    setResult(a, op(getString(a, 0), getInt(a, 1)))
+template wrapEffect(op, modop: untyped; skippedByCheck: bool; call: untyped) {.dirty.} =
+  ## Registers `op`, which changes files or the environment, under the policy of
+  ## `compileTimeEffects`.
+  block:
+    let policy = compileTimeEffects(c.config, skippedByCheck)
+    if policy == cteRestrict:
+      proc `op Wrapper`(a: VmArgs) =
+        refuseCompileTimeEffect(c.config, a.currentLineInfo, astToStr(op))
+      modop op
+    elif policy == cteSkip and vmopsDanger notin c.config.features:
+      proc `op Wrapper`(a: VmArgs) {.nimcall.} =
+        discard
+      modop op
+    else: # cteRun, or cteSkip overridden by vmopsDanger
+      proc `op Wrapper`(a: VmArgs) {.nimcall.} =
+        call
+      modop op
+
+template wrapRead(op, modop, call: untyped) {.dirty.} =
+  ## Registers `op`, which reads the path in its first argument, with the
+  ## check of `checkCompileTimeRead`.
+  proc `op Wrapper`(a: VmArgs) =
+    checkCompileTimeRead(c.config, getString(a, 0), a.currentLineInfo)
+    call
   modop op
-
-template wrap1svoid(op, modop) {.dirty.} =
-  proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-    op(getString(a, 0))
-  modop op
-
-template wrap2svoid(op, modop) {.dirty.} =
-  proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-    op(getString(a, 0), getString(a, 1))
-  modop op
-
-template wrapDangerous1svoid(op, modop) {.dirty.} =
-  if vmopsDanger notin c.config.features and (defined(nimsuggest) or c.config.cmd == cmdCheck):
-    proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-      discard
-    modop op
-  else:
-    proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-      op(getString(a, 0))
-    modop op
-
-template wrapDangerous2svoid(op, modop) {.dirty.} =
-  if vmopsDanger notin c.config.features and (defined(nimsuggest) or c.config.cmd == cmdCheck):
-    proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-      discard
-    modop op
-  else:
-    proc `op Wrapper`(a: VmArgs) {.nimcall.} =
-      op(getString(a, 0), getString(a, 1))
-    modop op
 
 proc getCurrentExceptionMsgWrapper(a: VmArgs) {.nimcall.} =
-  setResult(a, if a.currentException.isNil: ""
-               else: a.currentException[3].skipColon.strVal)
+  setResult(a, currentExceptionMsg(a.ctx, a.currentException))
 
 proc getCurrentExceptionWrapper(a: VmArgs) {.nimcall.} =
-  setResult(a, a.currentException)
+  setResultRef(a, a.currentException)
 
 proc raiseDefectWrapper(a: VmArgs) {.nimcall.} =
   discard
@@ -258,30 +245,35 @@ proc registerAdditionalOps*(c: PCtx) =
   when defined(nimcore):
     wrap2s(getEnv, envvarsop)
     wrap1s(existsEnv, envvarsop)
-    wrap2svoid(putEnv, envvarsop)
-    wrap1svoid(delEnv, envvarsop)
-    wrap1s(dirExists, oscommonop)
-    wrap1s(fileExists, oscommonop)
-    wrapDangerous2svoid(writeFile, ioop)
-    wrapDangerous1svoid(createDir, osdirsop)
-    wrap1s(readFile, ioop)
-    wrap2si(readLines, ioop)
+    wrapEffect(putEnv, envvarsop, skippedByCheck = false,
+               putEnv(getString(a, 0), getString(a, 1)))
+    wrapEffect(delEnv, envvarsop, skippedByCheck = false, delEnv(getString(a, 0)))
+    wrapRead(dirExists, oscommonop, setResult(a, dirExists(getString(a, 0))))
+    wrapRead(fileExists, oscommonop, setResult(a, fileExists(getString(a, 0))))
+    wrapEffect(writeFile, ioop, skippedByCheck = true,
+               writeFile(getString(a, 0), getString(a, 1)))
+    wrapEffect(createDir, osdirsop, skippedByCheck = true, createDir(getString(a, 0)))
+    wrapRead(readFile, ioop, setResult(a, readFile(getString(a, 0))))
+    wrapRead(readLines, ioop, setResult(a, readLines(getString(a, 0), getInt(a, 1))))
     systemop getCurrentExceptionMsg
     systemop getCurrentException
     systemop raiseDefect
-    registerCallback c, "stdlib.staticos.staticWalkDir", proc (a: VmArgs) {.nimcall.} =
+    registerCallback c, "stdlib.staticos.staticWalkDir", proc (a: VmArgs) =
+      checkCompileTimeRead(c.config, getString(a, 0), a.currentLineInfo)
       setResult(a, staticWalkDirImpl(getString(a, 0), getBool(a, 1)))
-    registerCallback c, "stdlib.staticos.staticDirExists", proc (a: VmArgs) {.nimcall.} =
+    registerCallback c, "stdlib.staticos.staticDirExists", proc (a: VmArgs) =
+      checkCompileTimeRead(c.config, getString(a, 0), a.currentLineInfo)
       setResult(a, dirExists(getString(a, 0)))
-    registerCallback c, "stdlib.staticos.staticFileExists", proc (a: VmArgs) {.nimcall.} =
+    registerCallback c, "stdlib.staticos.staticFileExists", proc (a: VmArgs) =
+      checkCompileTimeRead(c.config, getString(a, 0), a.currentLineInfo)
       setResult(a, fileExists(getString(a, 0)))
     registerCallback c, "stdlib.compilesettings.querySetting", proc (a: VmArgs) =
       setResult(a, querySettingImpl(c.config, getInt(a, 0)))
     registerCallback c, "stdlib.compilesettings.querySettingSeq", proc (a: VmArgs) =
       setResult(a, querySettingSeqImpl(c.config, getInt(a, 0)))
 
-    if defined(nimsuggest) or c.config.cmd == cmdCheck:
-      discard "don't run staticExec for 'nim suggest'"
+    if compileTimeEffects(c.config) == cteSkip:
+      discard "don't run staticExec for 'nim check' and 'nim suggest'"
     else:
       systemop gorgeEx
   macrosop getProjectPath
@@ -396,14 +388,20 @@ proc registerAdditionalOps*(c: PCtx) =
     setResult(a, fn.kind == nkClosure or (fn.typ != nil and fn.typ.callConv == ccClosure))
 
   registerCallback c, "stdlib.formatfloat.addFloatRoundtrip", proc(a: VmArgs) =
-    let p = a.getVar(0)
+    var s = a.getVarString(0)
     let x = a.getFloat(1)
-    addFloatRoundtrip(p.strVal, x)
+    # the VM holds float32 values exactly; they must be printed as such:
+    if a.shape.paramTypes[1].skipTypes(abstractRange).kind == tyFloat32:
+      addFloatRoundtrip(s, x.float32)
+    else:
+      addFloatRoundtrip(s, x)
+    a.setVarString(0, s)
 
   registerCallback c, "stdlib.formatfloat.addFloatSprintf", proc(a: VmArgs) =
-    let p = a.getVar(0)
+    var s = a.getVarString(0)
     let x = a.getFloat(1)
-    addFloatSprintf(p.strVal, x)
+    addFloatSprintf(s, x)
+    a.setVarString(0, s)
 
   registerCallback c, "stdlib.strutils.formatBiggestFloat", proc(a: VmArgs) =
     setResult(a, formatBiggestFloat(a.getFloat(0), FloatFormatMode(a.getInt(1)),
@@ -423,7 +421,6 @@ proc registerAdditionalOps*(c: PCtx) =
 
   registerCallback c, "stdlib.marshal.loadVM", proc(a: VmArgs) =
     let typ = a.getNode(0).typ
-    let p = a.getReg(1)
     var res: string = ""
-    storeAny(res, typ, regToNode(p[]), c.config)
+    storeAny(res, typ, a.getNode(1), c.config)
     setResult(a, res)

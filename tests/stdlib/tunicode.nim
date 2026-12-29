@@ -186,6 +186,17 @@ block stripTests:
   doAssert(strip("sfoofoofoos", leading = false, runes = ['s'.Rune]) == "sfoofoofoo")
   doAssert(strip("sfoofoofoos", trailing = false, runes = ['s'.Rune]) == "foofoofoos")
 
+  # bug #26761: with leading = false an all-strippable string must still
+  # become empty; the trailing scan exhausted without a stop index
+  doAssert(strip("  ", leading = false) == "")
+  doAssert(strip("", leading = false) == "")
+  doAssert(strip("a  ", leading = false) == "a")
+  doAssert(strip("  a", leading = false) == "  a")
+  doAssert(strip("  a  ", leading = false) == "  a")
+  doAssert(strip("\u00A0\u00A0", leading = false) == "")
+  doAssert(strip("\u3000x\u3000", leading = false) == "\u3000x")
+  doAssert(strip("ss", leading = false, runes = ['s'.Rune]) == "")
+
   block:
     let stripTestRunes = ["«".asRune, "»".asRune]
     doAssert(strip("«TEXT»", runes = stripTestRunes) == "TEXT")
@@ -196,6 +207,17 @@ block stripTests:
 
   doAssert(strip("\u2000") == "")
   doAssert(strip("a\u2000") == "a")
+
+  # bug #26415: malformed UTF-8 at the end must not read out of bounds
+  doAssert(strip("a\xE2") == "a\xE2")
+  doAssert(strip("\xF0") == "\xF0")
+  doAssert(strip("\xE2\x82") == "\xE2\x82")
+  doAssert(strip("a\xE2\x82 ") == "a\xE2\x82")
+  doAssert(strip("\x80") == "\x80")
+  doAssert(strip(" \x80\x80 ") == "\x80\x80")
+  doAssert(strip("x\xF0\x9F\x98\x80") == "x\xF0\x9F\x98\x80")
+  doAssert(strip("\xF0\x9F\x98\x80 ") == "\xF0\x9F\x98\x80")
+  doAssert(strip("\u00e9\xA9", leading = false, runes = ["\u00e9".asRune]) == "\u00e9\xA9")
 
   # bug #19846
   block:
@@ -243,3 +265,63 @@ block: # bug #17768
 
   doAssert s1.runeSubStr(0, -1) == "abcde"
   doAssert s2.runeSubStr(0, -1) == "abcdé"
+
+block: # split does not read past a truncated sequence at the end
+  doAssert split("a\xE2") == @["a\xE2"]
+  doAssert split("a b\xF0\x9F") == @["a", "b\xF0\x9F"]
+  doAssert split("a;\xE2", ";".runeAt(0)) == @["a", "\xE2"]
+
+block: # bug #23619
+  doAssert splitWhitespace("  foo \t bar  baz  ") == @["foo", "bar", "baz"]
+  doAssert splitWhitespace("añyóng\u3000\u2003hÃllo") == @["añyóng", "hÃllo"]
+  doAssert splitWhitespace("") == newSeq[string]()
+  doAssert splitWhitespace(" \t\u3000") == newSeq[string]()
+  doAssert splitWhitespace("one") == @["one"]
+  # a truncated sequence at the end is kept, not read past
+  doAssert splitWhitespace("a \xE2") == @["a", "\xE2"]
+
+block: # bug #26591
+  # a lone continuation byte is a rune of its own, like `runeAt` yields
+  doAssert lastRune("\x82", 0) == ("\x82".runeAt(0), 1)
+  doAssert lastRune("\x82\xA3", 1) == ("\x82\xA3".runeAt(1), 1)
+  doAssert lastRune("\xA3\x82\x8F", 2) == ("\xA3\x82\x8F".runeAt(2), 1)
+  # a truncated sequence at the end is kept, not read past
+  doAssert runeStrAtPos("a\xE2", 1) == "\xE2"
+  doAssert runeStrAtPos("\xE2", 0) == "\xE2"
+  doAssert runeStrAtPos("a\xF0\x9F", 1) == "\xF0\x9F"
+  # valid input is unaffected
+  doAssert lastRune("añyóng", 7) == ("g".runeAt(0), 1)
+  doAssert runeStrAtPos("Hänsel  ««: 10,00€", 17) == "€"
+
+block: # bug #19333 - validateUtf8 follows RFC 3629
+  # valid inputs are unaffected
+  doAssert validateUtf8("") == -1
+  doAssert validateUtf8("abc") == -1
+  doAssert validateUtf8("\x7f") == -1
+  doAssert validateUtf8("\xc2\x80") == -1 # U+0080
+  doAssert validateUtf8("\xdf\xbf") == -1 # U+07FF
+  doAssert validateUtf8("\xe0\xa0\x80") == -1 # U+0800
+  doAssert validateUtf8("\xef\xbf\xbf") == -1 # U+FFFF
+  doAssert validateUtf8("\xf0\x90\x80\x80") == -1 # U+10000
+  doAssert validateUtf8("\xf4\x8f\xbf\xbf") == -1 # U+10FFFF
+  doAssert validateUtf8("añyóng") == -1
+  # code points above U+10FFFF are rejected
+  doAssert validateUtf8("\xf4\x90\x80\x80") == 0 # U+110000
+  doAssert validateUtf8("\xf7\xbf\xbf\xbf") == 0 # U+1FFFFF
+  doAssert validateUtf8("\xf5\x80\x80\x80") == 0 # lead F5-F7 encodes nothing
+  # overlong encodings are rejected
+  doAssert validateUtf8("\xc0\xaf") == 0 # overlong '/'
+  doAssert validateUtf8("\xc1\xbf") == 0
+  doAssert validateUtf8("\xe0\x80\xaf") == 0 # overlong '/'
+  doAssert validateUtf8("\xe0\x9f\xbf") == 0 # would-be U+07FF in 3 bytes
+  doAssert validateUtf8("\xf0\x8f\xbf\xbf") == 0 # would-be U+FFFF in 4 bytes
+  # surrogate code points are rejected
+  doAssert validateUtf8("\xed\xa0\x80") == 0 # U+D800
+  doAssert validateUtf8("\xed\xbf\xbf") == 0 # U+DFFF
+  # malformed structure: the position of the offending sequence is returned
+  doAssert validateUtf8("\x80") == 0 # stray continuation byte
+  doAssert validateUtf8("a\x80") == 1
+  doAssert validateUtf8("\xc2") == 0 # truncated 2-byte sequence
+  doAssert validateUtf8("\xc2\xff") == 0 # invalid continuation byte
+  doAssert validateUtf8("\xe0\xa0") == 0 # truncated 3-byte sequence
+  doAssert validateUtf8("\xf0\x90\x80") == 0 # truncated 4-byte sequence

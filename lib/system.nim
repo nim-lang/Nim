@@ -935,15 +935,26 @@ proc default*[T](_: typedesc[T]): T {.magic: "Default", noSideEffect.} =
     assert x.a == 2
 
 
+when defined(nimHasNonZeroDefaultTrait):
+  proc hasNonZeroDefault(t: typedesc): bool {.magic: "TypeTrait".}
+
 proc reset*[T](obj: var T) {.noSideEffect.} =
   ## Resets an object `obj` to its default value.
   when nimvm:
     obj = default(typeof(obj))
   else:
     when defined(gcDestructors):
+      when defined(nimHasNonZeroDefaultTrait):
+        const nonZero = hasNonZeroDefault(typeof(obj))
+      else:
+        const nonZero = false
       {.cast(noSideEffect), cast(raises: []), cast(tags: []).}:
-        `=destroy`(obj)
-        `=wasMoved`(obj)
+        when nonZero:
+          # field default values: the moved-from state is not the default value
+          obj = default(typeof(obj))
+        else:
+          `=destroy`(obj)
+          `=wasMoved`(obj)
     else:
       obj = default(typeof(obj))
 
@@ -1068,7 +1079,7 @@ const
     ##
     ## Possible values:
     ## `"windows"`, `"macosx"`, `"linux"`, `"netbsd"`, `"freebsd"`,
-    ## `"openbsd"`, `"solaris"`, `"aix"`, `"haiku"`, `"standalone"`.
+    ## `"openbsd"`, `"solaris"`, `"illumos"`, `"aix"`, `"haiku"`, `"standalone"`.
 
   hostCPU* {.magic: "HostCPU".}: string = ""
     ## A string that describes the host CPU.
@@ -1154,7 +1165,27 @@ template sysAssert(cond: bool, msg: string) =
       cstderr.rawWrite "\n"
       rawQuit 1
 
-const hasAlloc = (hostOS != "standalone" or not defined(nogc)) and not defined(nimscript)
+const
+  hasAlloc = (hostOS != "standalone" or not defined(nogc)) and not defined(nimscript)
+  hasDefaultAllocator =
+    hasAlloc and
+    not (defined(useNimRtl) or defined(useMalloc) or defined(gcRegions) or
+         defined(nogc) or defined(boehmgc) or defined(gogc))
+  hasThreadLocalAllocator =
+    hasDefaultAllocator and hasThreadSupport and defined(gcDestructors)
+  usesThreadLocalAllocator =
+    hasThreadLocalAllocator or
+    (defined(useNimRtl) and hasAlloc and hasThreadSupport and defined(gcDestructors) and
+     not (defined(useMalloc) or defined(gcRegions) or defined(nogc) or
+          defined(boehmgc) or defined(gogc)))
+    ## Every thread checks out a region of the allocator, which is in this
+    ## module or, with useNimRtl, in nimrtl.
+
+when usesThreadLocalAllocator:
+  # threadimpl is included before mmdisp provides these implementations;
+  # with useNimRtl, nimrtl provides them.
+  proc initThreadAllocator() {.rtl, raises: [].}
+  proc releaseThreadAllocator() {.rtl, raises: [].}
 
 when notJSnotNims and hasAlloc and not defined(nimSeqsV2):
   proc addChar(s: NimString, c: char): NimString {.compilerproc, gcsafe.}
@@ -1242,7 +1273,9 @@ proc del*[T](x: var seq[T], i: Natural) {.noSideEffect.} =
     a.del(2)
     assert a == @[10, 11, 14, 13]
   let xl = x.len - 1
-  movingCopy(x[i], x[xl])
+  # Avoid moving the element onto itself when deleting the last item.
+  if i != xl:
+    movingCopy(x[i], x[xl])
   setLen(x, xl)
 
 proc insert*[T](x: var seq[T], item: sink T, i = 0.Natural) {.noSideEffect.} =
@@ -1356,11 +1389,24 @@ proc `/`*(x, y: int): float {.inline, noSideEffect.} =
   ## * `mod <system.html#mod,int,int>`_
   result = toFloat(x) / toFloat(y)
 
+proc `/`*(x, y: int64): float {.inline, noSideEffect.} =
+  ## Division of 64-bit integers that results in a float.
+  ##
+  ## `int` is as wide as the target's pointer, so on targets where it is
+  ## narrower than 64 bits (e.g. the JS backend) an `int64` cannot be
+  ## implicitly converted to the `int` overload above.
+  ##   ```nim
+  ##   echo 7'i64 / 5'i64 # => 1.4
+  ##   ```
+  result = toBiggestFloat(x) / toBiggestFloat(y)
+
 {.push stackTrace: off.}
 
 when defined(js):
   proc js_abs[T: SomeNumber](x: T): T {.importc: "Math.abs".}
 else:
+  when defined(tcc) and defined(posix) and not defined(genode) and not defined(macosx):
+    {.passL: "-lm".}
   proc c_fabs(x: cdouble): cdouble {.importc: "fabs", header: "<math.h>".}
   proc c_fabsf(x: cfloat): cfloat {.importc: "fabsf", header: "<math.h>".}
 
@@ -1593,7 +1639,7 @@ else:
 proc instantiationInfo*(index = -1, fullPaths = false): tuple[
   filename: string, line: int, column: int] {.magic: "InstantiationInfo", noSideEffect.}
   ## Provides access to the compiler's instantiation stack line information
-  ## of a template.
+  ## of a template. Set `fullPaths` to `true` to get an absolute filename.
   ##
   ## While similar to the `caller info`:idx: of other languages, it is determined
   ## at compile time.
@@ -1666,7 +1712,7 @@ when notJSnotNims:
     proc nimUnloadLibrary(lib: LibHandle) {.compilerproc, hcrInline, nonReloadable.}
     proc nimGetProcAddr(lib: LibHandle, name: cstring): ProcAddr {.compilerproc, hcrInline, nonReloadable.}
 
-    proc nimLoadLibraryError(path: string) {.compilerproc, hcrInline, nonReloadable.}
+    proc nimLoadLibraryError(path: string) {.compilerproc, hcrInline, nonReloadable, noreturn.}
 
     include "system/dyncalls"
 
@@ -1701,7 +1747,28 @@ when not defined(nimIcIntegrityChecks):
   import system/exceptions
   export exceptions
 
+when notJSnotNims:
+  # we cannot compile this with stack tracing or overflow checks on
+  # as it would recurse endlessly!
+  {.push stackTrace: off, profiler: off, checks: off.}
+  include "system/integerprims"
+  {.pop.}
+
 when notJSnotNims and defined(nimSeqsV2):
+  when hostOS == "standalone":
+    # No libc here: this ends in the `panic` of the program's `panicoverride`,
+    # like `sysFatal`. It is defined after `system/fatal` is included.
+    proc nimSizeOverflow() {.noinline, noreturn, raises: [], tags: [], gcsafe.}
+  else:
+    proc nimSizeOverflow() {.noinline, noreturn.} =
+      # Not an `OverflowDefect`: the callers are `.compilerproc`s which the code
+      # generator assumes never raise, so under `--exceptions:goto` the raise
+      # would be ignored and execution would continue with the bogus size.
+      # A string or seq that cannot even be measured can never be allocated
+      # either, so handle it like an out of memory situation.
+      cstderr.rawWrite("fatal error: string or seq size overflows the address space\n")
+      rawQuit(1)
+
   when defined(nimsso):
     include "system/strs_v3"
   else:
@@ -1826,6 +1893,11 @@ when not defined(nimscript):
 
 when not declared(sysFatal):
   include "system/fatal"
+
+when notJSnotNims and defined(nimSeqsV2) and hostOS == "standalone":
+  proc nimSizeOverflow() =
+    # `sysFatal` does not raise under `--os:standalone`, it ends in `panic`
+    sysFatal(OverflowDefect, "string or seq size overflows the address space")
 
 proc echo*(x: varargs[typed, `$`]) {.magic: "Echo", gcsafe, sideEffect.}
   ## Writes and flushes the parameters to the standard output.
@@ -2348,12 +2420,12 @@ when notJSnotNims and hostOS != "standalone":
     # C codegen only uses it in a borrowed way:
     result = currException
 
-  proc getCurrentExceptionMsg*(): string {.inline, gcsafe.} =
+  proc getCurrentExceptionMsg*(): string {.rtl, inl, gcsafe.} =
     ## Retrieves the error message that was attached to the current
     ## exception; if there is none, `""` is returned.
     return if currException == nil: "" else: currException.msg
 
-  proc setCurrentException*(exc: ref Exception) {.inline, gcsafe.} =
+  proc setCurrentException*(exc: ref Exception) {.rtl, inl, gcsafe.} =
     ## Sets the current exception.
     ##
     ## .. warning:: Only use this if you know what you are doing.
@@ -2425,6 +2497,8 @@ when notJSnotNims and hasAlloc:
   {.push profiler: off.}
   include "system/mmdisp"
   {.pop.}
+  when hasThreadLocalAllocator:
+    initThreadAllocator()
   {.push stackTrace: off, profiler: off.}
   when not defined(nimSeqsV2):
     include "system/sysstr"
