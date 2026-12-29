@@ -993,3 +993,60 @@ block: # bug #25910
   proc put(v: Val) =
     sinkIt(Key(v))
   put(Val())
+
+block: # bug #26071
+  # the declaration of a variable in an environment is not a move
+  var log: seq[int]
+  type NoSink = object
+    x: int
+  proc `=destroy`(v: var NoSink) = log.add v.x
+  proc `=copy`(v: var NoSink; b: NoSink) {.error.}
+  proc `=sink`(v: var NoSink; b: NoSink) {.error.}
+  proc `=wasMoved`(v: var NoSink) {.error.}
+
+  proc noLoop =
+    iterator test(): int {.closure.} =
+      var a: NoSink
+      a.x = 7
+      yield a.x
+    for v in test(): doAssert v == 7
+  noLoop()
+  doAssert log == @[7] # nothing else was destroyed
+
+  proc loops =
+    iterator test(): int {.closure.} =
+      for i in 1..2:
+        var a: NoSink
+        doAssert a.x == 0
+        a.x = i
+        yield a.x
+        let b = NoSink(x: i * 10)
+        yield b.x
+    log.setLen 0
+    for v in test(): log.add -v
+  loops()
+  # in a loop the zeroed locations are destroyed, too
+  doAssert log == @[0, -1, 0, -10, 1, -2, 10, -20, 20, 2]
+
+  iterator two(): int =
+    yield 1
+    yield 2
+  proc duplicated = # 2 declarations of one location without a loop
+    for i in two():
+      var d: NoSink
+      doAssert d.x == 0
+      proc capture() = d.x = i
+      capture()
+  log.setLen 0
+  duplicated()
+  doAssert log == @[1, 2]
+
+  proc chained = # the initial value reads the previous one
+    var prev: proc (): string
+    var last = ""
+    for i in 1..3:
+      var s = if prev != nil: prev() & $i else: "s"
+      prev = proc (): string = s
+      last = s
+    doAssert last == "s23"
+  chained()

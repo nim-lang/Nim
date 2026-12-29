@@ -18,7 +18,7 @@
 # * performs lambda lifting for closure support
 # * transforms 'defer' into a 'try finally' statement
 
-import std / tables
+import std / [tables, intsets]
 
 import
   options, ast, astalgo, trees, msgs,
@@ -269,6 +269,8 @@ proc transformVarSection(c: PTransf, v: PNode): PNode =
         # has been transformed into 'param.x' for closure iterators, so just
         # transform it:
         result[i] = transform(c, it)
+        # inlined from an iterator: here it can be in a loop
+        result[i].flags.excl nfFirstWrite
     else:
       if it.kind != nkVarTuple:
         internalError(c.graph.config, it.info, "transformVarSection: not nkVarTuple")
@@ -1477,6 +1479,34 @@ template liftDefer(c, root) =
   if c.deferDetected:
     liftDeferAux(root)
 
+proc markFirstDecls(n: PNode; seen: var IntSet; inLoop: bool) =
+  ## Marks the declarations that are the first write to their location. An
+  ## environment starts zeroed, so such a declaration needs no `=destroy` of a
+  ## previous value in `injectdestructors`. This has to be known before
+  ## `transformClosureIterator` splits the loops into states. The mark is on the
+  ## `nkIdentDefs`: the variable itself can still be moved to an environment.
+  case n.kind
+  of nkEmpty..nkNilLit, routineDefs, nkLambdaKinds, nkTypeSection, nkConstSection:
+    discard
+  of nkVarSection, nkLetSection:
+    for it in n:
+      if it.kind == nkIdentDefs:
+        markFirstDecls(it[^1], seen, inLoop)
+        var first = not inLoop
+        for i in 0..<it.len-2:
+          let v = skipPragmaExpr(it[i])
+          let s = if v.kind == nkDotExpr: v[1] else: v
+          # an inline iterator with 2 `yield`s duplicates the declaration
+          if s.kind != nkSym or seen.containsOrIncl(s.sym.id): first = false
+        if first: it.flags.incl nfFirstWrite
+        else: it.flags.excl nfFirstWrite
+      elif it.kind == nkVarTuple:
+        markFirstDecls(it[^1], seen, inLoop)
+  of nkWhileStmt, nkForStmt, nkParForStmt:
+    for it in n: markFirstDecls(it, seen, true)
+  else:
+    for it in n: markFirstDecls(it, seen, inLoop)
+
 proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: TransformFlags): PNode =
   assert prc.kind in routineKinds
 
@@ -1530,6 +1560,12 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
     result = processTransf(c, result, prc)
     liftDefer(c, result)
     result = liftLocalsIfRequested(prc, result, g.cache, g.config, c.idgen)
+
+    # only these can declare variables of an environment; the environment of an
+    # inner routine is set up later, together with its owner (`tooEarly`)
+    if lifted or c.tooEarly or prc.isIterator:
+      var seen = initIntSet()
+      markFirstDecls(result, seen, inLoop = false)
 
     if prc.isIterator:
       result = g.transformClosureIterator(c.idgen, prc, result)

@@ -118,7 +118,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
 
 type
   MoveOrCopyFlag = enum
-    IsDecl, IsExplicitSink, IsReturn
+    IsDecl, IsExplicitSink, IsReturn,
+    IsRedecl # declaration of a location that can hold the value of a previous declaration
 
 proc moveOrCopy(dest, ri: PNode; c: var Con; s: var Scope; flags: set[MoveOrCopyFlag] = {}): PNode
 
@@ -412,7 +413,7 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
     # duplicate of `t` may not have its own hooks (bug #26680). Without the
     # `=sink` the fallback below destroys `dest` before `ri` is evaluated.
     let op = findOp(c, t, attachedSink)
-    if op != nil and sfOverridden notin op.flags and ri.kind == nkObjConstr and
+    if op != nil and (sfOverridden notin op.flags or IsRedecl in flags) and ri.kind == nkObjConstr and
         t.kind == tyObject and sameType(t, ri.typ.skipTypes({tyGenericInst, tyAlias, tySink})):
       # `=sink(dest, T(f: v))` would construct the (potentially huge) object
       # in a temporary first (bug #26417). Instead evaluate the field values
@@ -437,6 +438,16 @@ proc genSink(c: var Con; s: var Scope; dest, ri: PNode; flags: set[MoveOrCopyFla
           constr.add it
       result.add c.genDestroy(dest)
       result.add newTree(nkFastAsgn, dest, constr)
+    elif IsRedecl in flags:
+      # a declaration is not a move, it does not need `=sink` (bug #26071)
+      result = newNodeI(nkStmtList, dest.info)
+      var value = ri
+      if not isInertValue(ri):
+        # `ri` can raise or read the previous value via an older closure
+        value = c.getTemp(s, dest.typ, dest.info, needsInit = false)
+        result.add newTree(nkFastAsgn, value, ri)
+      result.add c.genDestroy(dest)
+      result.add newTree(nkFastAsgn, dest, value)
     elif op != nil:
       result = c.genOp(t, attachedSink, dest, ri)
       result.add ri
@@ -1442,6 +1453,10 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               if sfCompileTime in v.sym.flags: continue
               s.locals.add v.sym
               pVarTopLevel(v, c, s, result)
+            # A variable in an environment: `transf` marks the declaration that
+            # finds the location still zeroed.
+            let redeclared = v.kind == nkDotExpr and nfFirstWrite notin it.flags
+            let flags = if redeclared: {IsRedecl} else: {IsDecl}
             if ri.kind != nkEmpty:
               let isGlobalPragma = v.kind == nkSym and
                       {sfPure, sfGlobal} <= v.sym.flags and
@@ -1450,15 +1465,14 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               if isGlobalPragma:
                 c.graph.procGlobals.add newTree(nkFastAsgn, v, ri)
               else:
-                let value = moveOrCopy(v, ri, c, s, if v.kind == nkSym: {IsDecl} else: {})
-                result.add value
-            elif ri.kind == nkEmpty and c.inLoop > 0:
+                result.add moveOrCopy(v, ri, c, s, flags)
+            elif redeclared or v.kind == nkSym and c.inLoop > 0:
               let skipInit = v.kind == nkDotExpr and # Closure var
                              sfNoInit in v[1].sym.flags or
                              # `{.global.}` in a proc: initialized only once
                              v.kind == nkSym and {sfPure, sfGlobal} <= v.sym.flags
               if not skipInit:
-                result.add moveOrCopy(v, genDefaultCall(v.typ, c, v.info), c, s, if v.kind == nkSym: {IsDecl} else: {})
+                result.add moveOrCopy(v, genDefaultCall(v.typ, c, v.info), c, s, flags)
         elif it.kind == nkIdentDefs and it.len == 3 and it[0].kind == nkSym and
             sfGlobal notin it[0].sym.flags and ri.kind in exprBranchKinds and
             not isEmptyType(ri.typ):

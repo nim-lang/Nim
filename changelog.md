@@ -15,6 +15,12 @@
   from aliasing their resources. Types without an overridden `=copy` use the
   generic deep copy as before.
 
+- The declaration of a variable that is captured by a closure, or that a closure
+  iterator or an async proc keeps across a `yield` or `await`, does not call a
+  user-defined `=sink` any more, like the declaration of any other local. If the
+  variable is declared again, for example by the next iteration of a loop,
+  `=destroy` is called for the previous value.
+
 - With the C and C++ backends, a conversion from a float type to a signed
   integer type is now range checked under `--rangeChecks:on`: a value whose
   truncation does not fit the target type, NaN and the infinities raise a
