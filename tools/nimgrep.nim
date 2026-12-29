@@ -1247,7 +1247,9 @@ when defined(posix):
 for kind, key, val in getopt():
   case kind
   of cmdArgument:
-    if options.contains(optStdin):
+    if key == "-":
+      incl(options, optPipe)
+    elif options.contains(optStdin):
       paths.add(key)
     elif not searchOpt.patternSet:
       searchOpt.pattern = key

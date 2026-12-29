@@ -167,6 +167,11 @@ parameter and result types, not just their source-level shape. Use
   the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
   during config-file evaluation even when `--cc:` was passed (bug #26943).
 
+- `std/parseopt` now parses a lone `-` as a `cmdArgument` with key `"-"` instead
+  of a `cmdShortOption` with an empty key. Code that recognized `-` by checking
+  for an empty short-option key must handle `cmdArgument` instead; `-` as an
+  option value is unchanged.
+
 
 ## Standard library additions and changes
 

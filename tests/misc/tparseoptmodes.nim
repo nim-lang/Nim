@@ -564,3 +564,37 @@ block: # remainingArgs lists the tokens that are not parsed yet
   doAssert p.remainingArgs == @["b"]
   p.next()
   doAssert p.remainingArgs.len == 0
+
+block: # a lone "-" is an argument in every mode
+  let res = collect(@["-"])
+  proc expected(m: CliMode): seq[Opt] =
+    @[(cmdArgument, "-", "")]
+  check("bare dash is an argument", res, expected)
+
+block: # bare "-" mixed with options, repeated, and as a long option value
+  let res = collect(@["-", "-a", "-", "--foo=-", "-xy", "-"])
+  proc expected(m: CliMode): seq[Opt] =
+    @[
+      (cmdArgument, "-", ""),
+      (cmdShortOption, "a", ""),
+      (cmdArgument, "-", ""),
+      (cmdLongOption, "foo", "-"),
+      (cmdShortOption, "x", ""),
+      (cmdShortOption, "y", ""),
+      (cmdArgument, "-", "")
+    ]
+  check("bare dash mixed with options", res, expected)
+
+block: # bare "-" with shortNoVal (fix #25738 regression guard)
+  let res = collect(@["-s", "-"], shortNoVal = {'s'})
+  proc expected(m: CliMode): seq[Opt] =
+    @[(cmdShortOption, "s", ""), (cmdArgument, "-", "")]
+  check("bare dash with shortNoVal", res, expected)
+
+block: # bare "-" as long option next-argument value
+  let res = collect(@["--foo=", "-"])
+  proc expected(m: CliMode): seq[Opt] =
+    case m
+    of LaxMode, NimMode: @[(cmdLongOption, "foo", "-")]
+    of GnuMode: @[(cmdLongOption, "foo", ""), (cmdArgument, "-", "")]
+  check("bare dash as long option value", res, expected)
