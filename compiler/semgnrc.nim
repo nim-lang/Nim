@@ -52,9 +52,12 @@ proc semGenericStmtScope(c: PContext, n: PNode,
 
 template isMixedIn(sym): bool {.dirty.} =
   let s = sym
-  s.name.id in ctx.toMixin or (withinConcept in flags and
-                               s.magic == mNone and
-                               s.kind in OverloadableSyms)
+  # a symbol declared in the generic body itself (`skUnknown`) shadows
+  # a `mixin` of the same name (bug #26920)
+  s.kind != skUnknown and
+    (s.name.id in ctx.toMixin or (withinConcept in flags and
+                                  s.magic == mNone and
+                                  s.kind in OverloadableSyms))
 
 template canOpenSym(s): bool {.dirty.} =
   {withinMixin, withinConcept} * flags == {withinMixin} and s.id notin ctx.toBind
