@@ -914,6 +914,12 @@ proc transformFor(c: PTransf, n: PNode): PNode =
     # can happen for 'nim check':
     if i >= ff.n.len: return result
     var formal = ff.n[i].sym
+    if formal.typ.kind == tyStatic and arg.typ != nil and
+        arg.typ.kind == tyStatic and arg.typ.n != nil:
+      # a `static` parameter stands for the value that was computed at
+      # compile time, not for a runtime temporary of type `static T` (#13791)
+      newC.mapping[formal.itemId] = transform(c, arg.typ.n)
+      continue
     let pa = putArgInto(arg, formal.typ, borrowedIterResult and i == 1)
     case pa
     of paDirectMapping:
@@ -1519,7 +1525,8 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
     let vmPristineBody =
       if g.inVMTransform > 0: copyTree(getBody(g, prc))
       else: nil
-    result = liftLambdas(g, prc, getBody(g, prc), c.tooEarly, c.idgen, flags)
+    var lifted = false
+    result = liftLambdas(g, prc, getBody(g, prc), c.tooEarly, lifted, c.idgen, flags)
     result = processTransf(c, result, prc)
     liftDefer(c, result)
     result = liftLocalsIfRequested(prc, result, g.cache, g.config, c.idgen)
@@ -1534,6 +1541,11 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
     if useCache in flags or prc.typ.callConv == ccInline:
       # genProc for inline procs will be called multiple times from different modules,
       # it is important to transform exactly once to get sym ids and locations right
+      prc.transformedBody = result
+    elif lifted and g.config.cmd == cmdNifC:
+      # A `cg` process generates a routine once per module it emits it into, but
+      # its lambdas can only be lifted once (see `liftLambdas`). Other bodies are
+      # not kept, to save memory.
       prc.transformedBody = result
     else:
       prc.transformedBody = nil

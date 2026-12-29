@@ -169,16 +169,41 @@ testToInt(-13.37, -13, -13) # should round towards 0
 testToInt(7.8, 8, 8)     # should round away from 0
 testToInt(-7.8, -8, -8)  # should round away from 0
 
-# test min/max for correct NaN handling
+# min/max: IEEE 754-2019 `minimum`/`maximum` - a NaN operand propagates and
+# the zero tie is signed; -d:nimLegacyMinNum restores minNum with the
+# first-operand zero tie
 
-proc testMinMax(a,b: float32) =
-  doAssert max(float32(a),float32(b)) == 0'f32
-  doAssert min(float32(a),float32(b)) == 0'f32
-  doAssert max(float64(a),float64(b)) == 0'f64
-  doAssert min(float64(a),float64(b)) == 0'f64
+const NaN32 = float32(NaN)
+when defined(nimLegacyMinNum):
+  doAssert max(0.0, NaN) == 0.0
+  doAssert min(0.0, NaN) == 0.0
+  doAssert max(NaN, 0.0) == 0.0
+  doAssert min(NaN, 0.0) == 0.0
+  doAssert min(0.0, -0.0) == 0.0 and 1.0 / min(0.0, -0.0) > 0.0
+  doAssert min(-0.0, 0.0) == 0.0 and 1.0 / min(-0.0, 0.0) < 0.0
+else:
+  doAssert max(0.0, NaN) != max(0.0, NaN)      # NaN propagates
+  doAssert min(0.0, NaN) != min(0.0, NaN)
+  doAssert max(NaN, 0.0) != max(NaN, 0.0)
+  doAssert min(NaN, 0.0) != min(NaN, 0.0)
+  doAssert max(0.0'f32, NaN32) != max(0.0'f32, NaN32)
+  doAssert min(0.0'f32, NaN32) != min(0.0'f32, NaN32)
+  doAssert max(NaN32, 0.0'f32) != max(NaN32, 0.0'f32)
+  doAssert min(NaN32, 0.0'f32) != min(NaN32, 0.0'f32)
 
-testMinMax(0.0, NaN)
-testMinMax(NaN, 0.0)
+  # the zero tie: min returns -0, max returns +0, both ways round
+  doAssert min(0.0, -0.0) == 0.0 and 1.0 / min(0.0, -0.0) < 0.0
+  doAssert min(-0.0, 0.0) == 0.0 and 1.0 / min(-0.0, 0.0) < 0.0
+  doAssert max(0.0, -0.0) == 0.0 and 1.0 / max(0.0, -0.0) > 0.0
+  doAssert max(-0.0, 0.0) == 0.0 and 1.0 / max(-0.0, 0.0) > 0.0
+  doAssert min(-0.0'f32, 0.0'f32) == 0.0'f32 and 1'f32 / min(-0.0'f32, 0.0'f32) < 0.0'f32
+  doAssert max(-0.0'f32, 0.0'f32) == 0.0'f32 and 1'f32 / max(-0.0'f32, 0.0'f32) > 0.0'f32
+
+# ordinary values are unaffected
+doAssert min(2.0, -3.0) == -3.0
+doAssert max(2.0, -3.0) == 2.0
+doAssert min(2.0, 2.0) == 2.0
+doAssert max(2.0, 2.0) == 2.0
 
 
 block:
@@ -225,3 +250,77 @@ block: # bug #23894
   let s = v + 1 # 9223372036854775808
   let m = succ v
   doAssert s == m
+
+# bug #23361
+
+# bug #23361: memory allocated and freed with allocShared inside short-lived
+# threads was never returned under arc/orc, so the resident set grew without bound.
+when defined(linux):
+  import std/strutils
+
+proc residentKiB(): int =
+  # Linux only; other targets skip the check (the loop still has to finish).
+  when defined(linux):
+    let f = readFile("/proc/self/statm").splitWhitespace()
+    result = parseInt(f[1]) * 4
+  else:
+    result = 0
+
+var thr: array[2, Thread[tuple[a, b: int]]]
+
+proc threadFunc(interval: tuple[a, b: int]) {.thread.} =
+  for i in interval.a..interval.b:
+    let memory = allocShared(2048 * 4)
+    zeroMem(memory, 2048 * 4) # touch the block
+    deallocShared(memory)
+
+proc rounds(n: int) =
+  for _ in 0..<n:
+    for i in 0..high(thr):
+      createThread(thr[i], threadFunc, (i * 10, i * 10 + 5))
+    joinThreads(thr)
+
+rounds(200) # warm up allocator pools
+let before = residentKiB()
+rounds(4000)
+let grown = residentKiB() - before
+# Each leaked thread heap costs at least one page; 8000 threads leak far more than 32 MiB.
+doAssert grown < 32 * 1024, "resident set grew by " & $grown & " KiB"
+
+block: # bug #24103
+
+  # bug #24103: the destructor of an object was not run when it was reassigned
+  # after a try/except, so every iteration leaked 10 MB of shared memory.
+  type MyObj = object
+    data: pointer
+    size: int
+
+  proc initMyObj(size: int): MyObj =
+    doAssert size > 0
+    result.data = allocShared0(size)
+    result.size = size
+    zeroMem(result.data, size) # touch every page
+
+  proc `=destroy`(x: MyObj) =
+    if not x.data.isNil:
+      deallocShared(x.data)
+
+  proc `=wasMoved`(x: var MyObj) =
+    x.data = nil
+    x.size = 0
+
+  proc `=copy`(x: var MyObj, y: MyObj) {.error.}
+
+  proc main() =
+    let baseline = getOccupiedMem()
+    for _ in 0..<5:
+      var obj: MyObj
+      try:
+        obj = initMyObj(10_000_000)
+      except CatchableError:
+        doAssert false
+      obj = MyObj()
+      # a leak would add 10 MB per iteration; a correct run adds nothing
+      doAssert getOccupiedMem() - baseline < 1_000_000
+
+  main()

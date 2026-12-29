@@ -80,20 +80,23 @@ type
   ## A JavaScript Promise.
 
 
-proc replaceReturn(node: var NimNode) =
+proc replaceReturn(node: var NimNode, isVoid: bool) =
   var z = 0
   for s in node:
     var son = node[z]
     let jsResolve = ident("jsResolve")
     if son.kind == nnkReturnStmt:
-      let value = if son[0].kind != nnkEmpty: nnkCall.newTree(jsResolve, son[0]) else: jsResolve
-      node[z] = nnkReturnStmt.newTree(value)
+      if son[0].kind != nnkEmpty:
+        node[z] = nnkReturnStmt.newTree(nnkCall.newTree(jsResolve, son[0]))
+      elif isVoid:
+        node[z] = nnkReturnStmt.newTree(jsResolve)
+      # otherwise keep the bare `return`: it returns `result`, already a `Future`
     elif son.kind == nnkAsgn and son[0].kind == nnkIdent and $son[0] == "result":
       node[z] = nnkAsgn.newTree(son[0], nnkCall.newTree(jsResolve, son[1]))
     elif son.kind in RoutineNodes:
       discard
     else:
-      replaceReturn(son)
+      replaceReturn(son, isVoid)
     inc z
 
 proc isFutureVoid(node: NimNode): bool =
@@ -124,7 +127,7 @@ proc generateJsasync(arg: NimNode): NimNode =
     isVoid = true
 
   var code = result.body
-  replaceReturn(code)
+  replaceReturn(code, isVoid)
   result.body = nnkStmtList.newTree()
 
   if len(code) > 0:

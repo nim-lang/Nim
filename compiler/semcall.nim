@@ -357,6 +357,10 @@ proc presentFailedCandidates(c: PContext, n: PNode, errors: CandidateErrors):
           candidates.add renderNotLValue(nArg)
           candidates.add "' is immutable, not 'var'"
           candidates.add "\n"
+          let hint = notLValueHint(nArg)
+          if hint.len > 0:
+            candidates.add "  " & hint
+            candidates.add "\n"
         of kTypeMismatch:
           doAssert nArg != nil
           if nArg.kind in nkSymChoices:
@@ -442,6 +446,9 @@ proc presentFailedCandidates(c: PContext, n: PNode, errors: CandidateErrors):
           if err.firstMismatch.kind == kVarNeeded:
             candidates.add renderNotLValue(nArg)
             candidates.add "' is immutable, not 'var'"
+            let hint = notLValueHint(nArg)
+            if hint.len > 0:
+              candidates.add "\n  " & hint
           else:
             candidates.add renderTree(nArg)
             candidates.add "' is of type: "
@@ -702,9 +709,7 @@ proc bracketNotFoundError(c: PContext; n: PNode; flags: TExprFlags) =
     notFoundError(c, n, errors)
 
 proc instGenericConvertersArg*(c: PContext, a: PNode, x: TCandidate) =
-  var a = if a.kind == nkHiddenDeref: a[0] else: a
-  # converter result passed to an openArray (#2652)
-  if a.kind == nkHiddenStdConv and a[1].kind == nkHiddenCallConv: a = a[1]
+  let a = skipHiddenConvAndDeref(a)
   if a.kind == nkHiddenCallConv and a[0].kind == nkSym:
     let s = a[0].sym
     if s.isGenericRoutineStrict:

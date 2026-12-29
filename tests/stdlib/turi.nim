@@ -1,5 +1,5 @@
 discard """
-  matrix: "--mm:refc; --mm:orc"
+  matrix: "--mm:refc; --mm:orc; --mm:orc -d:danger"
   targets:  "c js"
 """
 
@@ -422,6 +422,10 @@ template main() =
   block: # getDataUri with a mime type and an encoding of one character
     doAssert getDataUri("a", "t") == "data:t;charset=utf-8;base64,YQ=="
     doAssert getDataUri("a", "text/plain", "x") == "data:text/plain;charset=x;base64,YQ=="
+
+  block: # getDataUri preconditions are checked in every build mode
+    doAssertRaises(AssertionDefect): discard getDataUri("x", "")
+    doAssertRaises(AssertionDefect): discard getDataUri("x", "text/plain", "")
 
 static: main()
 main()

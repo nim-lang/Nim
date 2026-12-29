@@ -512,3 +512,55 @@ block: # control characters in a command line string do not hang the parser
   let res = toSeq(p.getopt())
   doAssert res.len == 4, $res
   doAssert res[1] == (cmdArgument, "\1", "")
+
+block: # a one-letter long option is read as a long option, even as the first token
+  let res = collect(@["--a"])
+  proc expected(m: CliMode): seq[Opt] =
+    @[(cmdLongOption, "a", "")]
+  check("one-letter long option", res, expected)
+
+block: # a fresh parser starts at the first character of the first token
+  # getopt() resets the parser, so only a direct next() sees the initial state.
+  var p = parseopt.initOptParser(@["--foo"])
+  p.next()
+  doAssert (p.kind, p.key, p.val) == (cmdLongOption, "foo", "")
+  p.next()
+  doAssert p.kind == cmdEnd
+
+block: # the deprecated allowWhitespaceAfterColon overload that takes a string
+  proc parse(cmdline: string; allowWhitespaceAfterColon: bool): seq[Opt] =
+    var p = parseopt.initOptParser(cmdline,
+      allowWhitespaceAfterColon = allowWhitespaceAfterColon)
+    toSeq(parseopt.getopt(p))
+  doAssert parse("--foo: bar", true) == @[(cmdLongOption, "foo", "bar")]
+  doAssert parse("--foo: bar", false) ==
+    @[(cmdLongOption, "foo", ""), (cmdArgument, "bar", "")]
+
+block: # a short option that may take a value is the last token
+  let res = collect(@["-c"], shortNoVal = {'a'})
+  proc expected(m: CliMode): seq[Opt] =
+    @[(cmdShortOption, "c", "")]
+  check("last short option has no next argument to take", res, expected)
+
+block: # a long option with a trailing separator takes exactly one following token
+  let res = collect(@["--foo:", "bar"])
+  proc expected(m: CliMode): seq[Opt] =
+    case m
+      of LaxMode: @[(cmdLongOption, "foo", "bar")]
+      of NimMode: @[(cmdLongOption, "foo", "bar")]
+      of GnuMode: @[(cmdLongOption, "foo:", ""), (cmdArgument, "bar", "")]
+  check("long option separator followed by a single token", res, expected)
+
+block: # a long option that may take a value is the last token
+  let res = collect(@["--foo"], longNoVal = @["bar"])
+  proc expected(m: CliMode): seq[Opt] =
+    @[(cmdLongOption, "foo", "")]
+  check("last long option has no next argument to take", res, expected)
+
+block: # remainingArgs lists the tokens that are not parsed yet
+  var p = parseopt.initOptParser(@["a", "b"])
+  doAssert p.remainingArgs == @["a", "b"]
+  p.next()
+  doAssert p.remainingArgs == @["b"]
+  p.next()
+  doAssert p.remainingArgs.len == 0

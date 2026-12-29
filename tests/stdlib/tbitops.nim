@@ -328,6 +328,19 @@ proc main() =
     testReverseBits(0xf0f0f0f00f0f0f0fu64, 0xf0f0f0f00f0f0f0fu64)
     testReverseBits(0x181881810ff00916u64, 0x68900ff081811818u64)
 
+  block:
+    # byteSwap: reverses the byte order; the signed overloads keep the bit
+    # pattern, and a single byte is its own swap
+    doAssert byteSwap(0x12'u8) == 0x12'u8
+    doAssert byteSwap(0x1234'u16) == 0x3412'u16
+    doAssert byteSwap(0x12345678'u32) == 0x78563412'u32
+    doAssert byteSwap(0x123456789abcdef0'u64) == 0xf0debc9a78563412'u64
+    doAssert byteSwap(0xffff'u16) == 0xffff'u16
+    doAssert byteSwap(-2'i16) == -257'i16
+    doAssert byteSwap(-2'i32) == -16777217'i32
+    doAssert byteSwap(-2'i64) == -72057594037927937'i64
+    doAssert byteSwap(byteSwap(0x0123456789abcdef'u64)) == 0x0123456789abcdef'u64
+
   echo "OK"
 
   # bug #7587

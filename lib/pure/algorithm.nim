@@ -689,6 +689,11 @@ proc nextPermutation*[T](x: var openArray[T]): bool {.discardable.} =
   ## If you start with an unsorted array/seq, the repeated permutations
   ## will **not** give you all permutations but stop with the last.
   ##
+  ## Elements are ordered by `cmp`, the same witness of order that `sort`
+  ## uses. Since `cmp` treats a NaN as larger than any other value, an
+  ## array containing NaN is already at its last permutation: this proc
+  ## returns false instead of cycling forever.
+  ##
   ## **See also:**
   ## * `prevPermutation proc<#prevPermutation,openArray[T]>`_
   runnableExamples:
@@ -706,14 +711,14 @@ proc nextPermutation*[T](x: var openArray[T]): bool {.discardable.} =
     return false
 
   var i = x.high
-  while i > 0 and x[i-1] >= x[i]:
+  while i > 0 and cmp(x[i-1], x[i]) >= 0:
     dec i
 
   if i == 0:
     return false
 
   var j = x.high
-  while j >= i and x[j] <= x[i-1]:
+  while j >= i and cmp(x[j], x[i-1]) <= 0:
     dec j
 
   swap x[j], x[i-1]
@@ -725,6 +730,11 @@ proc prevPermutation*[T](x: var openArray[T]): bool {.discardable.} =
   ## Calculates the previous lexicographic permutation, directly modifying
   ## `x`. The result is whether a permutation happened, otherwise we have
   ## reached the first-ordered permutation.
+  ##
+  ## Elements are ordered by `cmp`, the same witness of order that `sort`
+  ## uses. Since `cmp` treats a NaN as larger than any other value, an
+  ## array containing NaN is already at its first permutation: this proc
+  ## returns false instead of cycling forever.
   ##
   ## **See also:**
   ## * `nextPermutation proc<#nextPermutation,openArray[T]>`_
@@ -740,7 +750,7 @@ proc prevPermutation*[T](x: var openArray[T]): bool {.discardable.} =
     return false
 
   var i = x.high
-  while i > 0 and x[i-1] <= x[i]:
+  while i > 0 and cmp(x[i-1], x[i]) <= 0:
     dec i
 
   if i == 0:
@@ -749,7 +759,7 @@ proc prevPermutation*[T](x: var openArray[T]): bool {.discardable.} =
   x.reverse(i, x.high)
 
   var j = x.high
-  while j >= i and x[j-1] < x[i-1]:
+  while j >= i and cmp(x[j-1], x[i-1]) < 0:
     dec j
 
   swap x[i-1], x[j]

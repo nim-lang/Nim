@@ -2069,7 +2069,7 @@ func rfind*(s: string, sub: char, start: Natural = 0, last = -1): int {.rtl,
   ##
   ## See also:
   ## * `find func<#find,string,char,Natural,int>`_
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   for i in countdown(last, start):
     if sub == s[i]: return i
   return -1
@@ -2087,7 +2087,7 @@ func rfind*(s: string, chars: set[char], start: Natural = 0, last = -1): int {.
   ##
   ## See also:
   ## * `find func<#find,string,set[char],Natural,int>`_
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   for i in countdown(last, start):
     if s[i] in chars: return i
   return -1
@@ -2106,11 +2106,11 @@ func rfind*(s, sub: string, start: Natural = 0, last = -1): int {.rtl,
   ## See also:
   ## * `find func<#find,string,string,Natural,int>`_
   if sub.len == 0:
-    let rightIndex: Natural = if last < 0: s.len else: last
+    let rightIndex: Natural = if last < 0: s.len else: min(last, s.len)
     return max(start, rightIndex)
   if sub.len > s.len - start:
     return -1
-  let last = if last == -1: s.high else: last
+  let last = if last == -1: s.high else: min(last, s.high)
   result = 0
   for i in countdown(last - sub.len + 1, start):
     for j in 0..sub.len-1:

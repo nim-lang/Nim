@@ -175,3 +175,18 @@ block:
 
   var z: Tup[void] = (a: 7, )
   doAssert f(z) == 7
+
+block: # bug #25853
+  type
+    Axes = tuple[shape, strides: SomeInteger]
+    IntTuple = concept x
+      x is tuple
+      for field in fields(x):
+        field is IntOrIntTuple
+    IntOrIntTuple = int or IntTuple
+    Layout = tuple[shape, strides: IntOrIntTuple]
+
+  doAssert (shape: 2, strides: 3) is Axes
+  doAssert not ((strides: 2, shape: 3) is Axes)
+  doAssert not ((2, "three") is Axes)
+  doAssert (((2, 3), (2, 4)), ((1, 6), (2, 12))) is Layout
