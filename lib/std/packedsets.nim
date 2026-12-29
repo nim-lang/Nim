@@ -68,13 +68,14 @@ proc mustRehash[T](t: T): bool {.inline.} =
 template firstTry[K](key: K, maxHash: Hash): Hash =
   Hash(key and K(maxHash))
 
-template castToUnsigned(x: int64): uint64 = cast[uint64](x)
-template castToUnsigned(x: int): uint = cast[uint](x)
-
 proc nextTry[K](h, maxHash: Hash, perturb: var K): Hash {.inline.} =
   const PERTURB_SHIFT = 5
   {.push overflowChecks: off.}
-  perturb = cast[K](castToUnsigned(perturb) shr PERTURB_SHIFT)
+  perturb =
+    when K is int64:
+      cast[K](cast[uint64](perturb) shr PERTURB_SHIFT)
+    else:
+      cast[K](cast[uint](perturb) shr PERTURB_SHIFT)
   # Overflow is intentional: only the low bits selected by maxHash are used.
   result = cast[Hash](((5 * h) + 1 + perturb) and maxHash)
   {.pop.}
