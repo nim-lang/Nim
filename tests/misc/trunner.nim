@@ -189,6 +189,19 @@ sub/mmain.idx""", context
       check2 "sizeof(struct Foo6) == "
       check exitCode != 0
 
+  block: # bug #26478, ABI checks for the parameters of imported procs
+    let file = "misc/mprocabi.nim"
+    discard runNimCmdChk(file, "-r")
+    discard runNimCmdChk(file, "-r -d:caseBad")
+    discard runNimCmdChk(file, "-r -d:checkAbi")
+    when mode == "c" and (defined(gcc) or defined(clang)):
+      const allErrors = when defined(clang): "--passC:-ferror-limit=0" else: "--passC:-fmax-errors=0"
+      let (output, exitCode) = runNimCmd(file, "-d:checkAbi -d:caseBad " & allErrors)
+      for name in ["badInt", "badLongLong", "badChar", "badFloat", "badDouble",
+                   "badIntClass", "badArray", "badMany", "badSix"]:
+        check2 "backend & Nim disagree on the parameters of: mprocabi." & name & "("
+      check exitCode != 0
+
   import streams
   block: # stdin input
     let nimcmd = fmt"""{nim} r --hints:off - -firstparam "-second param" """

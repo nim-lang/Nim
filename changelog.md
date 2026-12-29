@@ -384,6 +384,10 @@ parameter and result types, not just their source-level shape. Use
   of stack space, via the new warning `LargeStackObject`. Combined with
   `--warningAsError:LargeStackObject` it turns an accidental stack copy of a
   huge object into a compile error.
+- `-d:checkAbi` now also checks procs that are imported with `header`: a
+  parameter that has a different size or class (integer, float, pointer) in C,
+  like an `int` where C has an `int`, is a compile error. This needs the C
+  backend and GCC or Clang.
 - The error for a missing lifetime hook (`=copy`, `=sink`, `=dup`, `=wasMoved`) that
   is marked `{.error.}` now ends with the text of `{.error: "msg".}` when there
   is one, like the error for a routine does.
