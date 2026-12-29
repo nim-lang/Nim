@@ -63,6 +63,69 @@ block: # a `try` body is a scope as well
   churn()
   doAssert p[] == 789
 
+block: # bug #26071: without a `yield` in its scope the local ends with the scope
+  var log: seq[string]
+
+  type Guard = object
+    held: bool
+
+  proc `=destroy`(x: Guard) =
+    if x.held: log.add "released"
+  proc `=copy`(x: var Guard; y: Guard) {.error.}
+  proc `=sink`(x: var Guard; y: Guard) {.error.}
+  proc acquire(x: var Guard) = x.held = true # takes the address
+
+  iterator iter(): int {.closure.} =
+    yield 1
+    block:
+      var guard: Guard
+      guard.acquire()
+      log.add "in scope"
+    log.add "after scope"
+    yield 2
+    for i in 1..2:
+      var guard: Guard
+      doAssert not guard.held
+      guard.acquire()
+    log.add "after loop"
+
+  for i in iter(): discard
+  doAssert log == @["in scope", "released", "after scope",
+                    "released", "released", "after loop"], $log
+
+block: # bug #25596: with a `yield` in its scope the pointer has to stay valid
+  proc overwriteStack() {.noinline.} =
+    var a {.volatile.}: array[256, int]
+    for i in 0..<a.len: a[i] = -7
+
+  var p: ptr int
+
+  iterator before(): int {.closure.} =
+    var local = 12
+    p = addr local
+    yield 1
+
+  iterator after(): int {.closure.} =
+    var i = 0
+    while i < 2:
+      block:
+        var local = 34
+        yield 1
+        p = addr local
+        yield 2
+      inc i
+
+  let a = before
+  discard a()
+  overwriteStack()
+  doAssert p[] == 12
+
+  let b = after
+  discard b()
+  discard b()
+  overwriteStack()
+  doAssert p[] == 34
+
 when defined(gcDestructors):
   block: # the lifted local is destroyed exactly once, with the environment
     var destroyed = 0

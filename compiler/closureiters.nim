@@ -142,7 +142,7 @@ import
   renderer, magicsys, lowerings, lambdalifting, modulegraphs, lineinfos, trees,
   types
 
-import std/tables
+import std/[sets, tables]
 
 when defined(nimPreviewSlimSystem):
   import std/assertions
@@ -179,6 +179,7 @@ type
     curFinallyLevel: int
     idgen: IdGenerator
     varStates: Table[ItemId, int] # Used to detect if local variable belongs to multiple states
+    addrTaken: HashSet[ItemId] # Locals whose address is taken
     finallyPathLen: PNode # int literal
 
     nullifyCurExc: PNode # Empty node, if no yields in tries
@@ -1487,6 +1488,14 @@ proc outlivesSuspension(c: Ctx, s: PSym): bool =
   ## #23787 keep it on the stack.
   s.typ != nil and (hasDestructor(s.typ) or containsGarbageCollectedRef(s.typ))
 
+proc collectAddrTaken(c: var Ctx, n: PNode) =
+  if n.kind notin nkSkip:
+    if n.kind in {nkAddr, nkHiddenAddr}:
+      let s = getRoot(n)
+      if s != nil and c.isClosureIterLocal(s): c.addrTaken.incl s.itemId
+    for i in 0..<n.safeLen:
+      collectAddrTaken(c, n[i])
+
 proc extendLifetimes(c: var Ctx, n: PNode, live: var seq[PSym]) =
   ## We claim ARC/ORC destroy by scope, not by last usage. `detectCapturedVars`
   ## can only see the *states*, so all it can offer is the last-usage criterion,
@@ -1506,12 +1515,16 @@ proc extendLifetimes(c: var Ctx, n: PNode, live: var seq[PSym]) =
     discard
   of nkYieldStmt:
     for s in live:
-      if c.outlivesSuspension(s): c.captureVar(s)
+      # bug #25596; the very fact that the address is taken can make the local
+      # outlive its last read, and we cannot see where the pointer ends up. In a
+      # loop it can also be taken after this `yield`. The pointer is not valid
+      # after the scope of the local, so without a `yield` in that scope the local
+      # can stay on the stack (bug #26071).
+      if c.outlivesSuspension(s) or s.itemId in c.addrTaken: c.captureVar(s)
   of nkAddr, nkHiddenAddr:
-    # bug #25596; the very fact that the address is taken can make the local
-    # outlive its last read, and we cannot see where the pointer ends up.
+    # `result` and what else no section in scope declares: always lifted
     let s = getRoot(n)
-    if s != nil and c.isClosureIterLocal(s): c.captureVar(s)
+    if s != nil and c.isClosureIterLocal(s) and s notin live: c.captureVar(s)
     for i in 0..<n.safeLen:
       extendLifetimes(c, n[i], live)
   of nkVarSection, nkLetSection:
@@ -1548,6 +1561,7 @@ proc extendLifetimes(c: var Ctx, n: PNode, live: var seq[PSym]) =
 
 proc extendLifetimes(c: var Ctx, n: PNode) =
   var live: seq[PSym] = @[]
+  collectAddrTaken(c, n)
   extendLifetimes(c, n, live)
 
 proc detectCapturedVars(c: var Ctx, n: PNode, stateIdx: int) =

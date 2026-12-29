@@ -1453,8 +1453,9 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
               if sfCompileTime in v.sym.flags: continue
               s.locals.add v.sym
               pVarTopLevel(v, c, s, result)
-            # A variable in an environment: `transf` marks the declaration that
-            # finds the location still zeroed.
+            # `transf` marks the declaration that is outside of a loop of the
+            # program: it finds the location still zeroed. The loop around the
+            # states of a closure iterator does not count.
             let redeclared = v.kind == nkDotExpr and nfFirstWrite notin it.flags
             let flags = if redeclared: {IsRedecl} else: {IsDecl}
             if ri.kind != nkEmpty:
@@ -1466,7 +1467,8 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
                 c.graph.procGlobals.add newTree(nkFastAsgn, v, ri)
               else:
                 result.add moveOrCopy(v, ri, c, s, flags)
-            elif redeclared or v.kind == nkSym and c.inLoop > 0:
+            elif redeclared or
+                v.kind == nkSym and c.inLoop > 0 and nfFirstWrite notin it.flags:
               let skipInit = v.kind == nkDotExpr and # Closure var
                              sfNoInit in v[1].sym.flags or
                              # `{.global.}` in a proc: initialized only once
