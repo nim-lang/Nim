@@ -739,10 +739,10 @@ template addExport*(c: PContext; s: PSym) =
   addExport(c.graph, c.module, s)
 
 proc addToGenericProcCache*(c: PContext; s: PSym; inst: PInstantiation) =
-  c.graph.procInstCache.mgetOrPut(s.itemId, @[]).add inst
+  c.graph.addProcInst(s, inst)
 
 proc addToGenericCache*(c: PContext; s: PSym; inst: PType) =
-  c.graph.typeInstCache.mgetOrPut(s.itemId, @[]).add inst
+  c.graph.addTypeInst(s, inst)
 
 proc sealRodFile*(c: PContext) =
   if c.config.symbolFiles != disabledSf:
@@ -781,13 +781,24 @@ proc renderNotLValue*(n: PNode): string =
   elif n.kind in {nkHiddenStdConv, nkHiddenSubConv} and n.len == 2:
     result = typeToString(n.typ.skipTypes(abstractVar)) & "(" & result & ")"
 
+proc notLValueHint*(n: PNode): string =
+  ## Extra line for an argument that is rejected for a `var` parameter because
+  ## it is a conversion: not every conversion keeps the l-value of its operand.
+  let n = if n.kind == nkHiddenDeref: n[0] else: n
+  if n.kind in {nkHiddenStdConv, nkHiddenSubConv, nkConv} and n.len == 2:
+    result = "the conversion does not keep the l-value of '" & $n[1] &
+      "'; copy it into a local variable, pass that and assign it back"
+  else:
+    result = ""
+
 proc isSsoStringIndex*(conf: ConfigRef; n: PNode): bool =
   result = conf.usesSso() and n.kind == nkBracketExpr and n.len >= 1 and
       n[0].typ != nil and
       n[0].typ.skipTypes(abstractVar + abstractInst - {tyTypeDesc}).kind == tyString
 
 proc isAssignable(c: PContext, n: PNode): TAssignableResult =
-  result = parampatterns.isAssignable(c.p.owner, n)
+  # only used for arguments of `var` parameters
+  result = parampatterns.isAssignable(c.p.owner, n, forVar = true)
 
 proc newHiddenAddrTaken(c: PContext, n: PNode, isOutParam: bool): PNode =
   if n.kind == nkHiddenDeref and not (c.config.backend == backendCpp or
@@ -833,6 +844,12 @@ proc analyseIfAddressTaken(c: PContext, n: PNode, isOutParam: bool): PNode =
   else:
     result = newHiddenAddrTaken(c, n, isOutParam)
 
+proc skipHiddenConvAndDeref*(n: PNode): PNode =
+  ## Skips what an implicit converter call can be wrapped in: a `var` or `lent`
+  ## result is dereferenced, and a result passed to an openArray is converted.
+  result = n
+  while result.kind in {nkHiddenDeref, nkHiddenStdConv}: result = result[^1]
+
 proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
   checkMinSonsLen(n, 1, c.config)
   if n[0].typ == nil:
@@ -845,8 +862,7 @@ proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
 
   template checkIfConverterCalled(c: PContext, n: PNode) =
     ## Checks if there is a converter call which wouldn't be checked otherwise
-    # Call can sometimes be wrapped in a deref
-    let node = if n.kind == nkHiddenDeref: n[0] else: n
+    let node = skipHiddenConvAndDeref(n)
     if node.kind == nkHiddenCallConv:
       analyseIfAddressTakenInCall(c, node, true)
   # get the real type of the callee

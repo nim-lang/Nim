@@ -1,5 +1,5 @@
 discard """
-  matrix: "--mm:refc; --mm:orc"
+  matrix: "--mm:refc; --mm:orc; --mm:orc -d:danger"
 """
 
 import std/[xmltree, assertions, xmlparser]
@@ -172,6 +172,11 @@ block: # bug #25462
   doAssert y[2].text == " "
   doAssert y[3].kind == xnText
   doAssert y[3].text == "y"
+
+block: # node kind preconditions are checked in every build mode
+  doAssertRaises(AssertionDefect): discard newElement("a").text
+  doAssertRaises(AssertionDefect): discard newText("a").tag
+  doAssertRaises(AssertionDefect): newText("a").add newText("b")
 
 block: # the output size is linear in the nesting depth, not quadratic
   proc deep(d: int): XmlNode =

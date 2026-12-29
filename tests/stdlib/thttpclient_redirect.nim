@@ -5,7 +5,7 @@ discard """
 
 # Credentials are not sent to another origin when following a redirect.
 
-import std/[asynchttpserver, httpclient, asyncdispatch, assertions, strutils]
+import std/[asynchttpserver, httpclient, asyncdispatch, assertions, strutils, tables]
 
 type Seen = ref object
   requests: seq[(string, HttpHeaders)]
@@ -27,6 +27,13 @@ proc serveForever(server: AsyncHttpServer; seen: Seen; target: ref string) {.asy
       await server.acceptRequest(cb)
   except OSError:
     discard # the server was closed
+
+proc rawHeaders(): HttpHeaders =
+  # keys that are written to the table directly are not normalized
+  result = newHttpHeaders()
+  result.table["AUTHORIZATION"] = @["Bearer raw"]
+  result.table["Cookie"] = @["sid=raw"]
+  result.table["X-Keep"] = @["1"]
 
 proc main() {.async.} =
   let a = newAsyncHttpServer()
@@ -93,6 +100,49 @@ proc main() {.async.} =
     doAssert seenA.requests[1][0] == "/final"
     doAssert not h.hasKey("Authorization"), $h
     doAssert not h.hasKey("Cookie"), $h
+    seenA.requests.setLen 0
+    seenB.requests.setLen 0
+
+  block: # title case headers are dropped too, GHSA-96hc-c2mm-2qf2
+    targetA[] = urlB & "/final"
+    let credentials = newHttpHeaders({"Authorization": "Bearer title",
+      "Cookie": "sid=title", "X-Keep": "1"}, titleCase = true)
+    let raw = rawHeaders()
+    for (clientHeaders, headers) in [(credentials, HttpHeaders(nil)),
+                                     (newHttpHeaders(), credentials),
+                                     (newHttpHeaders(titleCase = true), credentials),
+                                     (raw, HttpHeaders(nil))]:
+      let client = newAsyncHttpClient(headers = clientHeaders)
+      let resp = await client.request(urlA & "/redirect", headers = headers)
+      doAssert resp.code == Http200
+      client.close()
+      doAssert seenA.requests.len == 1
+      doAssert seenA.requests[0][1].hasKey("Authorization")
+      doAssert seenA.requests[0][1].hasKey("Cookie")
+      doAssert seenB.requests.len == 1
+      let h = seenB.requests[0][1]
+      doAssert not h.hasKey("Authorization"), $h
+      doAssert not h.hasKey("Cookie"), $h
+      doAssert h["X-Keep"] == "1"
+      seenA.requests.setLen 0
+      seenB.requests.setLen 0
+    # the client's headers are not modified
+    doAssert credentials["Authorization"] == "Bearer title"
+    doAssert credentials["Cookie"] == "sid=title"
+
+  block: # title case body headers are dropped when the body is
+    targetA[] = urlA & "/final"
+    let client = newAsyncHttpClient()
+    let resp = await client.request(urlA & "/redirect", HttpPost, body = "abc",
+      headers = newHttpHeaders({"Content-Type": "text/plain",
+                                "Content-Length": "3"}, titleCase = true))
+    doAssert resp.code == Http200
+    client.close()
+    doAssert seenA.requests.len == 2
+    doAssert seenA.requests[0][1]["Content-Type"] == "text/plain"
+    let h = seenA.requests[1][1]
+    doAssert not h.hasKey("Content-Type"), $h
+    doAssert not h.hasKey("Content-Length"), $h
 
   a.close()
   b.close()

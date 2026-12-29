@@ -88,6 +88,8 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     if "boehm" notin options:
       # Boehm's GC has no setupForeignThreadGc
       testSpec r, makeTest("tests/dll/nimrtl_foreign_thread.nim", options & " --threads:on" & rpath, cat)
+      # Typed `except` across nimrtl requires V2 RTTI (ORC/ARC) and goto exceptions.
+      testSpec r, makeTest("tests/dll/nimrtl_rtl_exceptions.nim", options & rpath, cat)
   testSpec r, makeTest("tests/dll/nimhcr_unit.nim", options & " --threads:off" & rpath, cat)
   testSpec r, makeTest("tests/dll/visibility.nim", options & " --threads:off" & rpath, cat)
 
@@ -113,11 +115,12 @@ proc runBasicDLLTest(c, r: var TResults, cat: Category, options: string) =
     hcri.testArgs = cmd.parseCmdLine
     testSpec r, hcri
 
-    # a reload that changes the type of a global or of a threadvar must stop
-    # instead of reading the kept memory with the new layout; these rebuild
-    # themselves like
+    # a reload that changes the type of a global is refused, and one that
+    # changes the type of a threadvar must stop, instead of reading the kept
+    # memory with the new layout; these rebuild themselves like
     # nimhcr_integration
-    for name in ["nimhcr_layout", "nimhcr_layout_order", "nimhcr_layout_threadvar"]:
+    for name in ["nimhcr_layout", "nimhcr_layout_order", "nimhcr_layout_refuse",
+                 "nimhcr_layout_threadvar"]:
       var t = makeTest("tests/dll/" & name & ".nim",
                        options & " --threads:off --forceBuild --hotCodeReloading:on" & rpath, cat)
       let tcache = nimcacheDir(t.name, t.options, getTestSpecTarget())
@@ -790,6 +793,7 @@ proc runMetamorphicIcTest(r: var TResults; file: string; cat: Category; options:
       for fn, content in vfs:
         let path = buildDir / fn
         if not fileExists(path) or readFile(path) != content:
+          createDir(path.parentDir)
           writeFile(path, content)
       let (_, cout, ccode) = compileIc()
 

@@ -667,6 +667,9 @@ proc genLineDir(p: BProc; t: PNode) =
       (p.prc == nil or sfPure notin p.prc.flags) and t.info.fileIndex != InvalidFileIdx:
       if freshLine:
         p.s(cpsStmts).addLineEnd(genPostprocessDir("nimln", $line, $t.info.fileIndex.int32))
+        # `#line` describes the line that FOLLOWS it and the `nimln_` line took
+        # that place, so restate it for the statement itself (bug #25923)
+        genCLineDir(p.s(cpsStmts), t.info.fileIndex, line, p, t.info, lastFileIndex)
 
 proc accessThreadLocalVar(p: BProc, s: PSym)
 proc emulatedThreadVars(conf: ConfigRef): bool {.inline.}
@@ -731,6 +734,15 @@ proc treatThreadVarDifferentlyForHCR(m: BModule, s: PSym): bool
 
 include ccgliterals
 include ccgtypes
+
+proc hcrLayoutKey(m: BModule, s: PSym, t: PType, name, size: Snippet): Snippet =
+  ## The layout key of a global registered with HCR. The global is also listed
+  ## for `HcrGetGlobalLayouts`, which a reload reads before it runs any init.
+  ## A global that another module's code registers is not listed (its size
+  ## refers to that module's pointer); `hcrRegisterGlobal` still compares it.
+  result = makeCString($hashTypeLayout(t, m.config))
+  if m.g.mods[s.itemId.module] == m:
+    m.hcrGlobalLayouts.add((name, size, result))
 
 # ------------------------------ Manager of temporaries ------------------
 
@@ -1109,7 +1121,7 @@ proc genGlobalVarDecl(res: var Builder, p: BProc; n: PNode; td: Snippet;
     typ = constType(typ)
   if p.hcrOn:
     typ = ptrType(typ)
-  if p.config.cmd == cmdNifC and vis == Private and sfImportc notin s.flags:
+  if p.config.cmd == cmdNifC and vis in {Private, ExportLibVar}:
     # A `{.global.}` var (e.g. chronos's per-call-site `var loc {.global.} =
     # SrcLoc(...)`, or a gensym'd `var dummy`/`var topic` with no initializer)
     # declared inside a routine is emitted by every module that emit-everywhere's
@@ -1697,6 +1709,9 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
       else: result = InitRequired
     elif containsResult(n):
       result = InitRequired
+    elif optFieldCheck in p.config.options and isDiscriminantField(n.firstSon):
+      # the assignment raises if it changes the object branch
+      result = InitRequired
     else:
       result = allPathsAsgnResult(p, n.secondSon)
   of nkReturnStmt:
@@ -1772,6 +1787,10 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
           optOverflowCheck in p.config.options:
       # arithmetic operations may raise exceptions
       result = InitRequired
+    elif n.firstSon.kind == nkSym and n.firstSon.sym.magic == mSlice and
+        optBoundsCheck in p.config.options:
+      # `toOpenArray` checks its bounds
+      result = InitRequired
     else:
       for it in sons(n):
         allPathsInBranch(it)
@@ -1781,6 +1800,12 @@ proc allPathsAsgnResult(p: BProc; n: PNode): InitResultEnum =
     # TODO: more checks might need to be covered like overflow etc.
     # bug #22852
     result = InitRequired
+  of nkObjUpConv:
+    if optObjCheck in p.config.options:
+      result = InitRequired
+    else:
+      for it in sons(n):
+        allPathsInBranch(it)
   of nkBracketExpr:
     if optBoundsCheck in p.config.options and n.len > 0 and n[0].typ != nil and
         skipTypes(n[0].typ, abstractVarRange).kind in
@@ -1910,6 +1935,7 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
 
   # `=destroy(result)` to run when the body raises, see `resultDestructorCpp`:
   var resultCleanup: PNode = nil
+  var cleanedResult: PSym = nil
   if sfPure notin prc.flags and prc.typ.returnType != nil:
     if resultPos >= prc.ast.len:
       internalError(m.config, prc.info, "proc has no result symbol")
@@ -1926,6 +1952,7 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
         assignLocalVar(p, resNode)
         assert(res.loc.snippet != "")
         resultCleanup = resultDestructorCpp(p, prc, res, procBody)
+        if resultCleanup != nil: cleanedResult = res
         let paths = allPathsAsgnResult(p, procBody)
         if p.config.selectedGC in {gcArc, gcAtomicArc, gcOrc, gcYrc} and
             paths == InitSkippable and resultCleanup == nil:
@@ -2010,6 +2037,10 @@ proc genProcLvl3Impl(m: BModule, prc: PSym) =
     p.s(cpsStmts).addLineEndIndent(" catch (...) {")
     genRestoreFrameAfterException(p)
     genStmts(p, resultCleanup)
+    # bug #26864: with NRVO plus g++'s return slot optimization for
+    # `dest = call()`, `result` can be the caller's `dest`, which the caller
+    # destroys again. Leave it in the moved-from state so that is a no-op.
+    resetLoc(p, cleanedResult.locImpl)
     p.s(cpsStmts).addLineEnd("throw;")
     p.s(cpsStmts).addLineEndDedent("}")
   icProfStop(tGenBody)
@@ -3375,6 +3406,23 @@ proc shouldRecompile(m: BModule; code: Rope, cfile: Cfile): bool =
       rawMessage(m.config, errCannotOpenFile, cfile.cname.string)
     result = true
 
+proc genHcrGlobalLayouts(m: BModule) =
+  ## After the procs of the module: a global declared in a proc is registered
+  ## by that proc's code.
+  var b = newBuilder("")
+  b.addDeclWithVisibility(ExportLib):
+    b.addProcHeaderWithParams(ccNimCall, "HcrGetGlobalLayouts", CVoid):
+      var params: ProcParamBuilder
+      b.addProcParams(params):
+        b.addProcTypedParam(params, ccNimCall, "add", CVoid, cProcParams(
+          (name: "", typ: ptrType(CChar)),
+          (name: "", typ: NimInt),
+          (name: "", typ: ptrType(CChar))))
+    b.finishProcHeaderWithBody():
+      for g in m.hcrGlobalLayouts:
+        b.addCallStmt("add", g.name, cCast(NimInt, g.size), g.typeKey)
+  m.s[cfsInitProc].add(extract(b))
+
 proc genModuleCode(m: BModule; cf: var Cfile): string =
   ## First half of `writeModule`: finalizes the module and produces its code
   ## text. Under cmdNifC the text still carries the cnif marks.
@@ -3384,6 +3432,8 @@ proc genModuleCode(m: BModule; cf: var Cfile): string =
     let sym = m.queue.pop()
     genProcLvl2(m, sym)
 
+  if m.hcrOn:
+    genHcrGlobalLayouts(m)
   finishTypeDescriptions(m)
   if sfMainModule in m.module.flags:
     # generate main file:

@@ -346,6 +346,8 @@ proc semIf(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil):
 
 proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil): PNode =
   var check = initIntSet()
+  var caught: seq[PType] = @[] # the Nim exception types of the earlier except branches
+  var pending: seq[PType] = @[] # those of the branch being checked
   template semExceptBranchType(typeNode: PNode): bool =
     # returns true if exception type is imported type
     let typ = semTypeNode(c, typeNode, nil).toObject()
@@ -359,6 +361,15 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
     if containsOrIncl(check, typ.id):
       localError(c.config, typeNode.info, errExceptionAlreadyHandled)
+    elif not isImported and typ.kind == tyObject:
+      # a branch never runs for a subtype of a type an earlier branch catches (#26812)
+      for prev in caught:
+        if inheritanceDiff(typ, prev) < 0:
+          message(c.config, typeNode.info, warnUnreachableExcept,
+            "'" & typeToString(typ) & "' is a subtype of '" &
+            typeToString(prev) & "', which an earlier branch catches")
+          break
+      pending.add typ
     typeNode = newNodeIT(nkType, typeNode.info, typ)
     isImported
 
@@ -377,6 +388,8 @@ proc semTry(c: PContext, n: PNode; flags: TExprFlags; expectedType: PType = nil)
 
   for i in 1..last:
     let a = n[i]
+    caught.add pending
+    pending.setLen(0)
     checkMinSonsLen(a, 1, c.config)
     openScope(c)
     if a.kind == nkExceptBranch:
@@ -1160,28 +1173,31 @@ proc semForVars(c: PContext, n: PNode; flags: TExprFlags): PNode =
       if n[i].kind == nkVarTuple:
         var mutable = false
         var isLent = false
-        case iter[i].kind
+        # do not modify the iterator's return type here, it is shared by all the
+        # loops that use the iterator (bug #25911):
+        var tup = iter[i]
+        case tup.kind
         of tyVar:
           mutable = true
-          iter[i] = iter[i].skipTypes({tyVar})
+          tup = tup.skipTypes({tyVar})
         of tyLent:
           isLent = true
-          iter[i] = iter[i].skipTypes({tyLent})
+          tup = tup.skipTypes({tyLent})
         else: discard
 
-        if n[i].len-1 != iter[i].len:
+        if n[i].len-1 != tup.len:
           localError(c.config, n[i].info, errWrongNumberOfVariables)
         for j in 0..<n[i].len-1:
           var v = symForVar(c, n[i][j])
           if getCurrOwner(c).kind == skModule: incl(v, sfGlobal)
           if mutable:
             v.typ = newTypeS(tyVar, c)
-            v.typ.add iter[i][j]
+            v.typ.add tup[j]
           elif isLent:
             v.typ = newTypeS(tyLent, c)
-            v.typ.add iter[i][j]
+            v.typ.add tup[j]
           else:
-            v.typ = iter[i][j]
+            v.typ = tup[j]
           n[i][j] = newSymNode(v)
           if not isDiscardUnderscore(v): addDecl(c, v)
           elif v.owner == nil: setOwner(v, getCurrOwner(c))
@@ -1969,7 +1985,7 @@ proc typeSectionRightSidePass(c: PContext, n: PNode) =
       obj.typ = objTy
       objTy.sym = obj
 
-proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
+proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool; isTuple: bool) =
   proc checkMeta(c: PContext; n: PNode; t: PType; hasError: var bool; parent: PType) =
     if t != nil and (t.isMetaType or t.kind == tyNone) and tfGenericTypeParam notin t.flags:
       if t.kind == tyBuiltInTypeClass and t.len == 1 and t.elementType.kind == tyProc:
@@ -1986,11 +2002,12 @@ proc checkForMetaFields(c: PContext; n: PNode; hasError: var bool) =
   if n.isNil: return
   case n.kind
   of nkRecList, nkRecCase:
-    for s in n: checkForMetaFields(c, s, hasError)
+    for s in n: checkForMetaFields(c, s, hasError, isTuple)
   of nkOfBranch, nkElse:
-    checkForMetaFields(c, n.lastSon, hasError)
+    checkForMetaFields(c, n.lastSon, hasError, isTuple)
   of nkSym:
     let t = n.sym.typ
+    if isTuple and t.kind in tyTypeClasses: return
     case t.kind
     of tySequence, tySet, tyArray, tyOpenArray, tyVar, tyLent, tyPtr, tyRef,
        tyProc, tyGenericInvocation, tyGenericInst, tyAlias, tySink, tyOwned:
@@ -2060,6 +2077,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
     # compute the type's size and check for illegal recursions:
     if a[0].kind == nkPragmaExpr:
       let pragmas = a[0][1]
+      let isTuple = s.typ != nil and s.typ.skipTypes({tyGenericBody}).kind == tyTuple
       for i in 0 ..< pragmas.len:
         if pragmas[i].kind == nkExprColonExpr and
             pragmas[i][0].kind == nkIdent and
@@ -2068,6 +2086,14 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
             # EventType* {.size: sizeof(uint32).} = enum
             # AtomicFlag* {.importc: "atomic_flag", header: "<stdatomic.h>", size: 1.} = object
             localError(c.config, pragmas[i].info, "size pragma only allowed for enum types and imported types")
+        elif isTuple:
+          # tuple types are structural: a pragma that changes how the type is
+          # laid out, passed or declared would apply to only some of the equal
+          # types. `final` and `pure` are not listed: they change neither.
+          let k = whichPragma(pragmas[i])
+          if k in {wPacked, wByCopy, wByRef, wUnion, wImportc, wImportCpp,
+                   wImportObjC, wImportJs, wHeader, wNodecl}:
+            message(c.config, pragmas[i].info, warnTupleTypePragma, $k)
 
     if a[1].kind == nkEmpty and s.typ != nil and
         s.typ.kind in {tyOr, tyAnd, tyNot} and typeClassContains(s.typ, s.typ):
@@ -2089,7 +2115,7 @@ proc typeSectionFinalPass(c: PContext, n: PNode) =
           # can enter at this point, see bug #13763
           let baseType = s.typ.safeSkipTypes(abstractPtrs)
           if baseType.kind in {tyObject, tyTuple} and not baseType.n.isNil:
-            checkForMetaFields(c, baseType.n, hasError)
+            checkForMetaFields(c, baseType.n, hasError, isTuple = x.kind == nkTupleTy)
 
         if s.typ.kind in {tySet, tyArray, tySequence, tyUncheckedArray} and s.typ.elementType.kind == tyNone:
           # magic generics are not filled but tyNone is added to its elements by default,
@@ -2462,12 +2488,16 @@ proc semOverride(c: PContext, s: PSym, n: PNode) =
       s.ast[pragmasPos].add newTree(nkExprColonExpr,
           newIdentNode(c.cache.getIdent("raises"),  s.info), newNodeI(nkBracket, s.info))
   of "deepcopy", "=deepcopy":
-    if s.typ.len == 2 and
-        s.typ.firstParamType.skipTypes(abstractInst).kind in {tyRef, tyPtr} and
+    # `SomeObj[T]` for `SomeObj[T] = ref object` is a `ref` too (#14573):
+    var pt = if s.typ.len == 2: s.typ.firstParamType.skipTypes(abstractInst) else: nil
+    if pt != nil and pt.kind == tyGenericInvocation and
+        pt.genericHead.kind == tyGenericBody:
+      pt = pt.genericHead.typeBodyImpl.skipTypes(abstractInst)
+    if pt != nil and pt.kind in {tyRef, tyPtr} and
         sameType(s.typ.firstParamType, s.typ.returnType):
       # Note: we store the deepCopy in the base of the pointer to mitigate
       # the problem that pointers are structural types:
-      var t = s.typ.firstParamType.skipTypes(abstractInst).elementType.skipTypes(abstractInst)
+      var t = pt.elementType.skipTypes(abstractInst)
       while true:
         if t.kind == tyGenericBody: t = t.typeBodyImpl
         elif t.kind == tyGenericInvocation: t = t.genericHead
@@ -2926,7 +2956,9 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
     incl(s.typ, tfNoSideEffect)
 
   var (proto, comesFromShadowScope) =
-      if isAnon: (nil, false)
+      # a gensym'ed routine is not in a scope, a routine of the same name
+      # that is found there is not its forward declaration (#13973):
+      if isAnon or sfGenSym in s.flags: (nil, false)
       else: searchForProc(c, declarationScope, s)
   if proto == nil and sfForward in s.flags and n[bodyPos].kind != nkEmpty:
     ## In cases such as a macro generating a proc with a gensymmed name we
@@ -3155,6 +3187,8 @@ proc semProcAux(c: PContext, n: PNode, kind: TSymKind,
       incl(s, sfForward)
       incl(s, sfWasForwarded)
     elif sfBorrow in s.flags: semBorrow(c, n, s)
+    elif sfImportc in s.flags and raisesNothing(effectsOf(s.typ)):
+      incl(s, sfNeverRaises)
   sideEffectsCheck(c, s)
 
   if deferredScope != nil:

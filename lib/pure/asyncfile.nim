@@ -91,6 +91,12 @@ proc getFileSize*(f: AsyncFile): int64 =
 
 proc newAsyncFile*(fd: AsyncFD): AsyncFile =
   ## Creates `AsyncFile` with a previously opened file descriptor `fd`.
+  ##
+  ## On POSIX, `newAsyncFile` preserves the blocking mode of `fd`.
+  ## For a pipe or FIFO, set `O_NONBLOCK` before wrapping the descriptor.
+  ## Reads and writes first attempt the operation directly, so a blocking
+  ## descriptor can stall the event loop while waiting for data or space.
+  ## `openAsync` sets `O_NONBLOCK` when it opens a file on POSIX.
   new result
   result.fd = fd
   register(fd)

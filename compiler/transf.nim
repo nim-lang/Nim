@@ -764,7 +764,7 @@ proc putArgInto(arg: PNode, formal: PType; borrowedFirstArg = false): TPutArgInt
   case arg.kind
   of nkEmpty..nkNilLit:
     result = paDirectMapping
-  of nkDotExpr, nkDerefExpr, nkHiddenDeref:
+  of nkDotExpr, nkCheckedFieldExpr, nkDerefExpr, nkHiddenDeref:
     result = putArgInto(arg[0], formal)
   of nkAddr, nkHiddenAddr:
     result = putArgInto(arg[0], formal)
@@ -799,6 +799,13 @@ proc putArgInto(arg: PNode, formal: PType; borrowedFirstArg = false): TPutArgInt
     # If that argument is just a transient expression, materialize it so the
     # lifted closure keeps the backing storage alive across yields.
     result = paFastAsgnTakeTypeFromArg
+
+proc replaceRoot(n, root, by: PNode): PNode =
+  ## copies the access path `n` with its innermost node `root` replaced by `by`
+  if n == root: return by
+  result = shallowCopy(n)
+  result[0] = replaceRoot(n[0], root, by)
+  for i in 1..<n.len: result[i] = n[i]
 
 proc findWrongOwners(c: PTransf, n: PNode) =
   if n.kind == nkVarSection:
@@ -907,6 +914,12 @@ proc transformFor(c: PTransf, n: PNode): PNode =
     # can happen for 'nim check':
     if i >= ff.n.len: return result
     var formal = ff.n[i].sym
+    if formal.typ.kind == tyStatic and arg.typ != nil and
+        arg.typ.kind == tyStatic and arg.typ.n != nil:
+      # a `static` parameter stands for the value that was computed at
+      # compile time, not for a runtime temporary of type `static T` (#13791)
+      newC.mapping[formal.itemId] = transform(c, arg.typ.n)
+      continue
     let pa = putArgInto(arg, formal.typ, borrowedIterResult and i == 1)
     case pa
     of paDirectMapping:
@@ -920,17 +933,25 @@ proc transformFor(c: PTransf, n: PNode): PNode =
       elif t.destructor == nil and arg.typ.destructor != nil:
         t = arg.typ
 
-      if arg.kind in {nkDerefExpr, nkHiddenDeref} and
-          arg[0].typ.skipTypes(abstractInst).kind != tyLent:
+      # the location a field path like `p()[].a.b` denotes lives behind the
+      # pointer, only the pointer needs to be evaluated once (bug #25287):
+      var root = arg
+      while root.kind in {nkDotExpr, nkCheckedFieldExpr}: root = root[0]
+      if root.kind in {nkDerefExpr, nkHiddenDeref} and
+          root[0].typ.skipTypes(abstractInst).kind != tyLent:
         # optimizes for `[]` # bug #24093
         # bug #25251: enforce a copy if the arg is a deref of a lent pointer
         # since the arg could be a temporary that will go out of scope
-        var temp = newTemp(c, arg[0].typ, formal.info)
+        var temp = newTemp(c, root[0].typ, formal.info)
         addVar(v, temp)
-        stmtList.add(newAsgnStmt(c, nkFastAsgn, temp, arg[0], true))
+        stmtList.add(newAsgnStmt(c, nkFastAsgn, temp, root[0], true))
         let newD = newDeref(temp)
-        newD.typ = t
-        newC.mapping[formal.itemId] = newD
+        if root == arg:
+          newD.typ = t
+          newC.mapping[formal.itemId] = newD
+        else:
+          newD.typ = root.typ
+          newC.mapping[formal.itemId] = replaceRoot(arg, root, newD)
       else:
         # generate a temporary and produce an assignment statement:
         var temp = newTemp(c, t, formal.info)
@@ -1504,7 +1525,8 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
     let vmPristineBody =
       if g.inVMTransform > 0: copyTree(getBody(g, prc))
       else: nil
-    result = liftLambdas(g, prc, getBody(g, prc), c.tooEarly, c.idgen, flags)
+    var lifted = false
+    result = liftLambdas(g, prc, getBody(g, prc), c.tooEarly, lifted, c.idgen, flags)
     result = processTransf(c, result, prc)
     liftDefer(c, result)
     result = liftLocalsIfRequested(prc, result, g.cache, g.config, c.idgen)
@@ -1519,6 +1541,11 @@ proc transformBody*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; flags: Transf
     if useCache in flags or prc.typ.callConv == ccInline:
       # genProc for inline procs will be called multiple times from different modules,
       # it is important to transform exactly once to get sym ids and locations right
+      prc.transformedBody = result
+    elif lifted and g.config.cmd == cmdNifC:
+      # A `cg` process generates a routine once per module it emits it into, but
+      # its lambdas can only be lifted once (see `liftLambdas`). Other bodies are
+      # not kept, to save memory.
       prc.transformedBody = result
     else:
       prc.transformedBody = nil

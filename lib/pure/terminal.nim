@@ -556,9 +556,10 @@ proc eraseScreen*(f: File) =
     if fillConsoleOutputAttribute(h, scrbuf.wAttributes, numChars,
                                   origin, addr(numwrote)) == 0:
       raiseOSError(osLastError())
-    setCursorXPos(f, 0)
+    setCursorPos(f, 0, 0)
   else:
     f.write("\e[2J")
+    setCursorPos(f, 0, 0)
 
 when not defined(windows):
   var

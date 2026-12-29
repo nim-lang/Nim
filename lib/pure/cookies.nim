@@ -37,9 +37,13 @@ proc parseCookies*(s: string): StringTableRef =
   while true:
     while i < s.len and (s[i] == ' ' or s[i] == '\t'): inc(i)
     var keystart = i
-    while i < s.len and s[i] != '=': inc(i)
+    while i < s.len and s[i] notin {'=', ';'}: inc(i)
     var keyend = i-1
     if i >= s.len: break
+    if s[i] == ';':
+      # browsers send a cookie that has no name as just its value
+      inc(i)
+      continue
     inc(i) # skip '='
     var valstart = i
     while i < s.len and s[i] != ';': inc(i)
