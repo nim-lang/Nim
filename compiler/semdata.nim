@@ -844,6 +844,12 @@ proc analyseIfAddressTaken(c: PContext, n: PNode, isOutParam: bool): PNode =
   else:
     result = newHiddenAddrTaken(c, n, isOutParam)
 
+proc skipHiddenConvAndDeref*(n: PNode): PNode =
+  ## Skips what an implicit converter call can be wrapped in: a `var` or `lent`
+  ## result is dereferenced, and a result passed to an openArray is converted.
+  result = n
+  while result.kind in {nkHiddenDeref, nkHiddenStdConv}: result = result[^1]
+
 proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
   checkMinSonsLen(n, 1, c.config)
   if n[0].typ == nil:
@@ -856,8 +862,7 @@ proc analyseIfAddressTakenInCall*(c: PContext, n: PNode, isConverter = false) =
 
   template checkIfConverterCalled(c: PContext, n: PNode) =
     ## Checks if there is a converter call which wouldn't be checked otherwise
-    # Call can sometimes be wrapped in a deref
-    let node = if n.kind == nkHiddenDeref: n[0] else: n
+    let node = skipHiddenConvAndDeref(n)
     if node.kind == nkHiddenCallConv:
       analyseIfAddressTakenInCall(c, node, true)
   # get the real type of the callee

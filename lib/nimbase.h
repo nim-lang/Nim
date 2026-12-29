@@ -461,6 +461,12 @@ typedef float NF32;
 typedef double NF64;
 typedef double NF;
 
+/* float to unsigned integer conversion that wraps negative values around;
+   NaN and values outside of -2^63 .. 2^64-1 remain undefined behaviour */
+static N_INLINE(NU64, nimFloatToUInt64)(NF x) {
+  return x < 0.0 ? (NU64)(NI64)x : (NU64)x;
+}
+
 typedef char NIM_CHAR;
 typedef char* NCSTRING;
 

@@ -1360,7 +1360,12 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
     else:
       defaultOp(c, t, body, x, y)
   of tyObject:
-    if not considerUserDefinedOp(c, t, body, x, y):
+    if t.size == szIllegalRecursion:
+      # its fields never end (bug #27066); the instance of a generic object is
+      # not checked when it is created, so it may not have been reported yet:
+      if c.g.config.errorCounter == 0:
+        localError(c.g.config, c.info, "illegal recursion in type '" & typeToString(t) & "'")
+    elif not considerUserDefinedOp(c, t, body, x, y):
       if t.sym != nil and sfImportc in t.sym.flags:
         case c.kind
         of {attachedAsgn, attachedSink, attachedDup}:

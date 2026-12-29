@@ -57,6 +57,26 @@ proc p(param1, param2: TC, param3: var TC): TC =
   result !<| local
   result <| result
 
+  # a `let` is a location of its own, just like a `var`:
+  let
+    let1 = param1
+    let2 = param1
+    plet1: ptr TC = addr local
+    plet2 = plet1
+
+  let1 <| let1
+  let1.arr <| let1
+  let1 !<| let2
+  let1.arr !<| let2
+  let1 !<| param1
+  param1 !<| let1
+  let1 !<| local
+
+  # but what a `let` points to can alias:
+  plet1[] ?<| plet2[]
+  plet1[] ?<| let1
+  let1 ?<| param3
+
 var
   a, b: int
   x: TC

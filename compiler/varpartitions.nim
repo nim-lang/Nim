@@ -44,6 +44,7 @@ const
 
 proc `<=`(a, b: AbstractTime): bool {.borrow.}
 proc `<`(a, b: AbstractTime): bool {.borrow.}
+proc `==`(a, b: AbstractTime): bool {.borrow.}
 
 proc inc(x: var AbstractTime; diff = 1) {.borrow.}
 proc dec(x: var AbstractTime; diff = 1) {.borrow.}
@@ -702,9 +703,13 @@ proc deps(c: var Partitions; dest, src: PNode) =
             let srcid = variableId(c, s)
             if srcid >= 0:
               if s.kind notin {skResult, skParam} and
-                  c.s[srcid].aliveEnd < c.s[vid].aliveEnd and
+                  (c.s[srcid].aliveEnd < c.s[vid].aliveEnd or
+                    (c.s[srcid].aliveEnd == c.s[vid].aliveEnd and
+                     c.s[srcid].declScope > c.s[vid].declScope)) and
                   c.g.config.backend != backendJs:
                 # you cannot borrow from a local that lives shorter than 'vid'.
+                # A symbol does not advance the time, so a use of 'vid' after
+                # the scope of 's' can have the time of the last use of 's'.
                 # On a traced (JS/GC) target the source object stays alive as long
                 # as the alias references it, so this lifetime rule does not apply;
                 # value-semantics safety is enforced by `dangerousMutation` instead.

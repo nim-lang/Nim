@@ -218,6 +218,15 @@ proc conversionCanRaiseDefect(conf: ConfigRef; destType, sourceType: PType): boo
   else:
     result = false
 
+proc objConvCanRaiseDefect(destType, sourceType: PType): bool =
+  ## Whether `transformConv` turns the conversion into an `nkObjUpConv`, which
+  ## checks the object's type at runtime.
+  let
+    dest = destType.skipTypes(abstractPtrs)
+    source = sourceType.skipTypes(abstractPtrs)
+  result = dest.kind == tyObject and source.kind == tyObject and
+    inheritanceDiff(dest, source) < 0
+
 proc lockLocations(a: PEffects; pragma: PNode) =
   if pragma.kind != nkExprColonExpr:
     localError(a.config, pragma.info, "locks pragma without argument")
@@ -1165,7 +1174,7 @@ proc trackCall(tracked: PEffects; n: PNode) =
     let s = a.sym
     case s.magic
     of mNone:
-      if {sfNeverRaises, sfImportc, sfCompilerProc} * s.flags == {} and
+      if {sfNeverRaises, sfCompilerProc} * s.flags == {} and
           (sfSystemModule notin getModule(s).flags or
            sfSystemRaisesDefect in s.flags):
         tracked.canRaiseDefect = true
@@ -1182,6 +1191,9 @@ proc trackCall(tracked: PEffects; n: PNode) =
       tracked.canRaiseDefect = true
     of mAddF64..mDivF64:
       if {optNaNCheck, optInfCheck} * tracked.currOptions != {}:
+        tracked.canRaiseDefect = true
+    of mSlice:
+      if optBoundsCheck in tracked.currOptions:
         tracked.canRaiseDefect = true
     else:
       discard
@@ -1547,6 +1559,9 @@ proc track(tracked: PEffects, n: PNode) =
     dec tracked.leftPartOfAsgn
     addAsgnFact(tracked.guards, n[0], n[1])
     notNilCheck(tracked, n[1], n[0].typ)
+    if optFieldCheck in tracked.currOptions and isDiscriminantField(n[0]):
+      # the assignment must not change the object branch
+      tracked.canRaiseDefect = true
     if tracked.owner.kind != skMacro and n[0].typ.kind notin {tyOpenArray, tyVarargs}:
       createTypeBoundOps(tracked, n[0].typ, n.info)
     if n[0].kind != nkSym or not isLocalSym(tracked, n[0].sym):
@@ -1738,6 +1753,9 @@ proc track(tracked: PEffects, n: PNode) =
   of nkHiddenStdConv, nkHiddenSubConv, nkConv:
     if optRangeCheck in tracked.currOptions and
         conversionCanRaiseDefect(tracked.config, n.typ, n[1].typ):
+      tracked.canRaiseDefect = true
+    if optObjCheck in tracked.currOptions and
+        objConvCanRaiseDefect(n.typ, n[1].typ):
       tracked.canRaiseDefect = true
     if n.kind in {nkHiddenStdConv, nkHiddenSubConv} and
         n.typ.skipTypes(abstractInst).kind == tyCstring and
@@ -1967,10 +1985,22 @@ proc initEffects(g: ModuleGraph; effects: PNode; s: PSym; c: PContext): TEffects
     result.currOptions = g.config.options + s.options
   result.guards.beSmart = optStaticBoundsCheck in result.currOptions
 
-proc hasRealBody(s: PSym): bool =
-  ## also handles importc procs with runnableExamples, which requires `=`,
-  ## which is not a real implementation, refs #14314
-  result = {sfForward, sfImportc} * s.flags == {}
+proc hasCode(n: PNode): bool =
+  if n == nil: return false
+  case n.kind
+  of nkEmpty, nkCommentStmt: false
+  of nkStmtList:
+    for it in n:
+      if hasCode(it): return true
+    false
+  of nkCallKinds:
+    n.len == 0 or not isRunnableExamples(n[0])
+  else: true
+
+proc hasRealBody(s: PSym; body: PNode): bool =
+  ## also handles importc procs with doc comments / runnableExamples, which
+  ## require `=`, which is not a real implementation, refs #14314
+  result = sfForward notin s.flags and (sfImportc notin s.flags or hasCode(body))
 
 proc trackProc*(c: PContext; s: PSym, body: PNode) =
   let g = c.graph
@@ -1980,7 +2010,10 @@ proc trackProc*(c: PContext; s: PSym, body: PNode) =
   var effects = s.typ.n[0]
   if effects.kind != nkEffectList: return
   # effects already computed?
-  if not s.hasRealBody: return
+  if not s.hasRealBody(body):
+    if sfImportc in s.flags and raisesNothing(effects):
+      s.incl sfNeverRaises
+    return
   let emitWarnings = tfEffectSystemWorkaround in s.typ.flags
   if effects.len == effectListLen and not emitWarnings: return
 
