@@ -961,7 +961,7 @@ proc sameTypeAux(x, y: PType, c: var TSameTypeClosure): bool =
   of dcEq:
     if a.kind != b.kind: return false
   of dcEqIgnoreDistinct:
-    let distinctSkipSet = maybeSkipRange({tyDistinct, tyGenericInst})
+    let distinctSkipSet = maybeSkipRange({tyDistinct, tyGenericInst, tyAlias})
     a = a.skipTypes(distinctSkipSet)
     b = b.skipTypes(distinctSkipSet)
     if a.kind != b.kind: return false
