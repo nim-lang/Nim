@@ -71,13 +71,13 @@ template firstTry[K](key: K, maxHash: Hash): Hash =
 template castToUnsigned(x: int64): uint64 = cast[uint64](x)
 template castToUnsigned(x: int): uint = cast[uint](x)
 
-{.push overflowChecks: off.}
 proc nextTry[K](h, maxHash: Hash, perturb: var K): Hash {.inline.} =
   const PERTURB_SHIFT = 5
-  perturb = K(castToUnsigned(perturb) shr PERTURB_SHIFT)
+  {.push overflowChecks: off.}
+  perturb = cast[K](castToUnsigned(perturb) shr PERTURB_SHIFT)
   # Overflow is intentional: only the low bits selected by maxHash are used.
-  result = Hash(((5 * h) + 1 + perturb) and maxHash)
-{.pop.}
+  result = cast[Hash](((5 * h) + 1 + perturb) and maxHash)
+  {.pop.}
 
 proc packedSetGet[A](t: PackedSet[A], key: PsInt[A]): Trunk[A] =
   var h = firstTry(key, t.max)
