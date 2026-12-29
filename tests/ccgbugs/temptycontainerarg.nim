@@ -1,4 +1,5 @@
 discard """
+  targets: "c cpp"
   matrix: "--mm:orc; --mm:refc"
   output: '''
 {"fn":"some","args":[]}

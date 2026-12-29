@@ -1146,6 +1146,8 @@ proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDes
               isFlexArray = true)
         else:
           result = rope("TGenericSeq")
+          # later uses of the type have to get the same C name
+          m.typeCache[sig] = result & seqStar(m)
       result.add(seqStar(m))
   of tyUncheckedArray:
     result = getTypeName(m, origTyp, sig)
