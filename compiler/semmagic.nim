@@ -290,7 +290,7 @@ proc semTypeTraits(c: PContext, n: PNode): PNode =
 proc semOrd(c: PContext, n: PNode): PNode =
   result = n
   let parType = n[1].typ
-  if isOrdinalType(parType, allowEnumWithHoles=true):
+  if isOrdinalType(parType.skipTypes({tyStatic}), allowEnumWithHoles=true):
     discard
   else:
     localError(c.config, n.info, errOrdinalTypeExpected % typeToString(parType, preferDesc))
