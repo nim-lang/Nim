@@ -2743,6 +2743,13 @@ proc semTypeNode(c: PContext, n: PNode, prev: PType): PType =
       var t =
         if s.kind == skType:
           s.typ
+        elif s.kind == skParam and s.typ.base.kind == tyNone and
+            s.typ.sym != nil and c.inGenericInst == 0:
+          # an unbound `typedesc` param of the signature being declared, already
+          # checked as an expression, like `T` in `Foo[(T,)]`; see `semTypeIdent`
+          let unbound = exactReplica(s.typ, c.idgen)
+          unbound.incl tfUnresolved
+          unbound
         else:
           internalAssert c.config, s.typ.base.kind != tyNone
           s.typ.base
