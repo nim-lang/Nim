@@ -29,10 +29,7 @@ test(`+`, 12'i8, -13'i16, -1'i16)
 test(`shl`, 0b11, 0b100, 0b110000)
 when hasWorkingInt64:
   test(`shl`, 0b11'i64, 0b100'i64, 0b110000'i64)
-when not defined(js):
-  # mixed type shr needlessly complicates codegen with bigint
-  # and thus is not yet supported in JS for 64 bit ints
-  test(`shl`, 0b11'i32, 0b100'i64, 0b110000'i64)
+test(`shl`, 0b11'i32, 0b100'i64, 0b110000'i64)
 test(`shl`, 0b11'i32, 0b100'i32, 0b110000'i32)
 
 test(`or`, 0xf0f0'i16, 0x0d0d'i16, 0xfdfd'i16)
@@ -55,6 +52,25 @@ test(`shl`, 0xff'i8, 0x4'i8, 0xf0'i8)
 when hasWorkingInt64:
   test(`shl`, 0xffffffff'i64, 0x4'i64, 0xffffffff0'i64)
 test(`shl`, 0xffffffff'i32, 0x4'i32, 0xfffffff0'i32)
+
+block: # bug #27179, 64 bit shift counts
+  template testShifts(T, count: untyped) =
+    test(`shl`, T(1), count, T(8))
+    test(`shr`, T(16), count, T(2))
+    when T is SomeSignedInt:
+      test(`shr`, T(-16), count, T(-2))
+      test(ashr, T(-16), count, T(-2))
+  template testShifts(count: untyped) =
+    testShifts(int8, count)
+    testShifts(int16, count)
+    testShifts(int32, count)
+    testShifts(int, count)
+    testShifts(uint8, count)
+    testShifts(uint16, count)
+    testShifts(uint32, count)
+    testShifts(uint, count)
+  testShifts(3'i64)
+  testShifts(3'u64)
 
 # bug #916
 proc unc(a: float): float =
