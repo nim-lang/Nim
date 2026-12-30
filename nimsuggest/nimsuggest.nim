@@ -778,19 +778,21 @@ proc processCmdLine*(pass: TCmdLinePass, cmd: string; conf: ConfigRef) =
         conf.clientProcessId = parseInt(p.val)
       else: processSwitch(pass, p, conf)
     of cmdArgument:
-      let a = unixToNativePath(p.key)
-      if dirExists(a) and not fileExists(a.addFileExt("nim")):
-        conf.projectName = findProjectNimFile(conf, a)
-        # don't make it worse, report the error the old way:
-        if conf.projectName.len == 0: conf.projectName = a
+      if p.key == "-":
+        handleStdinInput(conf)
       else:
-        if findProject:
-          conf.projectName = findProjectNimFile(conf, a.parentDir())
-          if conf.projectName.len == 0:
-            conf.projectName = a
+        let a = unixToNativePath(p.key)
+        if dirExists(a) and not fileExists(a.addFileExt("nim")):
+          conf.projectName = findProjectNimFile(conf, a)
+          # don't make it worse, report the error the old way:
+          if conf.projectName.len == 0: conf.projectName = a
         else:
-          conf.projectName = a
-      # if processArgument(pass, p, argsCount): break
+          if findProject:
+            conf.projectName = findProjectNimFile(conf, a.parentDir())
+            if conf.projectName.len == 0: conf.projectName = a
+          else:
+            conf.projectName = a
+        # if processArgument(pass, p, argsCount): break
 
 proc handleCmdLine(cache: IdentCache; conf: ConfigRef) =
   let self = NimProg(

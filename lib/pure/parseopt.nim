@@ -28,6 +28,8 @@
 ## 2. Long options: `--foo:bar`, `--foo=bar`, `--foo`
 ## 3. Arguments: everything that does not start with a `-`
 ##
+## A lone `-` is treated as an argument, not as an empty short option.
+##
 ## Passing values to options **requires** a separator (`:`/`=`), short options
 ## (flags) can be bundled together and the last one can take a value.
 ##
@@ -657,7 +659,7 @@ proc next*(p: var OptParser) {.rtl, extern: "npo$1".} =
         p.kind = cmdEnd
         return
 
-  if i < cmd.len and cmd[i] == '-':
+  if i + 1 < cmd.len and cmd[i] == '-':
     inc(i)
     if i < cmd.len and cmd[i] == '-':
       p.kind = cmdLongOption

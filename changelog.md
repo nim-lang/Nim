@@ -174,6 +174,10 @@ parameter and result types, not just their source-level shape. Use
   `std/parseopt.initOptParser()` follow the same script arguments instead of the
   Nim compiler's invocation. Use the new `compilerParamStr` and
   `compilerParamCount` procs to observe the full compiler command line.
+- `std/parseopt` now parses a lone `-` as a `cmdArgument` with key `"-"` instead
+  of a `cmdShortOption` with an empty key. Code that recognized `-` by checking
+  for an empty short-option key must handle `cmdArgument` instead; `-` as an
+  option value is unchanged.
 
 
 ## Standard library additions and changes
@@ -302,6 +306,9 @@ parameter and result types, not just their source-level shape. Use
   getters and the calendar helpers that take a day, month and year), `std/xmltree` (the node kind of
   `tag`, `text`, `add` and similar) and `std/uri` (`getDataUri`) now use `doAssert`, so they raise
   `AssertionDefect` in `-d:danger` builds too, like `count` in `std/strutils`.
+
+- `terminal.eraseScreen` now moves the cursor to home, as documented. Outside
+  Windows the cursor did not move; on Windows only its column was reset.
 
 ## Language changes
 
