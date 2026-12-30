@@ -296,6 +296,9 @@ proc skipHiddenDeref(n: PNode): PNode {.inline.} =
   result = if n.kind == nkHiddenDeref: n[0] else: n
 
 
+proc markWritten(a: PEffects; s: PSym) {.inline.} =
+  if s.id notin a.written: a.written.add s.id
+
 proc initVar(a: PEffects, n: PNode; volatileCheck: bool) =
   let n = skipHiddenDeref(n)
   if n.kind != nkSym: return
@@ -464,6 +467,10 @@ proc useVar(a: PEffects, n: PNode) =
       # If the variable is explicitly marked as .noinit. do not emit any error
       a.init.add s.id
     elif s.id notin a.init:
+      # The use can be a write, as in `s.add x` or `s.field = x`. `init` forgets
+      # about it at the end of a branch, but a later `s = y` must still destroy
+      # the old value (bug #27111).
+      markWritten(a, s)
       if s.kind == skResult and tfRequiresInit in s.typ.flags:
         localError(a.config, n.info, "'result' requires explicit initialization")
       elif s.typ.requiresInit:
