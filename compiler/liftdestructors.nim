@@ -1726,6 +1726,9 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
   ## The later 'injectdestructors' pass depends on it.
   if orig == nil or {tfCheckedForDestructor, tfHasMeta} * orig.flags != {}: return
 
+  # `orig` is used now, so the types it contains cannot get hooks anymore, see
+  # `liftContainedTypes`. This settles the flag:
+  if hasDestructor(orig): orig.inclDerived {tfHasAsgn}
   # IC: review this solution again later
   orig.inclDerived {tfCheckedForDestructor}
   # for user defined generic destructors:

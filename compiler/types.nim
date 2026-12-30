@@ -357,6 +357,8 @@ proc hasHooks(t: PType; marker: var IntSet): bool =
   result = false
   if t == nil: return
   if {tfHasAsgn, tfHasOwned} * t.flags != {}: return true
+  # `createTypeBoundOps` settled the flag, a hook that comes later is an error:
+  if tfCheckedForDestructor in t.flags: return
   if containsOrIncl(marker, t.id): return
   case t.kind
   of tyObject:
@@ -376,7 +378,8 @@ proc hasDestructor*(t: PType): bool =
   ## `tfHasOwned`) when they are created or when a hook is bound to them.
   ## The flag on a type built from them is only what `propagateToOwner` saw when
   ## the type was built: a contained type can bind its hooks later in its module
-  ## (bug #26936), so a missing flag is not an answer and they are searched.
+  ## (bug #26936). So until `createTypeBoundOps` settles the flag a missing one is
+  ## not an answer and the contained types are searched.
   var marker = initIntSet()
   result = hasHooks(t, marker)
 

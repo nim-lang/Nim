@@ -408,8 +408,9 @@ type
                       # wildcard type.
     tfHasAsgn         # type has overloaded assignment operator.
                       # A missing flag means nothing on a type that contains
-                      # other types: a contained type can get its hooks after
-                      # the container was created. Use `types.hasDestructor`.
+                      # other types until `createTypeBoundOps` settled it: a
+                      # contained type can get its hooks after the container
+                      # was created. Use `types.hasDestructor`.
     tfBorrowDot       # distinct type borrows '.'
     tfTriggersCompileTime # uses the NimNode type which make the proc
                           # implicitly '.compiletime'
