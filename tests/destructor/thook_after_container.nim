@@ -3,6 +3,9 @@ discard """
 """
 
 # a hook declared after the types that contain its type applies to them too
+# (#26814)
+
+import std/typetraits
 
 var log: seq[string] = @[]
 
@@ -19,6 +22,8 @@ type
 
 proc `=destroy`(x: Handle) =
   if x.id != 0: {.cast(raises: []).}: log.add "destroy " & $x.id
+
+static: doAssert not supportsCopyMem(Holder)
 
 proc shrinkSeq =
   var s = @[Holder(handle: Handle(id: 1)), Holder(handle: Handle(id: 2))]
@@ -56,6 +61,20 @@ type
 
 proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
 proc `=copy`(a: var Base; b: Base) = a.x = b.x + 100
+
+type Plain = object
+  a: array[2, tuple[x: int, y: float]]
+
+static:
+  doAssert not supportsCopyMem(Copied)
+  doAssert not supportsCopyMem(Outer)
+  doAssert not supportsCopyMem(Pair)
+  doAssert not supportsCopyMem(Arr)
+  doAssert not supportsCopyMem(InSeq)
+  doAssert not supportsCopyMem(Variant)
+  doAssert not supportsCopyMem(InBox)
+  doAssert not supportsCopyMem(Derived)
+  doAssert supportsCopyMem(Plain)
 
 proc copies =
   let nested = Outer(inner: Inner(c: Copied(x: 1)))
@@ -104,6 +123,8 @@ type
 
 proc `=destroy`[T](g: Gen[T]) =
   {.cast(raises: []).}: log.add "destroy " & $g.x
+
+static: doAssert not supportsCopyMem(HasGen)
 
 proc generics =
   let h = HasGen(g: Gen[int](x: 1), s: @[Gen[string](x: "a")])
