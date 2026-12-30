@@ -1690,13 +1690,13 @@ proc liftContainedTypes(c: var TLiftCtx; t: PType)
 
 proc liftContainedType(c: var TLiftCtx; t: PType) =
   if t == nil: return
-  let s = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  let s = t.skipTypes({tyGenericInst, tyAlias, tySink, tyInferred})
   # a hook belongs to the module of its type, and only types that were created
   # in this module can contain such a type:
   if s.itemId.module != c.idgen.module: return
   if s.kind in {tyObject, tyDistinct}:
-    # does the same for the types that `t` contains
-    createTypeBoundOps(c.g, c.c, t, c.info, c.idgen)
+    # does the same for the types that `s` contains
+    createTypeBoundOps(c.g, c.c, s, c.info, c.idgen)
   else:
     liftContainedTypes(c, s)
 
