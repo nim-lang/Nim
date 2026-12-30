@@ -807,6 +807,19 @@ proc replaceRoot(n, root, by: PNode): PNode =
   result[0] = replaceRoot(n[0], root, by)
   for i in 1..<n.len: result[i] = n[i]
 
+proc hoistLocationStmts(stmtList, arg: PNode): PNode =
+  ## moves the statements of a `(stmts; loc)` at the root of the location `arg`
+  ## to `stmtList` and returns the location without them
+  result = arg
+  while true:
+    var root = result
+    while root.kind in {nkHiddenAddr, nkAddr, nkHiddenDeref, nkDerefExpr,
+                        nkDotExpr, nkCheckedFieldExpr, nkBracketExpr}:
+      root = root[0]
+    if root.kind != nkStmtListExpr or root.len == 0: break
+    for i in 0..<root.len-1: stmtList.add root[i]
+    result = replaceRoot(result, root, root[^1])
+
 proc findWrongOwners(c: PTransf, n: PNode) =
   if n.kind == nkVarSection:
     let x = n[0][0]
@@ -961,7 +974,9 @@ proc transformFor(c: PTransf, n: PNode): PNode =
         newC.mapping[formal.itemId] = temp
     of paVarAsgn:
       assert(skipTypes(formal.typ, abstractInst).kind in {tyVar, tyLent})
-      newC.mapping[formal.itemId] = arg
+      # `arg` replaces every use of the parameter; the statements that compute
+      # the location must run (and declare their locals) only once, bug #27092:
+      newC.mapping[formal.itemId] = hoistLocationStmts(stmtList, arg)
       # XXX BUG still not correct if the arg has a side effect!
     of paViaIndirection:
       let t = formal.typ
