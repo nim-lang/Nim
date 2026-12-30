@@ -527,7 +527,7 @@ proc considerAsgnOrSink(c: var TLiftCtx; t: PType; body, x, y: PNode;
       result = true
     else:
       result = false
-  elif hasAsgn(t):
+  elif hasDestructor(t):
     var op: PSym
     if sameType(t, c.asgnForType):
       # generate recursive call:
@@ -701,7 +701,7 @@ proc considerSeqElemOp(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
   ## has no operations of its own, so expanding the elements in place would
   ## never end: call the operation of the object instead, like
   ## `considerAsgnOrSink` does.
-  result = c.inSeqElem and c.kind in {attachedDestructor, attachedDup} and hasAsgn(t)
+  result = c.inSeqElem and c.kind in {attachedDestructor, attachedDup} and hasDestructor(t)
   if result:
     var op = getAttachedOp(c.g, t, c.kind)
     if op == nil:
@@ -1351,7 +1351,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       fillBody(c, base, body, x, y)
       c.ownedEdge = oldOwnedEdge
   of tyArray:
-    if hasAsgn(t) or useNoGc(c, t):
+    if hasDestructor(t) or useNoGc(c, t):
       forallElements(c, t, body, x, y)
     else:
       defaultOp(c, t, body, x, y)
@@ -1362,7 +1362,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       # note that tfHasAsgn is propagated so we need the check on
       # 'selectedGC' here to determine if we have the new runtime.
       discard considerUserDefinedOp(c, t, body, x, y)
-    elif hasAsgn(t):
+    elif hasDestructor(t):
       # seqs with elements using custom hooks in refc
       if c.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup}:
         body.add newSeqCall(c, x, y)
@@ -1378,7 +1378,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   of tyString:
     if useNoGc(c, t):
       useSeqOrStrOp(c, t, body, x, y)
-    elif hasAsgn(t):
+    elif tfHasAsgn in t.flags:
       discard considerUserDefinedOp(c, t, body, x, y)
     else:
       defaultOp(c, t, body, x, y)
@@ -1410,7 +1410,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
   of tyTuple:
     fillBodyTup(c, t, body, x, y)
   of tyVarargs, tyOpenArray:
-    if c.kind == attachedDestructor and (hasAsgn(t) or useNoGc(c, t)):
+    if c.kind == attachedDestructor and (tfHasAsgn in t.flags or useNoGc(c, t)):
       forallElements(c, t, body, x, y)
     else:
       discard "cannot copy openArray"
@@ -1724,8 +1724,6 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
   ## The later 'injectdestructors' pass depends on it.
   if orig == nil or {tfCheckedForDestructor, tfHasMeta} * orig.flags != {}: return
 
-  # the last chance to notice the hooks that were declared after `orig`:
-  discard hasAsgn(orig)
   # IC: review this solution again later
   orig.inclDerived {tfCheckedForDestructor}
   # for user defined generic destructors:

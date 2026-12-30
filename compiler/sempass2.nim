@@ -151,7 +151,7 @@ proc createTypeBoundOps(tracked: PEffects, typ: PType; info: TLineInfo; explicit
       break
   if tracked.config.selectedGC == gcRefc or
       optSeqDestructors in tracked.config.globalOptions or
-      tfHasAsgn in typ.flags:
+      hasDestructor(typ):
     tracked.owner.incl sfInjectDestructors
 
 proc isLocalSym(a: PEffects, s: PSym): bool =
@@ -1508,7 +1508,7 @@ proc track(tracked: PEffects, n: PNode) =
     discard "typeof() never evaluates its operand; not a definite-assignment use"
   of nkSym:
     useVar(tracked, n)
-    if n.sym.typ != nil and hasAsgn(n.sym.typ):
+    if n.sym.typ != nil and hasDestructor(n.sym.typ):
       tracked.owner.incl sfInjectDestructors
       # bug #15038: ensure consistency
       if n.typ == nil or (not hasDestructor(n.typ) and sameType(n.typ, n.sym.typ)): n.typ = n.sym.typ
