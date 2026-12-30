@@ -269,15 +269,39 @@ it imports:
     sleep(10)
   ```
 
-Please note that reloading won't be possible when any of the type definitions
-in the program has been changed. When the type of a global or a thread-local
-variable changed, `performCodeReload` refuses the reload before any module is
-re-initialized and raises `CodeReloadRefusedError` naming the variable, since the
-memory kept for it was laid out for the old type; the program goes on with the
-old code. When closure iterators are used (directly or
-through async code), the reloaded definitions will affect only newly created
-instances. Existing iterator instances will execute their original code to
-completion.
+What a reload does not do
+-------------------------
+
+A reload replaces the code of the modules that changed. It does not convert
+the state that the program has built up, and it finds each variable and proc
+of the new code by the name it has in the generated C code.
+
+- **Types do not change.** When the type of a global or a thread-local variable
+  changed, `performCodeReload` refuses the reload before any module is
+  re-initialized and raises `CodeReloadRefusedError` naming the variable, since
+  the memory kept for it was laid out for the old type; the program goes on
+  with the old code.
+- **A new name is a new variable.** A global that is renamed in the source is a
+  new variable of the new code: it starts with its initial value, and the value
+  of the old one is not carried over. The same holds for a variable with the
+  `{.global.}` pragma inside a proc. Such variables that have the same name in
+  one module are told apart by a number, given in the order in which they
+  appear, so adding one in front of others with the same name gives these new
+  names as well: they start over with their initial values. Add new ones after
+  the others, or give them a name of their own.
+- **Initializers and top-level code do not run again.** A changed initializer of
+  an existing global has no effect, and neither has other top-level code of a
+  module; only new globals are initialized. Use `afterCodeReload` to set state
+  again (see `Reloading API`_).
+- **The main module keeps its code.** It is the running executable and was
+  compiled against the procs of the other modules as they were when the
+  program started. Do not change the parameters of a proc that the main
+  module calls; keep such a proc stable and let it call the code that changes.
+- **Code that is running finishes in its old version.** Procs of reloadable
+  modules must not be on the call stack while `performCodeReload` runs. When
+  closure iterators are used (directly or through async code), the reloaded
+  definitions affect only newly created instances; existing iterator instances
+  execute their original code to completion.
 
 Supported configurations
 ------------------------
