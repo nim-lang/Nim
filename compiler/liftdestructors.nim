@@ -13,7 +13,7 @@
 import modulegraphs, lineinfos, idents, ast, renderer, semdata,
   sighashes, lowerings, options, types, msgs, magicsys, ccgutils
 
-import std/[intsets, tables]
+import std/tables
 from trees import isCaseObj
 
 when defined(nimPreviewSlimSystem):
@@ -1686,35 +1686,37 @@ proc inst(g: ModuleGraph; c: PContext; t: PType; kind: TTypeAttachedOp; idgen: I
 proc isTrivial*(s: PSym): bool {.inline.} =
   s == nil or (s.ast != nil and s.ast[bodyPos].len == 0)
 
-proc liftContainedTypes(g: ModuleGraph; c: PContext; t: PType; info: TLineInfo;
-                        idgen: IdGenerator; marker: var IntSet)
+proc liftContainedTypes(c: var TLiftCtx; t: PType)
 
-proc liftFieldTypes(g: ModuleGraph; c: PContext; n: PNode; info: TLineInfo;
-                    idgen: IdGenerator; marker: var IntSet) =
-  if n == nil: return
-  if n.kind == nkSym:
-    if n.sym.kind == skField:
-      liftContainedTypes(g, c, n.sym.typ, info, idgen, marker)
-  else:
-    for i in 0..<n.safeLen:
-      liftFieldTypes(g, c, n[i], info, idgen, marker)
-
-proc liftContainedTypes(g: ModuleGraph; c: PContext; t: PType; info: TLineInfo;
-                        idgen: IdGenerator; marker: var IntSet) =
-  ## The operations of a type rely on the types it contains not having hooks
-  ## that were not declared yet. So these types count as used too, a hook that
-  ## comes later must be rejected.
+proc liftContainedType(c: var TLiftCtx; t: PType) =
   if t == nil: return
   let s = t.skipTypes({tyGenericInst, tyAlias, tySink})
   # a hook belongs to the module of its type, and only types that were created
   # in this module can contain such a type:
-  if s.itemId.module != idgen.module or containsOrIncl(marker, s.id): return
-  case s.kind
-  of tyObject, tyDistinct:
+  if s.itemId.module != c.idgen.module: return
+  if s.kind in {tyObject, tyDistinct}:
     # does the same for the types that `t` contains
-    createTypeBoundOps(g, c, t, info, idgen)
-  of tyTuple, tyArray, tySequence:
-    for a in s.kids: liftContainedTypes(g, c, a, info, idgen, marker)
+    createTypeBoundOps(c.g, c.c, t, c.info, c.idgen)
+  else:
+    liftContainedTypes(c, s)
+
+proc liftFieldTypes(c: var TLiftCtx; n: PNode) =
+  if n == nil: return
+  if n.kind == nkSym:
+    if n.sym.kind == skField: liftContainedType(c, n.sym.typ)
+  else:
+    for i in 0..<n.safeLen: liftFieldTypes(c, n[i])
+
+proc liftContainedTypes(c: var TLiftCtx; t: PType) =
+  ## The operations of a type rely on the types it contains not having hooks
+  ## that were not declared yet. So these count as used too, a hook that comes
+  ## later must be rejected.
+  case t.kind
+  of tyObject:
+    if t.baseClass != nil: liftContainedType(c, t.baseClass.skipTypes(skipPtrs))
+    liftFieldTypes(c, t.n)
+  of tyDistinct, tyTuple, tyArray, tySequence:
+    for a in t.kids: liftContainedType(c, a)
   else: discard
 
 proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInfo;
@@ -1783,14 +1785,8 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
 
   if c != nil and skipped.itemId.module == idgen.module:
     # Done last: a contained type can refer back to `orig` via a seq or ref.
-    var marker = initIntSet()
-    case skipped.kind
-    of tyObject:
-      liftContainedTypes(g, c, skipped.baseClass, info, idgen, marker)
-      liftFieldTypes(g, c, skipped.n, info, idgen, marker)
-    of tyDistinct, tyTuple, tyArray, tySequence:
-      for a in skipped.kids: liftContainedTypes(g, c, a, info, idgen, marker)
-    else: discard
+    var a = TLiftCtx(info: info, g: g, c: c, idgen: idgen)
+    liftContainedTypes(a, skipped)
 
 proc liftNimNodeHooks*(g: ModuleGraph; c: PContext; info: TLineInfo; idgen: IdGenerator) =
   ## The hooks of NimNode count the VM's handles. Every routine that uses

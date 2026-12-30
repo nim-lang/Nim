@@ -230,34 +230,33 @@ proc iterOverType(t: PType, iter: TTypeIter, closure: RootRef): bool =
   result = iterOverTypeAux(marker, t, iter, closure)
 
 proc searchTypeForAux(t: PType, predicate: TTypePredicate,
-                      marker: var IntSet; intoSeqs = false): bool
+                      marker: var IntSet): bool
 
 proc searchTypeNodeForAux(n: PNode, p: TTypePredicate,
-                          marker: var IntSet; intoSeqs = false): bool =
+                          marker: var IntSet): bool =
   result = false
   case n.kind
   of nkRecList:
     for i in 0..<n.len:
-      result = searchTypeNodeForAux(n[i], p, marker, intoSeqs)
+      result = searchTypeNodeForAux(n[i], p, marker)
       if result: return
   of nkRecCase:
     assert(n[0].kind == nkSym)
-    result = searchTypeNodeForAux(n[0], p, marker, intoSeqs)
+    result = searchTypeNodeForAux(n[0], p, marker)
     if result: return
     for i in 1..<n.len:
       case n[i].kind
       of nkOfBranch, nkElse:
-        result = searchTypeNodeForAux(lastSon(n[i]), p, marker, intoSeqs)
+        result = searchTypeNodeForAux(lastSon(n[i]), p, marker)
         if result: return
       else: discard
   of nkSym:
-    result = searchTypeForAux(n.sym.typ, p, marker, intoSeqs)
+    result = searchTypeForAux(n.sym.typ, p, marker)
   else: discard
 
 proc searchTypeForAux(t: PType, predicate: TTypePredicate,
-                      marker: var IntSet; intoSeqs = false): bool =
-  # iterates over VALUE types! With `intoSeqs`, also over the elements a seq
-  # owns.
+                      marker: var IntSet): bool =
+  # iterates over VALUE types!
   result = false
   if t == nil: return
   if containsOrIncl(marker, t.id): return
@@ -266,22 +265,20 @@ proc searchTypeForAux(t: PType, predicate: TTypePredicate,
   case t.kind
   of tyObject:
     if t.baseClass != nil:
-      result = searchTypeForAux(t.baseClass.skipTypes(skipPtrs), predicate, marker, intoSeqs)
-    if not result: result = searchTypeNodeForAux(t.n, predicate, marker, intoSeqs)
+      result = searchTypeForAux(t.baseClass.skipTypes(skipPtrs), predicate, marker)
+    if not result: result = searchTypeNodeForAux(t.n, predicate, marker)
   of tyGenericInst, tyDistinct, tyAlias, tySink, tyInferred:
-    result = searchTypeForAux(skipModifier(t), predicate, marker, intoSeqs)
+    result = searchTypeForAux(skipModifier(t), predicate, marker)
   of tyArray, tySet, tyTuple:
     for a in t.kids:
-      result = searchTypeForAux(a, predicate, marker, intoSeqs)
+      result = searchTypeForAux(a, predicate, marker)
       if result: return
-  of tySequence:
-    if intoSeqs: result = searchTypeForAux(t.elementType, predicate, marker, intoSeqs)
   else:
     discard
 
-proc searchTypeFor*(t: PType, predicate: TTypePredicate; intoSeqs = false): bool =
+proc searchTypeFor*(t: PType, predicate: TTypePredicate): bool =
   var marker = initIntSet()
-  result = searchTypeForAux(t, predicate, marker, intoSeqs)
+  result = searchTypeForAux(t, predicate, marker)
 
 proc isObjectPredicate(t: PType): bool =
   result = t.kind == tyObject
@@ -343,19 +340,45 @@ proc containsGarbageCollectedRef*(typ: PType): bool =
   # things that are garbage-collected)
   result = searchTypeFor(typ, isGCRef)
 
-proc hasHookFlags(t: PType): bool =
-  result = {tfHasAsgn, tfHasOwned} * t.flags != {}
+proc hasHooks(t: PType; marker: var IntSet): bool
+
+proc fieldsHaveHooks(n: PNode; marker: var IntSet): bool =
+  result = false
+  if n == nil: return
+  if n.kind == nkSym:
+    result = n.sym.kind == skField and hasHooks(n.sym.typ, marker)
+  else:
+    for i in 0..<n.safeLen:
+      if fieldsHaveHooks(n[i], marker): return true
+
+proc hasHooks(t: PType; marker: var IntSet): bool =
+  # Unlike `searchTypeFor` this looks at the elements of a seq: they do not live
+  # inside of the seq, but it owns them.
+  result = false
+  if t == nil: return
+  if {tfHasAsgn, tfHasOwned} * t.flags != {}: return true
+  if containsOrIncl(marker, t.id): return
+  case t.kind
+  of tyObject:
+    result = (t.baseClass != nil and hasHooks(t.baseClass.skipTypes(skipPtrs), marker)) or
+      fieldsHaveHooks(t.n, marker)
+  of tyGenericInst, tyDistinct, tyAlias, tySink, tyInferred:
+    result = hasHooks(skipModifier(t), marker)
+  of tyArray, tySet, tyTuple, tySequence:
+    for a in t.kids:
+      if hasHooks(a, marker): return true
+  else:
+    discard
 
 proc hasDestructor*(t: PType): bool =
-  ## Whether values of `t` need destruction: `t` or a part it holds by value is
-  ## managed memory or has type-bound hooks. Those types get `tfHasAsgn` (or
+  ## Whether values of `t` need destruction: `t` or a type it contains is managed
+  ## memory or has type-bound hooks. Those types get `tfHasAsgn` (or
   ## `tfHasOwned`) when they are created or when a hook is bound to them.
-  ## The bit on a type built from them is only what `propagateToOwner` saw when
-  ## the type was built: a part can bind its hooks later in its module (bug
-  ## #26936), so a missing bit is not an answer and the parts are searched.
-  ## A seq counts its elements as parts: under --mm:refc it has no bit of its
-  ## own, only the one it took from its element type when it was built.
-  result = searchTypeFor(t, hasHookFlags, intoSeqs = true)
+  ## The flag on a type built from them is only what `propagateToOwner` saw when
+  ## the type was built: a contained type can bind its hooks later in its module
+  ## (bug #26936), so a missing flag is not an answer and they are searched.
+  var marker = initIntSet()
+  result = hasHooks(t, marker)
 
 proc isNimNodeType*(t: PType): bool {.inline.} =
   ## `NimNode` is a `ref` type in system.nim but the VM stores it as a handle.
