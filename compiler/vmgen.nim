@@ -2750,10 +2750,11 @@ proc genBindSym(c: PCtx; n: PNode; dest: var TDest) =
     else:
       localError(c.config, n.info, "invalid bindSym usage")
   else:
-    # experimental bindSym: (ident, rule, ..., info node, callback index)
+    # experimental bindSym: (ident, rule, ..., info node, (module, site))
     if dest < 0: dest = c.getIntTemp()
     var shape = CallShape(resultType: n.typ,
-                          callbackIdx: int(n[^1].intVal))
+                          bindSymModule: n[^1][0].sym,
+                          bindSymSite: int(n[^1][1].intVal))
     var slots = 0
     var args: seq[(PNode, PType, int)] = @[]
     for i in 1..<n.len-2:

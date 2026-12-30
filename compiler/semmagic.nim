@@ -362,25 +362,133 @@ proc semDynamicBindSym(c: PContext, n: PNode): PNode =
   # cannot use this
   # vm.config.features.incl dynamicBindSym
 
-  proc bindSymWrapper(a: VmArgs) =
-    # capture PContext and currentScope
-    # param description:
-    #   0. ident, a string literal / computed string / or ident node
-    #   1. bindSym rule
-    #   2. info node
-    a.setResult opBindSym(c, scope, a.getNode(0), a.getInt(1).int, a.getNode(2))
-
-  let
-    # although we use VM callback here, it is not
-    # executed like 'normal' VM callback
-    idx = vm.registerCallback("bindSymImpl", bindSymWrapper)
-    # dummy node to carry idx information to VM
-    idxNode = newIntTypeNode(idx, c.graph.getSysType(TLineInfo(), tyInt))
+  # The lookup runs in the scope of the call. A routine's AST can also run in
+  # a process that did not sem check its module (IC): the call is identified by
+  # its module and its number in the module (the node can be copied), and such
+  # a process rebuilds the scopes of the module's calls from their
+  # `bindSymScopeRecord` (`bindSymScopeFromRecord`).
+  let site = c.bindSymScopes.len
+  c.bindSymScopes.add scope
+  vm.bindSymModules[c.module.position] =
+    proc (site: int; name: PNode; rule: int; info: PNode): PNode =
+      opBindSym(c, c.bindSymScopes[site], name, rule, info)
 
   result = copyNode(n)
   for x in n: result.add x
   result.add n # info node
-  result.add idxNode
+  result.add newTree(nkPar, newSymNode(c.module, n.info),
+                     newIntTypeNode(site, c.graph.getSysType(n.info, tyInt)))
+
+proc bindSymScopeRecord*(c: PContext): tuple[imports: seq[PSym]; scopes: PNode] =
+  ## The scopes of the dynamic `bindSym` calls of the module of `c`, for a
+  ## process that did not sem check the module (`bindSymScopeFromRecord`):
+  ## the modules it imports, and the scopes, nil if it has no such calls.
+  ## They are taken when the module is complete, as another module that runs
+  ## the calls in this process sees them:
+  ## 0. the symbols of the top-level scope
+  ## 1. the pure enum fields that need no qualification (`c.pureEnumFields`)
+  ## 2. for each import, of the module `imports[i]`: `{.all.}`, the
+  ##    `ImportMode`, the symbols of an `importSet`, the names of an
+  ##    `importSet` or an `importExcept`
+  ## 3. for each call, by its number: its local scopes, the innermost first
+  result = (@[], nil)
+  if c.bindSymScopes.len == 0: return
+  proc byName(s: PSym): bool =
+    # modules are never the result of a lookup by name
+    s.kind notin {skModule, skPackage}
+  proc symsOf(tab: TStrTable): PNode =
+    result = newNode(nkBracket)
+    for s in items(tab):
+      if byName(s): result.add newSymNode(s, unknownLineInfo)
+  var rec = newTree(nkStmtList, symsOf(c.topLevelScope.symbols), symsOf(c.pureEnumFields))
+  var imports = newNode(nkBracket)
+  for im in c.imports:
+    var syms = newNode(nkBracket)
+    var names = newNode(nkBracket)
+    if im.mode != importAll:
+      # the sets hold ids; of the names, only the module's own can change a lookup
+      var seen = initIntSet()
+      for s in modulegraphs.allSyms(c.graph, im.m):
+        var inNames = false
+        case im.mode
+        of importAll: discard
+        of importSet:
+          if s.id in im.imported and byName(s): syms.add newSymNode(s, unknownLineInfo)
+          inNames = s.name.id in im.importedNames
+        of importExcept:
+          inNames = s.name.id in im.exceptSet
+        if inNames and not seen.containsOrIncl(s.name.id):
+          names.add newStrNode(nkStrLit, s.name.s)
+    # the module, not the alias that the import made for it
+    let m = c.graph.getModule(FileIndex im.m.position)
+    result.imports.add(if m != nil: m else: im.m)
+    imports.add newTree(nkBracket,
+      newIntNode(nkIntLit, ord(optImportHidden in im.m.options)),
+      newIntNode(nkIntLit, ord(im.mode)), syms, names)
+  rec.add imports
+  var sites = newNode(nkBracket)
+  for scope in c.bindSymScopes:
+    var scopes = newNode(nkBracket)
+    for local in localScopesFrom(c, scope):
+      scopes.add symsOf(local.symbols)
+    sites.add scopes
+  rec.add sites
+  result.scopes = rec
+
+proc bindSymScopeFromRecord*(graph: ModuleGraph; module: PSym;
+                             record: tuple[imports: seq[PSym]; scopes: PNode]): BindSymLookup =
+  ## The dynamic `bindSym` calls of a `module` that this process did not sem
+  ## check: their scopes rebuilt from the module's `bindSymScopeRecord`.
+  let rec = record.scopes
+  if rec.len != 4 or rec[2].len != record.imports.len:
+    return proc (site: int; name: PNode; rule: int; info: PNode): PNode =
+      localError(graph.config, info.info,
+                 "dynamic 'bindSym': the scopes of module " & module.name.s & " are invalid")
+      result = nil
+  let c = newContext(graph, module)
+  # the symbols that lookup creates (a symchoice's type, an `{.all.}` module)
+  # belong to the module that runs the macro
+  c.idgen = PCtx(graph.vm).idgen
+  c.moduleScope = openScope(c)
+  c.moduleScope.addSym(module)
+  c.topLevelScope = openScope(c)
+  for s in rec[0]: strTableAdd(c.topLevelScope.symbols, s.sym)
+  for s in rec[1]: strTableAdd(c.pureEnumFields, s.sym)
+  for i, it in rec[2]:
+    # the imports as `addImport` left them; not `importAllSymbols` & co,
+    # which record converters
+    let m = if it[0].intVal != 0:
+              importModuleAs(c, newIdentNode(record.imports[i].name, module.info),
+                             record.imports[i], importHidden = true, trackUnusedImport = false)
+            else: record.imports[i]
+    case ImportMode(it[1].intVal)
+    of importAll:
+      c.imports.add ImportedModule(m: m, mode: importAll)
+    of importSet:
+      var im = ImportedModule(m: m, mode: importSet, imported: initIntSet(),
+                              importedNames: initIntSet())
+      for s in it[2]: im.imported.incl s.sym.id
+      for x in it[3]: im.importedNames.incl getIdent(graph.cache, x.strVal).id
+      c.imports.add im
+    of importExcept:
+      var im = ImportedModule(m: m, mode: importExcept, exceptSet: initIntSet())
+      for x in it[3]: im.exceptSet.incl getIdent(graph.cache, x.strVal).id
+      c.imports.add im
+  var sites: seq[PScope] = @[]
+  for scopes in rec[3]:
+    var scope = c.topLevelScope
+    for i in countdown(scopes.len-1, 0):
+      scope = PScope(parent: scope, symbols: initStrTable(),
+                     depthLevel: scope.depthLevel + 1)
+      for s in scopes[i]: strTableAdd(scope.symbols, s.sym)
+    sites.add scope
+  result = proc (site: int; name: PNode; rule: int; info: PNode): PNode =
+    c.idgen = PCtx(graph.vm).idgen
+    if site >= sites.len:
+      localError(graph.config, info.info,
+                 "dynamic 'bindSym': no scope for call " & $site & " of module " & module.name.s)
+      return nil
+    opBindSym(c, sites[site], name, rule, info)
 
 proc semShallowCopy(c: PContext, n: PNode, flags: TExprFlags): PNode
 

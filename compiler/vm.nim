@@ -706,6 +706,17 @@ proc recSetFlagIsRef(arg: PNode) =
 
 include vmhooks
 
+proc bindSymLookup(c: PCtx; module: PSym; info: TLineInfo): BindSymLookup =
+  ## the lookup of the dynamic `bindSym` calls of `module`
+  result = c.bindSymModules.getOrDefault(module.position)
+  if result == nil:
+    # not sem checked by this process: the module was loaded from NIF
+    if c.graph.loadedBindSymCallback != nil:
+      result = c.graph.loadedBindSymCallback(c.graph, module)
+    if result == nil:
+      globalError(c.config, info, "dynamic 'bindSym': no scope for module " & module.name.s)
+    c.bindSymModules[module.position] = result
+
 proc newFrame(c: PCtx; prc: PSym; slots: int; comesFrom: int; next: PStackFrame): PStackFrame =
   let mark = c.mem.stackMark
   let fp = c.mem.pushFrame(slots * SlotSize)
@@ -1800,11 +1811,13 @@ proc rawExecute(c: PCtx, start: int, tos: PStackFrame): Address =
       setNode(ra, n)
     of opcNDynBindSym:
       var shape = c.callShapes[int(wImm())]
-      c.callbacks[shape.callbackIdx](
-        VmArgs(ctxp: cast[pointer](c), args: slotAddr(instr.regB),
-               res: slotAddr(ra), shape: addr shape,
-               currentException: c.currentExceptionA,
-               currentLineInfo: c.debug[pc], tos: tos))
+      let a = VmArgs(ctxp: cast[pointer](c), args: slotAddr(instr.regB),
+                     res: slotAddr(ra), shape: addr shape,
+                     currentException: c.currentExceptionA,
+                     currentLineInfo: c.debug[pc], tos: tos)
+      # the arguments: the name, the `BindSymRule` and the call (for its line info)
+      a.setResult bindSymLookup(c, shape.bindSymModule, c.debug[pc])(
+        shape.bindSymSite, a.getNode(0), int(a.getInt(1)), a.getNode(2))
       let n = node(ra)
       if n != nil: n.flags.incl nfIsRef
     of opcNChild:
