@@ -16,6 +16,17 @@ proc foo = # bug #23359
 
 foo()
 
+block: # A sink parameter may still accept a reference to a derived object.
+  type
+    BaseRef = ref object of RootObj
+      value: int
+    DerivedRef = ref object of BaseRef
+
+  proc receive(value: sink BaseRef): int =
+    value.value
+
+  doAssert receive(DerivedRef(value: 42)) == 42
+
 block: # bug #23902
   proc foo(a: sink string): auto = (a, a)
 

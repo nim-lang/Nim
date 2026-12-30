@@ -2741,7 +2741,8 @@ If `A` is a subtype of `B` and `A` and `B` are `object` types then:
 - `ptr A` is a subtype of `ptr B`.
 
 **Note**: One of the above pointer-indirections is required for assignment from
-a subtype to its parent type to prevent "object slicing".
+a subtype to its parent type to prevent "object slicing". This also applies
+when passing an object by value to a `sink` parameter of the parent type.
 
 
 Convertible relation

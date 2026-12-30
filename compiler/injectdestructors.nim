@@ -1365,6 +1365,11 @@ proc p(n: PNode; c: var Con; s: var Scope; mode: ProcessMode; tmpFlags = {sfSing
         for i in 1..<n.len:
           if i >= args or (i < L and isCompileTimeOnly(parameters[i])):
             result[i] = n[i]
+          elif i < L and isSinkTypeForParam(parameters[i]) and
+              n[i].kind == nkObjDownConv and n[i].typ.skipTypes(abstractInst).kind == tyObject:
+            # The callee cannot destroy the derived part of a sliced value.
+            localError(c.graph.config, n[i].info, "cannot move a derived object into a base object by value")
+            result[i] = n[i]
           elif i < L and isSinkTypeForParam(parameters[i]) and isRefcPayload(c, parameters[i]) and
               getMagic(n) != mAppendSeqElem: # `add` copies the element itself
             if isConsumedRefcParam(n[i], c, s):
