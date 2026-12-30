@@ -641,7 +641,25 @@ when not defined(js): # C
 
   # TODO: add C89 version on windows
   when not windowsCC89:
-    func fma*(x, y, z: float32): float32 {.importc: "fmaf", header: "<math.h>".}
+    when defined(windows) and (defined(gcc) or defined(clang)) and (defined(amd64) or defined(i386)):
+      func fma*(x, y, z: float32): float32 =
+        # MinGW-w64's x86 fmaf can lose the addend at a rounding boundary.
+        # The product is exact in float64. Recover the addition error
+        # with FastTwoSum and round to odd before narrowing to float32.
+        let
+          p = float64(x) * float64(y)
+          q = float64(z)
+          s = p + q
+          bits = cast[uint64](s)
+        if (bits and 1) == 0 and abs(s) < Inf:
+          let err = if abs(p) >= abs(q): (p - s) + q else: (q - s) + p
+          if err != 0:
+            let odd = if (err > 0) == (s > 0): bits + 1 else: bits - 1
+            return float32(cast[float64](odd))
+        result = float32(s)
+    else:
+      func fma*(x, y, z: float32): float32 {.importc: "fmaf", header: "<math.h>".}
+
     func fma*(x, y, z: float64): float64 {.importc: "fma", header: "<math.h>".} =
       ## Computes `x * y + z` with a single rounding at the end.
       ## Not available for the JS backend.

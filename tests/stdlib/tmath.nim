@@ -32,6 +32,9 @@ template main() =
         let x = 1.0'f32 + 1.0'f32 / 4096
         let tiny = 1.0'f32 / 18014398509481984.0'f32 # 2^-54
         doAssert fma(x, x, tiny) == 1.0'f32 + 4097.0'f32 / 8388608
+        # This midpoint rounds up unless the addend breaks the tie.
+        let y = 1.0'f32 + 3.0'f32 / 4096
+        doAssert fma(x, y, -tiny) == 1.0'f32 + 8193.0'f32 / 8388608
 
       # check gamma function
       doAssert gamma(5.0) == 24.0 # 4!
