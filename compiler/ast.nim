@@ -12,7 +12,7 @@
 import
   lineinfos, options, idents, int128, wordrecg
 
-import std/[tables, hashes]
+import std/[tables, hashes, intsets]
 from std/strutils import toLowerAscii
 
 when defined(nimPreviewSlimSystem):
@@ -1787,7 +1787,51 @@ when false:
       if n[i].containsNil: return true
 
 
-template hasDestructor*(t: PType): bool = {tfHasAsgn, tfHasOwned} * t.flags != {}
+proc hasAsgnAux(t: PType; marker: var IntSet): bool
+
+proc fieldsHaveAsgn(n: PNode; marker: var IntSet): bool =
+  result = false
+  if n == nil: return
+  if n.kind == nkSym:
+    result = n.sym.kind == skField and hasAsgnAux(n.sym.typ, marker)
+  else:
+    for i in 0..<n.safeLen:
+      if fieldsHaveAsgn(n[i], marker): return true
+
+proc hasAsgnAux(t: PType; marker: var IntSet): bool =
+  if t == nil: return false
+  if tfHasAsgn in t.flags: return true
+  let s = t.skipTypes({tyGenericInst, tyAlias, tySink})
+  result = tfHasAsgn in s.flags
+  # the same containers `propagateToOwner` knows about:
+  if not result and tfCheckedForDestructor notin s.flags and
+      s.kind in {tyTuple, tyObject, tyArray, tySequence, tySet, tyDistinct} and
+      not containsOrIncl(marker, s.id):
+    for a in s.kids:
+      if hasAsgnAux(a, marker):
+        result = true
+        break
+    if not result and s.kind == tyObject:
+      result = fieldsHaveAsgn(s.n, marker)
+  if result:
+    s.inclDerived {tfHasAsgn}
+    t.inclDerived {tfHasAsgn}
+
+proc hasAsgn*(t: PType): bool =
+  ## Does `t` have a custom hook or contain a type that has one?
+  ##
+  ## `propagateToOwner` copies `tfHasAsgn` to a container when the container is
+  ## created, but a hook can be declared after the types that contain its type.
+  ## So a set flag can be trusted, but a missing one says nothing until
+  ## `createTypeBoundOps` settled the operations of `t`. Before that ask here,
+  ## not `t.flags`.
+  if tfHasAsgn in t.flags: return true
+  if tfCheckedForDestructor in t.flags: return false
+  var marker = initIntSet()
+  result = hasAsgnAux(t, marker)
+
+proc hasDestructor*(t: PType): bool {.inline.} =
+  tfHasOwned in t.flags or hasAsgn(t)
 
 template incompleteType*(t: PType): bool =
   t.sym != nil and {sfForward, sfNoForward} * t.sym.flags == {sfForward}

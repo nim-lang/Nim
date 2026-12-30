@@ -1508,7 +1508,7 @@ proc track(tracked: PEffects, n: PNode) =
     discard "typeof() never evaluates its operand; not a definite-assignment use"
   of nkSym:
     useVar(tracked, n)
-    if n.sym.typ != nil and tfHasAsgn in n.sym.typ.flags:
+    if n.sym.typ != nil and hasAsgn(n.sym.typ):
       tracked.owner.incl sfInjectDestructors
       # bug #15038: ensure consistency
       if n.typ == nil or (not hasDestructor(n.typ) and sameType(n.typ, n.sym.typ)): n.typ = n.sym.typ
