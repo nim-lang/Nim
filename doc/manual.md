@@ -6569,27 +6569,24 @@ In the example, `name` is instantiated with `myint`, so \`T name\` becomes
 Lookup rules for template parameters
 ------------------------------------
 
-A parameter `p` in a template is even substituted in the expression `x.p`.
-Thus, template arguments can be used as field names and a global symbol can be
-shadowed by the same argument name even when fully qualified:
+A template parameter `p` can be substituted in the expression `x.p` when
+`x` is an object. Thus, template arguments can be used as field names:
 
-  ```nim
-  # module 'm'
+  ```nim  test = "nim c -r $1"
+  type Pair = object
+    left, right: int
 
-  type
-    Lev = enum
-      levA, levB
+  let pair = Pair(left: 1, right: 2)
+  template getField(field: untyped): untyped =
+    pair.field
 
-  var abclev = levB
-
-  template tstLev(abclev: Lev) =
-    echo abclev, " ", m.abclev
-
-  tstLev(levA)
-  # produces: 'levA levA'
+  doAssert getField(left) == 1
+  doAssert getField(right) == 2
   ```
 
-But the global symbol can properly be captured by a `bind` statement:
+When `x` names a module, however, `x.p` is resolved as a qualified symbol
+at the template definition. A template parameter with the same name does
+not shadow the qualified symbol, and no `bind` statement is needed:
 
   ```nim
   # module 'm'
@@ -6601,7 +6598,6 @@ But the global symbol can properly be captured by a `bind` statement:
   var abclev = levB
 
   template tstLev(abclev: Lev) =
-    bind m.abclev
     echo abclev, " ", m.abclev
 
   tstLev(levA)
