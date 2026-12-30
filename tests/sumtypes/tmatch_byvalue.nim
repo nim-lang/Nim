@@ -20,7 +20,6 @@ type
     case
     of None: discard
     of Some: val: int
-proc `=copy`(a: var R; b: R) {.error.}
 
 proc p(xs: seq[V]) =
   case xs[0]
