@@ -160,6 +160,32 @@ doAssert(runeSubStr(s, -100, 100) == "Hänsel  ««: 10,00€")
 doAssert(runeSubStr(s, 0, -100) == "")
 doAssert(runeSubStr(s, 100, -100) == "")
 
+block: # runeSubStr: a negative `pos` with a `len` that reaches the end of the string
+  doAssert runeSubStr("Hänsel", -2, 2) == "el"
+  doAssert runeSubStr("Hänsel", -2, 3) == "el"
+  doAssert runeSubStr(s, -6, 6) == "10,00€"
+
+block: # runeSubStr: every combination of `pos` and `len`
+  proc expected(s: string, pos, len: int): string =
+    let runes = s.toRunes
+    let first = if pos < 0: max(runes.len + pos, 0) else: min(pos, runes.len)
+    let last = if len < 0: runes.len + len else: min(first + len, runes.len)
+    for i in first ..< last:
+      result.add runes[i]
+
+  for text in ["", "a", "é", "añyóng", "日本語", "a€𝒳é"]:
+    for pos in -8 .. 8:
+      doAssert runeSubStr(text, pos) == expected(text, pos, text.len)
+      for len in -8 .. 8:
+        doAssert runeSubStr(text, pos, len) == expected(text, pos, len)
+
+block: # runeOffset: too few runes
+  doAssert runeOffset("", 0) == 0
+  doAssert runeOffset("", 1) == -1
+  doAssert runeOffset("añ", 2) == -1
+  doAssert runeOffset("añ", 3) == -1
+  doAssert runeOffset("añ", 1, 3) == -1
+
 block splitTests:
   let s = " this is an example  "
   let s2 = ":this;is;an:example;;"
