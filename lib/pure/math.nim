@@ -641,6 +641,13 @@ when not defined(js): # C
 
   # TODO: add C89 version on windows
   when not windowsCC89:
+    func fma*(x, y, z: float32): float32 {.importc: "fmaf", header: "<math.h>".}
+    func fma*(x, y, z: float64): float64 {.importc: "fma", header: "<math.h>".} =
+      ## Computes `x * y + z` with a single rounding at the end.
+      ## Not available for the JS backend.
+      runnableExamples:
+        doAssert fma(0.1, 10.0, -1.0) == 5.551115123125783e-17
+
     func erf*(x: float32): float32 {.importc: "erff", header: "<math.h>".}
     func erf*(x: float64): float64 {.importc: "erf", header: "<math.h>".}
       ## Computes the [error function](https://en.wikipedia.org/wiki/Error_function) for `x`.

@@ -22,6 +22,17 @@ template main() =
         # xxx unused
         sqrt(num)
 
+      block: # bug #23342
+        # (1 + d) * (1 - d) rounds to 1 before a separate subtraction.
+        let d = 1.0 / 134217728.0 # 2^-27
+        doAssert fma(1.0 + d, 1.0 - d, -1.0) == -(d * d)
+
+        # The square is exactly halfway between two float32 values.
+        # Adding a tiny positive term breaks the tie, even at compile time.
+        let x = 1.0'f32 + 1.0'f32 / 4096
+        let tiny = 1.0'f32 / 18014398509481984.0'f32 # 2^-54
+        doAssert fma(x, x, tiny) == 1.0'f32 + 4097.0'f32 / 8388608
+
       # check gamma function
       doAssert gamma(5.0) == 24.0 # 4!
       doAssert almostEqual(gamma(0.5), sqrt(PI))

@@ -231,6 +231,17 @@ proc registerAdditionalOps*(c: PCtx) =
   when declared(signbit):
     wrap1fMath(signbit)
 
+  when declared(math.fma):
+    registerCallback c, "stdlib.math.fma", proc (a: VmArgs) {.nimcall.} =
+      let x = getFloat(a, 0)
+      let y = getFloat(a, 1)
+      let z = getFloat(a, 2)
+      # Rounding a float64 result to float32 can round twice.
+      if a.shape.paramTypes[0].skipTypes(abstractRange).kind == tyFloat32:
+        setResult(a, math.fma(x.float32, y.float32, z.float32))
+      else:
+        setResult(a, math.fma(x, y, z))
+
   registerCallback c, "stdlib.math.round", proc (a: VmArgs) {.nimcall.} =
     let n = a.numArgs
     case n
