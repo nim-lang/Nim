@@ -3,8 +3,8 @@ discard """
 """
 
 # The program finds the nimhcr and nimrtl libraries next to it, without the help
-# of the environment or of the current directory. It replaces itself instead of
-# starting a child: two running copies would share the copied module libraries.
+# of the environment or of the current directory. It replaces itself, so that the
+# run that prints is the one without them.
 
 import std/[os, posix]
 import nimhcr_rpath_a

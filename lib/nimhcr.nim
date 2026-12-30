@@ -216,7 +216,7 @@ when defined(createNimHcr):
   when system.appType != "lib":
     {.error: "This file has to be compiled as a library!".}
 
-  import std/[os, tables, sets, times, strutils, reservedmem, dynlib]
+  import std/[os, tables, sets, times, strutils, reservedmem, dynlib, exitprocs]
   when defined(nimPreviewSlimSystem):
     import std/syncio
 
@@ -650,6 +650,27 @@ when defined(createNimHcr):
   var threadVarLayouts = initTable[tuple[module, name: string],
                                    tuple[size: int, typeKey: string]]()
 
+  # A library is loaded from a copy. The copy is named after the process: two
+  # programs built into the same nimcache would otherwise write the copy that
+  # the other one has loaded, and the other one crashes.
+  let processTag = $getCurrentProcessId()
+  var copiesOfProcess: seq[string]
+
+  proc copyLib(lib, purpose: string, withGeneration: bool): string =
+    ## Copies `lib` to a name of this process and returns that name.
+    result = lib & "." & purpose & "." & processTag
+    if withGeneration:
+      result.add "." & $generation
+    result.add "." & dllExt
+    copyFileWithPermissions(lib, result)
+
+  when not defined(windows):
+    # A loaded library can be removed here; Windows refuses that, so there the
+    # copies stay in the nimcache.
+    addExitProc(proc () =
+      for copy in copiesOfProcess:
+        removeFile(copy))
+
   proc loadDll(name: cstring) {.nimhcr.} =
     let name = $name
     trace "HCR LOADING: ", name.sanitize
@@ -658,13 +679,11 @@ when defined(createNimHcr):
     else:
       modules[name] = newModuleDesc()
 
-    let copiedName =
-      when defined(musl) or KeepsReplacedLibs:
-        # a library that stays loaded is not loaded again under its name
-        name & ".copy." & $generation & "." & dllExt
-      else:
-        name & ".copy." & dllExt
-    copyFileWithPermissions(name, copiedName)
+    # a library that stays loaded is not loaded again under its name
+    let copiedName = copyLib(name, "copy",
+                             withGeneration = defined(musl) or KeepsReplacedLibs)
+    if copiedName notin copiesOfProcess:
+      copiesOfProcess.add copiedName
 
     let lib = loadLib(copiedName)
     assert lib != nil
@@ -805,8 +824,7 @@ when defined(createNimHcr):
       if modules.contains(curr) and not isNewerOnDisk(curr):
         collectLayoutChanges(modules[curr].imports, seen, changes)
         continue
-      let copiedName = curr & ".check." & $generation & "." & dllExt
-      copyFileWithPermissions(curr, copiedName)
+      let copiedName = copyLib(curr, "check", withGeneration = true)
       let lib = loadLib(copiedName)
       if lib == nil:
         changes.add "the library '" & curr & "' cannot be loaded"

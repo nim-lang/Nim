@@ -243,7 +243,10 @@ All modules of the project will be compiled to separate dynamic link
 libraries placed in the `nimcache` directory. Please note that during
 the execution of the program, the hot code reloading run-time will load
 only copies of these libraries in order to not interfere with any newly
-issued build commands.
+issued build commands. Each running program loads copies of its own, so two
+programs built into the same `nimcache` can run at the same time. The copies
+are removed when the program exits; on Windows, where a loaded library cannot
+be removed, they stay in the `nimcache`.
 
 The main module of the program is considered non-reloadable, since it is the
 running executable and not one of these libraries. Please note
