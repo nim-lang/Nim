@@ -277,7 +277,12 @@ proc loadConfigs*(cfg: RelativeFile; cache: IdentCache; conf: ConfigRef; idgen: 
     if s == nil and fileExists(p): s = llStreamOpen(p, fmRead)
     if s != nil:
       conf.configFiles.add(p)
-      runNimScript(cache, p, idgen, freshDefines = false, conf, s)
+      let scriptArgs: seq[string] =
+        if isMain and (conf.cmd == cmdNimscript or p == conf.projectFull):
+          conf.scriptArgs
+        else:
+          @[]
+      runNimScript(cache, p, idgen, freshDefines = false, conf, s, scriptArgs)
 
   if optSkipSystemConfigFile notin conf.globalOptions:
     readConfigFile(getSystemConfigPath(conf, cfg))

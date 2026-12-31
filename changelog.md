@@ -167,6 +167,13 @@ parameter and result types, not just their source-level shape. Use
   the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
   during config-file evaluation even when `--cc:` was passed (bug #26943).
 
+- In NimScript, `paramStr` and `paramCount` now describe the current script's
+  arguments: `paramStr(0)` is the script file and `paramStr(1..paramCount())`
+  are the arguments passed to the script. Implicit configuration scripts receive
+  no script arguments. `std/cmdline.commandLineParams()` and
+  `std/parseopt.initOptParser()` follow the same script arguments instead of the
+  Nim compiler's invocation. Use the new `compilerParamStr` and
+  `compilerParamCount` procs to observe the full compiler command line.
 - `std/parseopt` now parses a lone `-` as a `cmdArgument` with key `"-"` instead
   of a `cmdShortOption` with an empty key. Code that recognized `-` by checking
   for an empty short-option key must handle `cmdArgument` instead; `-` as an

@@ -341,8 +341,6 @@ runnableExamples:
 include "system/inclrtl"
 
 import std/os
-when defined(nimscript):
-  from std/strutils import toLowerAscii, endsWith
 
 type
   CliMode* = enum
@@ -454,20 +452,9 @@ proc initOptParser(cmdline: openArray[string];
   if prSepAllowColon in rules: result.separators.incl(':')
   if cmdline.len == 0:
     when declared(paramCount):
-      when defined(nimscript):
-        var ctr = 0
-        var firstNimsFound = false
-        for i in countup(0, paramCount()):
-          if firstNimsFound: 
-            result.cmds[ctr] = paramStr(i)
-            inc ctr, 1
-          if paramStr(i).toLowerAscii().endsWith(".nims") and not firstNimsFound:
-            firstNimsFound = true 
-            result.cmds = newSeq[string](paramCount()-i)
-      else:
-        result.cmds = newSeq[string](paramCount())
-        for i in countup(1, paramCount()):
-          result.cmds[i-1] = paramStr(i)
+      result.cmds = newSeq[string](paramCount())
+      for i in countup(1, paramCount()):
+        result.cmds[i-1] = paramStr(i)
     else:
       # we cannot provide this for NimRtl creation on Posix, because we can't
       # access the command line arguments then!

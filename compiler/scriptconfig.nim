@@ -32,7 +32,8 @@ proc listDirs(a: VmArgs, filter: set[PathComponent]) =
   setResult(a, result)
 
 proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
-              graph: ModuleGraph; idgen: IdGenerator): PEvalContext =
+              graph: ModuleGraph; idgen: IdGenerator;
+              scriptArgs: openArray[string] = []): PEvalContext =
   # For Nimble we need to export 'setupVM'.
   result = newCtx(module, cache, graph, idgen)
   result.mode = emRepl
@@ -42,6 +43,7 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
   # captured vars:
   var errorMsg: string
   var vthisDir = scriptName.splitFile.dir
+  let currentScriptArgs = @scriptArgs
 
   template cbconf(name, body) {.dirty.} =
     result.registerCallback "stdlib.system." & astToStr(name),
@@ -144,8 +146,18 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
   cbconf nimcacheDir:
     setResult(a, options.getNimcacheDir(conf).string)
   cbconf paramStr:
-    setResult(a, os.paramStr(int a.getInt 0))
+    let i = int a.getInt 0
+    if i == 0:
+      setResult(a, scriptName)
+    elif i > 0 and i <= currentScriptArgs.len:
+      setResult(a, currentScriptArgs[i-1])
+    else:
+      raise newException(IndexDefect, formatErrorIndexBound(i, currentScriptArgs.len))
   cbconf paramCount:
+    setResult(a, currentScriptArgs.len)
+  cbconf compilerParamStr:
+    setResult(a, os.paramStr(int a.getInt 0))
+  cbconf compilerParamCount:
     setResult(a, os.paramCount())
   cbconf cmpIgnoreStyle:
     setResult(a, strutils.cmpIgnoreStyle(a.getString 0, a.getString 1))
@@ -196,7 +208,8 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
 
 proc runNimScript*(cache: IdentCache; scriptName: AbsoluteFile;
                    idgen: IdGenerator;
-                   freshDefines=true; conf: ConfigRef, stream: PLLStream) =
+                   freshDefines=true; conf: ConfigRef, stream: PLLStream;
+                   scriptArgs: openArray[string] = []) =
   # Scripts can change the working directory and filesystem while the compiler
   # is running. Their lookups are uncached; discard the preceding snapshot too.
   defer: conf.resetPathCache()
@@ -221,7 +234,7 @@ proc runNimScript*(cache: IdentCache; scriptName: AbsoluteFile;
 
   var m = graph.makeModule(scriptName)
   incl(m, sfMainModule)
-  var vm = setupVM(m, cache, scriptName.string, graph, idgen)
+  var vm = setupVM(m, cache, scriptName.string, graph, idgen, scriptArgs)
   graph.vm = vm
 
   graph.setPipeLinePass(EvalPass)

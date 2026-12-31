@@ -1411,6 +1411,7 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
       config.setCmd cmdNimscript
       incl(config.globalOptions, optWasNimscript)
       config.projectName = unixToNativePath(p.key)
+      config.scriptArgs = remainingArgs(p)
       config.arguments = cmdLineRest(p)
       result = true
     elif pass != passCmd2:
@@ -1420,8 +1421,12 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
   else:
     if pass == passCmd1: config.commandArgs.add p.key
     if argsCount == 1:
+      let isNimScript = p.key.endsWith(".nims") or
+        (config.cmd == cmdNimscript and not config.implicitCmd)
       if p.key.endsWith(".nims"):
         incl(config.globalOptions, optWasNimscript)
+      if isNimScript:
+        config.scriptArgs = remainingArgs(p)
       # support UNIX style filenames everywhere for portable build scripts:
       if config.projectName.len == 0:
         config.projectName = unixToNativePath(p.key)
