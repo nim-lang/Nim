@@ -86,6 +86,7 @@ errors.
 parameter and result types, not just their source-level shape. Use
 `--legacy:procParamTypeBackendAliases` to restore the older behavior.
 
+- `std/cmdline.commandLineParams()` for NimScript now consistently returns only the script arguments (excluding the `nim` executable and its flags), fixing inconsistency between `std/cmdline` and `std/parseopt`.
 - In `std/atomics` the memory order is a constant expression now: `MemoryOrder`
   is `static[MemoryOrderKind]`, where `MemoryOrderKind` is the enum that
   `MemoryOrder` used to be. The C and C++ compilers pick the order when they
