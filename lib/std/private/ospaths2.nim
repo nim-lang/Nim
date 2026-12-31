@@ -315,10 +315,12 @@ proc relativePath*(path, base: string, sep = DirSep): string {.
     assert relativePath("foo", "foo", '/') == "."
 
   if path.len == 0: return ""
-  var base = if base == ".": "" else: base
+  var base = base
   var path = path
   path.normalizePathAux
   base.normalizePathAux
+  # `base` is the current directory. It may have been written as "./" or "foo/..".
+  if base == ".": base = ""
   let a1 = isAbsolute(path)
   let a2 = isAbsolute(base)
   if a1 and not a2:
