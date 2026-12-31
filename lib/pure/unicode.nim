@@ -345,9 +345,9 @@ proc runeOffset*(s: openArray[char], pos: Natural, start: Natural = 0): int =
   var
     i = 0
     o = start
+  if pos > 0 and o >= s.len:
+    return -1
   while i < pos:
-    if o >= s.len:
-      return -1
     o += runeLenAt(s, o)
     if o >= s.len:
       return -1
