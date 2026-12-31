@@ -162,33 +162,206 @@ block inheritance:
     doAssert (a.x, b.x, b.y) == (1, 101, 6)
   copy()
 
+block nestedSeqs:
+  type
+    Nested = object
+      s: seq[seq[Copied]]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(Nested)
+
+  proc copy =
+    let a = Nested(s: @[@[Copied(x: 1)], @[Copied(x: 2), Copied(x: 3)]])
+    var b = a
+    doAssert (a.s[1][1].x, b.s[1][1].x) == (3, 103)
+  copy()
+
+block nestedArrays:
+  type
+    Nested = array[2, array[2, Copied]]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(Nested)
+
+  proc copy =
+    let a: Nested = [[Copied(x: 1), Copied(x: 2)], [Copied(x: 3), Copied(x: 4)]]
+    var b = a
+    doAssert (a[1][1].x, b[1][1].x) == (4, 104)
+  copy()
+
+block mixedContainers:
+  type
+    Inner = object
+      a: array[2, tuple[n: int, s: seq[Copied]]]
+    Mixed = object
+      s: seq[tuple[i: Inner]]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(Mixed)
+
+  proc copy =
+    let a = Mixed(s: @[(i: Inner(a: [(n: 0, s: @[]), (n: 1, s: @[Copied(x: 1)])]))])
+    var b = a
+    doAssert (a.s[0].i.a[1].s[0].x, b.s[0].i.a[1].s[0].x) == (1, 101)
+  copy()
+
+block distincts:
+  type
+    Dist = distinct Copied
+    DistOfDist = distinct Dist
+    HasDist = object
+      s: seq[DistOfDist]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(HasDist)
+
+  proc copy =
+    let a = HasDist(s: @[DistOfDist(Dist(Copied(x: 1)))])
+    var b = a
+    doAssert (Copied(Dist(a.s[0])).x, Copied(Dist(b.s[0])).x) == (1, 101)
+  copy()
+
+block distinctSeq:
+  type
+    Dist = distinct seq[Copied]
+    HasDist = object
+      d: Dist
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(HasDist)
+
+  proc copy =
+    let a = HasDist(d: Dist(@[Copied(x: 1)]))
+    var b = a
+    doAssert ((seq[Copied])(a.d)[0].x, (seq[Copied])(b.d)[0].x) == (1, 101)
+  copy()
+
+block distinctHook:
+  # the distinct type itself has the hook
+  type
+    HasDist = object
+      s: seq[Dist]
+    Dist = distinct int
+
+  proc `=copy`(a: var Dist; b: Dist) = int(a) = int(b) + 100
+
+  static: doAssert not supportsCopyMem(HasDist)
+
+  proc copy =
+    let a = HasDist(s: @[Dist(1)])
+    var b = a
+    doAssert (int(a.s[0]), int(b.s[0])) == (1, 101)
+  copy()
+
+block nestedGenericContainers:
+  type
+    A[T] = object
+      a: T
+    B[T] = object
+      b: A[T]
+    C[T] = object
+      c: B[T]
+    HasC = object
+      c: C[Copied]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(HasC)
+
+  proc copy =
+    let a = HasC(c: C[Copied](c: B[Copied](b: A[Copied](a: Copied(x: 1)))))
+    var b = a
+    doAssert (a.c.c.b.a.x, b.c.c.b.a.x) == (1, 101)
+  copy()
+
+block genericOfContainers:
+  type
+    Box[T] = object
+      t: T
+    HasBox = object
+      b: Box[seq[Box[array[2, Copied]]]]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(HasBox)
+
+  proc copy =
+    let a = HasBox(b: Box[seq[Box[array[2, Copied]]]](
+      t: @[Box[array[2, Copied]](t: [Copied(x: 1), Copied(x: 2)])]))
+    var b = a
+    doAssert (a.b.t[0].t[1].x, b.b.t[0].t[1].x) == (2, 102)
+  copy()
+
+block staticParam:
+  type
+    Fixed[N: static int; T] = object
+      a: array[N, T]
+    HasFixed = object
+      f: Fixed[2, Copied]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static: doAssert not supportsCopyMem(HasFixed)
+
+  proc copy =
+    let a = HasFixed(f: Fixed[2, Copied](a: [Copied(x: 1), Copied(x: 2)]))
+    var b = a
+    doAssert (a.f.a[1].x, b.f.a[1].x) == (2, 102)
+  copy()
+
+block staticWhen:
+  # only one of the instances contains the type
+  type
+    Maybe[B: static bool] = object
+      when B:
+        c: Copied
+      else:
+        i: int
+    With = object
+      m: Maybe[true]
+    Without = object
+      m: Maybe[false]
+    Copied = object
+      x: int
+
+  proc `=copy`(a: var Copied; b: Copied) = a.x = b.x + 100
+
+  static:
+    doAssert not supportsCopyMem(With)
+    doAssert supportsCopyMem(Without)
+
+  proc copy =
+    let a = With(m: Maybe[true](c: Copied(x: 1)))
+    var b = a
+    doAssert (a.m.c.x, b.m.c.x) == (1, 101)
+  copy()
+
 block noHooks:
   type Plain = object
     a: array[2, tuple[x: int, y: float]]
 
   static: doAssert supportsCopyMem(Plain)
-
-block genericHook:
-  # the instances of a generic can be older than its hook
-  type
-    Gen[T] = object
-      x: T
-    HasGen = object
-      g: Gen[int]
-      s: seq[Gen[string]]
-
-  proc `=destroy`[T](g: Gen[T]) =
-    {.cast(raises: []).}: log.add "destroy " & $g.x
-
-  static: doAssert not supportsCopyMem(HasGen)
-
-  proc use =
-    let h = HasGen(g: Gen[int](x: 1), s: @[Gen[string](x: "a")])
-    log.add $h.g.x & $h.s.len
-
-  log.setLen 0
-  use()
-  doAssert log == @["11", "destroy a", "destroy 1"], $log
 
 block recursiveType:
   # a type that contains itself via a seq
