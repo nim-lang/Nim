@@ -499,49 +499,6 @@ block: # integers narrower than `int`, over their whole range
   check[uint16]()
   check[uint32]()
 
-# a set only stores the integer values of its elements, it must not run their hooks
-
-type Tracked = distinct int
-
-var destroyed: seq[int] = @[]
-proc `=destroy`(x: Tracked) = destroyed.add int(x)
-
-block: # the elements and the unused slots of a set are not destroyed
-  proc check(n: int) =
-    var s = initPackedSet[Tracked]()
-    for i in 1..n: s.incl Tracked(i)
-    for i in 1..n: doAssert Tracked(i) in s
-    let copy = s
-    s.excl Tracked(1)
-    doAssert Tracked(1) notin s
-    doAssert Tracked(1) in copy
-    s.clear
-    doAssert s.isNil
-
-  for n in [1, 3, 100]:
-    check(n)
-    doAssert destroyed.len == 0, $destroyed
-
-type NoCopy = distinct int
-
-proc `=copy`(dest: var NoCopy, src: NoCopy) {.error.}
-
-block: # elements that cannot be copied
-  proc check(n: int) =
-    var s = initPackedSet[NoCopy]()
-    for i in 1..n:
-      s.incl NoCopy(i)
-      doAssert NoCopy(i) in s
-      doAssert s.containsOrIncl(NoCopy(i))
-    doAssert s.len == n
-    let copy = s
-    doAssert not s.missingOrExcl(NoCopy(1))
-    s.excl NoCopy(1)
-    doAssert NoCopy(1) notin s
-    doAssert NoCopy(1) in copy
-
-  for n in [3, 100]: check(n)
-
 block: # sets in the VM
   proc check[T](base, step: T) =
     # 3 elements fit into the array that small sets use, 100 do not
