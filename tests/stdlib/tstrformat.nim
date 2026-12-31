@@ -113,6 +113,14 @@ proc main() =
     doAssert fmt"{0.0=:+g}" == "0.0=+0"
     doAssert fmt"{0.0=: g}" == "0.0= 0"
 
+  block: # zero padding keeps the sign of -0.0 in front and leaves NaN intact
+    doAssert fmt"{-0.0:06.1f}" == "-000.0"
+    doAssert fmt"{-0.0:+06.1f}" == "-000.0"
+    doAssert fmt"{0.0:+06.1f}" == "+000.0"
+    doAssert fmt"{NaN:05f}" == "00nan"
+    doAssert fmt"{NaN:06G}" == "000NAN"
+    doAssert fmt"{-Inf:07f}" == "-000inf"
+
   block: # seq format
     let data1 = [1'i64, 10000'i64, 10000000'i64]
     let data2 = [10000000'i64, 100'i64, 1'i64]
