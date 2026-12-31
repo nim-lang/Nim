@@ -239,7 +239,7 @@ proc makeClosure*(g: ModuleGraph; idgen: IdGenerator; prc: PSym; env: PNode; inf
     result.add(env)
   #if isClosureIterator(result.typ):
   createTypeBoundOps(g, nil, result.typ, info, idgen)
-  if tfHasAsgn in result.typ.flags or optSeqDestructors in g.config.globalOptions:
+  if hasDestructor(result.typ) or optSeqDestructors in g.config.globalOptions:
     markInjectDestructors(prc)
 
 template liftingHarmful(conf: ConfigRef; owner: PSym): bool =
@@ -251,7 +251,7 @@ proc createTypeBoundOpsLL(g: ModuleGraph; refType: PType; info: TLineInfo; idgen
   if owner.kind != skMacro:
     createTypeBoundOps(g, nil, refType.elementType, info, idgen)
     createTypeBoundOps(g, nil, refType, info, idgen)
-    if tfHasAsgn in refType.flags or optSeqDestructors in g.config.globalOptions:
+    if hasDestructor(refType) or optSeqDestructors in g.config.globalOptions:
       markInjectDestructors(owner)
 
 proc genCreateEnv(env: PNode): PNode =
@@ -694,7 +694,7 @@ proc rawClosureCreation(owner: PSym;
         result.add(newAsgnStmt(fieldAccess, newSymNode(local), env.info))
         if owner.kind != skMacro:
           createTypeBoundOps(d.graph, nil, fieldAccess.typ, env.info, d.idgen)
-        if tfHasAsgn in fieldAccess.typ.flags or optSeqDestructors in d.graph.config.globalOptions:
+        if hasDestructor(fieldAccess.typ) or optSeqDestructors in d.graph.config.globalOptions:
           markInjectDestructors(owner)
 
   let upField = lookupInRecord(env.typ.skipTypes({tyOwned, tyRef, tyPtr}).n, getIdent(d.graph.cache, upName))

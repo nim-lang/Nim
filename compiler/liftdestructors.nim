@@ -27,6 +27,7 @@ type
     fn: PSym
     asgnForType: PType
     recurse: bool
+    inSeqElem: bool # inside the elements of a seq without the new runtime
     addMemReset: bool    # add wasMoved() call after destructor call
     canRaise: bool
     filterDiscriminator: PSym  # we generating destructor for case branch
@@ -526,7 +527,7 @@ proc considerAsgnOrSink(c: var TLiftCtx; t: PType; body, x, y: PNode;
       result = true
     else:
       result = false
-  elif tfHasAsgn in t.flags:
+  elif hasDestructor(t):
     var op: PSym
     if sameType(t, c.asgnForType):
       # generate recursive call:
@@ -694,6 +695,25 @@ proc considerInferDupFromCopy(c: var TLiftCtx; t: PType; body, x, y: PNode): boo
       result = false
   else:
     result = false
+
+proc considerSeqElemOp(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
+  ## An object can only contain itself via a seq. Without the new runtime a seq
+  ## has no operations of its own, so expanding the elements in place would
+  ## never end: call the operation of the object instead, like
+  ## `considerAsgnOrSink` does.
+  result = c.inSeqElem and c.kind in {attachedDestructor, attachedDup} and hasDestructor(t)
+  if result:
+    var op = getAttachedOp(c.g, t, c.kind)
+    if op == nil:
+      op = produceSym(c.g, c.c, t, c.kind, c.info, c.idgen)
+    if sfError in op.flags:
+      ensureMutable c.fn
+      incl c.fn.flagsImpl, sfError
+    onUse(c.info, op)
+    if c.kind == attachedDestructor:
+      body.add destructorCall(c, op, x)
+    else:
+      body.add newDupCall(c, op, x, y)
 
 proc addIncStmt(c: var TLiftCtx; body, i: PNode) =
   let incCall = genBuiltin(c, mInc, "inc", i)
@@ -1331,7 +1351,7 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       fillBody(c, base, body, x, y)
       c.ownedEdge = oldOwnedEdge
   of tyArray:
-    if tfHasAsgn in t.flags or useNoGc(c, t):
+    if hasDestructor(t) or useNoGc(c, t):
       forallElements(c, t, body, x, y)
     else:
       defaultOp(c, t, body, x, y)
@@ -1342,14 +1362,17 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       # note that tfHasAsgn is propagated so we need the check on
       # 'selectedGC' here to determine if we have the new runtime.
       discard considerUserDefinedOp(c, t, body, x, y)
-    elif tfHasAsgn in t.flags:
+    elif hasDestructor(t):
       # seqs with elements using custom hooks in refc
       if c.kind in {attachedAsgn, attachedSink, attachedDeepCopy, attachedDup}:
         body.add newSeqCall(c, x, y)
       if c.kind == attachedWasMoved:
         body.add genBuiltin(c, mWasMoved, "wasMoved", x)
       else:
+        let oldInSeqElem = c.inSeqElem
+        c.inSeqElem = true
         forallElements(c, t, body, x, y)
+        c.inSeqElem = oldInSeqElem
     else:
       defaultOp(c, t, body, x, y)
   of tyString:
@@ -1377,7 +1400,8 @@ proc fillBody(c: var TLiftCtx; t: PType; body, x, y: PNode) =
       elif tfUnion in t.flags: # bug #25236
         defaultOp(c, t, body, x, y)
       else:
-        if not considerInferDupFromCopy(c, t, body, x, y):
+        if not considerInferDupFromCopy(c, t, body, x, y) and
+            not considerSeqElemOp(c, t, body, x, y):
           fillBodyObjT(c, t, body, x, y)
   of tyDistinct:
     if not considerUserDefinedOp(c, t, body, x, y):
@@ -1662,6 +1686,39 @@ proc inst(g: ModuleGraph; c: PContext; t: PType; kind: TTypeAttachedOp; idgen: I
 proc isTrivial*(s: PSym): bool {.inline.} =
   s == nil or (s.ast != nil and s.ast[bodyPos].len == 0)
 
+proc liftContainedTypes(c: var TLiftCtx; t: PType)
+
+proc liftContainedType(c: var TLiftCtx; t: PType) =
+  if t == nil: return
+  let s = t.skipTypes({tyGenericInst, tyAlias, tySink, tyInferred})
+  # a hook belongs to the module of its type, and only types that were created
+  # in this module can contain such a type:
+  if s.itemId.module != c.idgen.module: return
+  if s.kind in {tyObject, tyDistinct}:
+    # does the same for the types that `s` contains
+    createTypeBoundOps(c.g, c.c, s, c.info, c.idgen)
+  else:
+    liftContainedTypes(c, s)
+
+proc liftFieldTypes(c: var TLiftCtx; n: PNode) =
+  if n == nil: return
+  if n.kind == nkSym:
+    if n.sym.kind == skField: liftContainedType(c, n.sym.typ)
+  else:
+    for i in 0..<n.safeLen: liftFieldTypes(c, n[i])
+
+proc liftContainedTypes(c: var TLiftCtx; t: PType) =
+  ## The operations of a type rely on the types it contains not having hooks
+  ## that were not declared yet. So these count as used too, a hook that comes
+  ## later must be rejected.
+  case t.kind
+  of tyObject:
+    if t.baseClass != nil: liftContainedType(c, t.baseClass.skipTypes(skipPtrs))
+    liftFieldTypes(c, t.n)
+  of tyDistinct, tyTuple, tyArray, tySequence:
+    for a in t.kids: liftContainedType(c, a)
+  else: discard
+
 proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInfo;
                         idgen: IdGenerator) =
   ## In the semantic pass this is called in strategic places
@@ -1669,6 +1726,9 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
   ## The later 'injectdestructors' pass depends on it.
   if orig == nil or {tfCheckedForDestructor, tfHasMeta} * orig.flags != {}: return
 
+  # `orig` is used now, so the types it contains cannot get hooks anymore, see
+  # `liftContainedTypes`. This settles the flag:
+  if hasDestructor(orig): orig.inclDerived {tfHasAsgn}
   # IC: review this solution again later
   orig.inclDerived {tfCheckedForDestructor}
   # for user defined generic destructors:
@@ -1725,6 +1785,11 @@ proc createTypeBoundOps(g: ModuleGraph; c: PContext; orig: PType; info: TLineInf
     # on a possibly-`Sealed` foreign type (it used to write `flagsImpl` behind
     # the accessor's back precisely to dodge the seal assert).
     orig.inclDerived {tfHasAsgn}
+
+  if c != nil and skipped.itemId.module == idgen.module:
+    # Done last: a contained type can refer back to `orig` via a seq or ref.
+    var a = TLiftCtx(info: info, g: g, c: c, idgen: idgen)
+    liftContainedTypes(a, skipped)
 
 proc liftNimNodeHooks*(g: ModuleGraph; c: PContext; info: TLineInfo; idgen: IdGenerator) =
   ## The hooks of NimNode count the VM's handles. Every routine that uses

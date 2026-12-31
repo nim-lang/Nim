@@ -564,9 +564,7 @@ iterator procBindingCandidates*(g: ModuleGraph; s: PSym; h: Hash): PInstantiatio
     let bucket = addr(g.procBindingIndex[k])
     for inst in bucket[]: yield inst
 
-proc getAttachedOp*(g: ModuleGraph; t: PType; op: TTypeAttachedOp): PSym =
-  ## returns the requested attached operation for type `t`. Can return nil
-  ## if no such operation exists.
+proc ownAttachedOp(g: ModuleGraph; t: PType; op: TTypeAttachedOp): PSym =
   if g.attachedOps[op].contains(t.bindingId):
     result = g.attachedOps[op][t.bindingId]
   elif g.config.cmd in {cmdNifC, cmdM}:
@@ -584,6 +582,17 @@ proc getAttachedOp*(g: ModuleGraph; t: PType; op: TTypeAttachedOp): PSym =
             if probe in k: echo "  candidate: ", k
   else:
     result = nil
+
+proc getAttachedOp*(g: ModuleGraph; t: PType; op: TTypeAttachedOp): PSym =
+  ## returns the requested attached operation for type `t`. Can return nil
+  ## if no such operation exists.
+  result = ownAttachedOp(g, t, op)
+  if result == nil and t.typeInst != nil:
+    # an instance gets the hooks of its generic when it is created, an instance
+    # that is older than the hook has to ask the generic:
+    let body = t.typeInst.genericHead.typeBodyImpl
+    if body.kind == t.kind:
+      result = ownAttachedOp(g, body, op)
 
 proc setAttachedOp*(g: ModuleGraph; module: int; t: PType; op: TTypeAttachedOp; value: PSym) =
   ## we also need to record this to the packed module.

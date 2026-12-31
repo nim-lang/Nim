@@ -340,6 +340,53 @@ proc containsGarbageCollectedRef*(typ: PType): bool =
   # things that are garbage-collected)
   result = searchTypeFor(typ, isGCRef)
 
+proc genericRoot*(t: PType): PType
+proc hasHooks(t: PType; marker: var IntSet): bool
+
+proc fieldsHaveHooks(n: PNode; marker: var IntSet): bool =
+  result = false
+  if n == nil: return
+  if n.kind == nkSym:
+    result = n.sym.kind == skField and hasHooks(n.sym.typ, marker)
+  else:
+    for i in 0..<n.safeLen:
+      if fieldsHaveHooks(n[i], marker): return true
+
+proc hasHooks(t: PType; marker: var IntSet): bool =
+  # Unlike `searchTypeFor` this looks at the elements of a seq: they do not live
+  # inside of the seq, but it owns them.
+  result = false
+  if t == nil: return
+  if {tfHasAsgn, tfHasOwned} * t.flags != {}: return true
+  # `createTypeBoundOps` settled the flag, a hook that comes later is an error:
+  if tfCheckedForDestructor in t.flags: return
+  if containsOrIncl(marker, t.id): return
+  # the hook of a generic can be declared after `t` was instantiated:
+  let root = genericRoot(t)
+  if root != nil and tfHasAsgn in root.flags: return true
+  case t.kind
+  of tyObject:
+    result = (t.baseClass != nil and hasHooks(t.baseClass.skipTypes(skipPtrs), marker)) or
+      fieldsHaveHooks(t.n, marker)
+  of tyGenericInst, tyDistinct, tyAlias, tySink, tyInferred:
+    result = hasHooks(skipModifier(t), marker)
+  of tyArray, tySet, tyTuple, tySequence:
+    for a in t.kids:
+      if hasHooks(a, marker): return true
+  else:
+    discard
+
+proc hasDestructor*(t: PType): bool =
+  ## Whether values of `t` need destruction: `t` or a type it contains is managed
+  ## memory or has type-bound hooks. Those types get `tfHasAsgn` (or
+  ## `tfHasOwned`) when they are created or when a hook is bound to them.
+  ## The flag on a type built from them is only what `propagateToOwner` saw when
+  ## the type was built: a contained type can bind its hooks later in its module
+  ## (bug #26936). So until `createTypeBoundOps` settles the flag a missing one is
+  ## not an answer and the contained types are searched.
+  var marker = initIntSet()
+  result = hasHooks(t, marker)
+
 proc isNimNodeType*(t: PType): bool {.inline.} =
   ## `NimNode` is a `ref` type in system.nim but the VM stores it as a handle.
   ## So are the deprecated `NimIdent` (an object) and `NimSym` of `std/macros`:
