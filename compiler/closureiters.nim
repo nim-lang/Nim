@@ -140,7 +140,7 @@
 import
   ast, msgs, idents,
   renderer, magicsys, lowerings, lambdalifting, modulegraphs, lineinfos, trees,
-  types
+  types, options
 
 import std/tables
 
@@ -1579,6 +1579,13 @@ proc detectCapturedVars(c: var Ctx) =
   for i, s in c.states:
     detectCapturedVars(c, s.body, i)
 
+proc isLiftedTempField(c: Ctx, n: PNode): bool =
+  ## Is `n` a field of the temporary of a tuple unpacking that is lifted into
+  ## the environment? Later passes cannot see that this is the only read of it.
+  n[0].kind == nkSym and sfSingleUsedTemp in n[0].sym.flags and
+  c.varStates.getOrDefault(n[0].sym.itemId) == localRequiresLifting and
+  (hasDestructor(n.typ) or containsGarbageCollectedRef(n.typ))
+
 proc liftLocals(c: var Ctx, n: PNode): PNode =
   result = n
   case n.kind
@@ -1601,6 +1608,17 @@ proc liftLocals(c: var Ctx, n: PNode): PNode =
       n[0][1] = liftLocals(c, n[0][1])
     else:
       n[0] = liftLocals(c, n[0])
+  of nkBracketExpr:
+    let isTempField = isLiftedTempField(c, n)
+    for i in 0 ..< n.len:
+      n[i] = liftLocals(c, n[i])
+    if isTempField:
+      # move the field out instead of copying it, bug #27205
+      if optSeqDestructors in c.g.config.globalOptions:
+        n.flags.incl nfLastRead # `injectdestructors` cannot analyse the environment
+      else:
+        result = newTreeIT(nkCall, n.info, n.typ,
+          newSymNode(getSysMagic(c.g, n.info, "move", mMove)), n)
   of nkEmpty..pred(nkSym), succ(nkSym)..nkNilLit,
      nkTemplateDef, nkTypeSection, nkProcDef, nkMethodDef,
      nkConverterDef, nkMacroDef, nkFuncDef, nkCommentStmt,
