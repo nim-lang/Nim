@@ -2648,6 +2648,11 @@ func formatSize*(bytes: int64,
     doAssert formatSize(4096) == "4KiB"
     doAssert formatSize(5_378_934, prefix = bpColloquial, decimalSep = ',') == "5,129MB"
 
+  if bytes < 0 and bytes != low(int64):
+    # The code below finds the unit from the highest set bit, which is the sign bit
+    # of a negative number. `low(int64)` cannot be negated, but gives `-8EiB` anyway.
+    return '-' & formatSize(-bytes, decimalSep, prefix, includeSpace)
+
   # It doesn't needs Zi and larger units until we use int72 or larger ints.
   const iecPrefixes = ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"]
   const collPrefixes = ["", "k", "M", "G", "T", "P", "E"]
