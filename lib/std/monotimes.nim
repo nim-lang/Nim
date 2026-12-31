@@ -86,6 +86,35 @@ elif defined(windows):
   proc QueryPerformanceFrequency(res: var uint64) {.
     importc: "QueryPerformanceFrequency", stdcall, dynlib: "kernel32".}
 
+when not defined(js):
+  func qpcTicksToNanoseconds(ticks, frequency: uint64): int64 =
+    const nanosPerSecond = 1_000_000_000'u64
+    # Split off whole seconds before scaling to avoid overflow on long uptimes.
+    let seconds = ticks div frequency
+    let remainder = ticks mod frequency
+    var nanos: uint64
+    if frequency <= high(uint64) div nanosPerSecond:
+      nanos = remainder * nanosPerSecond div frequency
+    else:
+      # Binary long multiplication and division for the unusual case where
+      # even the scaled remainder might overflow. Keep the residue below
+      # frequency, using subtraction to avoid overflow when adding residues.
+      var residue: uint64
+      for bit in countdown(29, 0): # 1_000_000_000 fits in 30 bits.
+        nanos *= 2
+        if residue >= frequency - residue:
+          residue -= frequency - residue
+          inc nanos
+        else:
+          residue *= 2
+        if ((nanosPerSecond shr bit) and 1) != 0:
+          if residue >= frequency - remainder:
+            residue -= frequency - remainder
+            inc nanos
+          else:
+            residue += remainder
+    (seconds * nanosPerSecond + nanos).int64
+
 proc getMonoTime*(): MonoTime {.tags: [TimeEffect].} =
   ## Returns the current `MonoTime` timestamp.
   ##
@@ -116,8 +145,7 @@ proc getMonoTime*(): MonoTime {.tags: [TimeEffect].} =
 
     var freq: uint64 = 0'u64
     QueryPerformanceFrequency(freq)
-    let queryPerformanceCounterFreq = 1_000_000_000'u64 div freq
-    result = MonoTime(ticks: (ticks * queryPerformanceCounterFreq).int64)
+    result = MonoTime(ticks: qpcTicksToNanoseconds(ticks, freq))
 
 proc ticks*(t: MonoTime): int64 =
   ## Returns the raw ticks value from a `MonoTime`. This value always uses
