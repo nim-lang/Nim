@@ -36,37 +36,52 @@ const
   IntMask = 1 shl IntShift - 1
 
 type
-  Trunk {.acyclic.} = ref object
-    next: Trunk                                 # all nodes are connected with this pointer
-    key: int                                    # start address at bit 0
+  PsInt[A] =
+    when sizeof(A) > sizeof(int):
+      int64
+    else:
+      int
+
+  Trunk[A] {.acyclic.} = ref object
+    next: Trunk[A]                              # all nodes are connected with this pointer
+    key: PsInt[A]                               # start address at bit 0
     bits: array[0..IntsPerTrunk - 1, BitScalar] # a bit vector
 
-  TrunkSeq = seq[Trunk]
+  TrunkSeq[A] = seq[Trunk[A]]
 
   PackedSet*[A: Ordinal] = object
     ## An efficient set of `Ordinal` types implemented as a sparse bit set.
     elems: int           # only valid for small numbers
     counter, max: int
-    head: Trunk
-    data: TrunkSeq
-    a: array[0..33, int] # profiling shows that 34 elements are enough
+    head: Trunk[A]
+    data: TrunkSeq[A]
+    a: array[0..33, PsInt[A]] # profiling shows that 34 elements are enough
+
+template toRaw[A](x: A): PsInt[A] =
+  cast[PsInt[A]](x)
 
 proc mustRehash[T](t: T): bool {.inline.} =
   let length = t.max + 1
   assert length > t.counter
   result = (length * 2 < t.counter * 3) or (length - t.counter < 4)
 
-{.push overflowChecks: off.}
-proc nextTry(h, maxHash: Hash, perturb: var Hash): Hash {.inline.} =
-  const PERTURB_SHIFT = 5
-  var perturb2 = cast[uint](perturb) shr PERTURB_SHIFT
-  perturb = cast[Hash](perturb2)
-  # Overflow is intentional: only the low bits selected by maxHash are used.
-  result = ((5 * h) + 1 + perturb) and maxHash
-{.pop.}
+template firstTry[K](key: K, maxHash: Hash): Hash =
+  Hash(key and K(maxHash))
 
-proc packedSetGet[A](t: PackedSet[A], key: int): Trunk =
-  var h = key and t.max
+proc nextTry[K](h, maxHash: Hash, perturb: var K): Hash {.inline.} =
+  const PERTURB_SHIFT = 5
+  {.push overflowChecks: off.}
+  perturb =
+    when K is int64:
+      cast[K](cast[uint64](perturb) shr PERTURB_SHIFT)
+    else:
+      cast[K](cast[uint](perturb) shr PERTURB_SHIFT)
+  # Overflow is intentional: only the low bits selected by maxHash are used.
+  result = cast[Hash](((5 * h) + 1 + perturb) and maxHash)
+  {.pop.}
+
+proc packedSetGet[A](t: PackedSet[A], key: PsInt[A]): Trunk[A] =
+  var h = firstTry(key, t.max)
   var perturb = key
   while t.data[h] != nil:
     if t.data[h].key == key:
@@ -74,8 +89,8 @@ proc packedSetGet[A](t: PackedSet[A], key: int): Trunk =
     h = nextTry(h, t.max, perturb)
   result = nil
 
-proc intSetRawInsert[A](t: PackedSet[A], data: var TrunkSeq, desc: Trunk) =
-  var h = desc.key and t.max
+proc intSetRawInsert[A](t: PackedSet[A], data: var TrunkSeq[A], desc: Trunk[A]) =
+  var h = firstTry(desc.key, t.max)
   var perturb = desc.key
   while data[h] != nil:
     assert data[h] != desc
@@ -84,7 +99,7 @@ proc intSetRawInsert[A](t: PackedSet[A], data: var TrunkSeq, desc: Trunk) =
   data[h] = desc
 
 proc intSetEnlarge[A](t: var PackedSet[A]) =
-  var n: TrunkSeq
+  var n: TrunkSeq[A]
   var oldMax = t.max
   t.max = ((t.max + 1) * 2) - 1
   newSeq(n, t.max + 1)
@@ -92,8 +107,8 @@ proc intSetEnlarge[A](t: var PackedSet[A]) =
     if t.data[i] != nil: intSetRawInsert(t, n, t.data[i])
   swap(t.data, n)
 
-proc intSetPut[A](t: var PackedSet[A], key: int): Trunk =
-  var h = key and t.max
+proc intSetPut[A](t: var PackedSet[A], key: PsInt[A]): Trunk[A] =
+  var h = firstTry(key, t.max)
   var perturb = key
   while t.data[h] != nil:
     if t.data[h].key == key:
@@ -101,7 +116,7 @@ proc intSetPut[A](t: var PackedSet[A], key: int): Trunk =
     h = nextTry(h, t.max, perturb)
   if mustRehash(t): intSetEnlarge(t)
   inc(t.counter)
-  h = key and t.max
+  h = firstTry(key, t.max)
   perturb = key
   while t.data[h] != nil: h = nextTry(h, t.max, perturb)
   assert t.data[h] == nil
@@ -111,13 +126,13 @@ proc intSetPut[A](t: var PackedSet[A], key: int): Trunk =
   t.head = result
   t.data[h] = result
 
-proc bitincl[A](s: var PackedSet[A], key: int) {.inline.} =
-  var t = intSetPut(s, key shr TrunkShift)
+proc bitincl[A](s: var PackedSet[A], key: PsInt[A]) {.inline.} =
+  var t = intSetPut[A](s, key shr TrunkShift)
   var u = key and TrunkMask
   t.bits[u shr IntShift] = t.bits[u shr IntShift] or
       (BitScalar(1) shl (u and IntMask))
 
-proc exclImpl[A](s: var PackedSet[A], key: int) =
+proc exclImpl[A](s: var PackedSet[A], key: PsInt[A]) =
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
       if s.a[i] == key:
@@ -125,7 +140,7 @@ proc exclImpl[A](s: var PackedSet[A], key: int) =
         dec(s.elems)
         return
   else:
-    var t = packedSetGet(s, key shr TrunkShift)
+    var t = packedSetGet[A](s, key shr TrunkShift)
     if t != nil:
       var u = key and TrunkMask
       t.bits[u shr IntShift] = t.bits[u shr IntShift] and
@@ -203,11 +218,11 @@ proc contains*[A](s: PackedSet[A], key: A): bool =
   if s.elems <= s.a.len:
     result = false
     for i in 0..<s.elems:
-      if s.a[i] == ord(key): return true
+      if s.a[i] == toRaw(key): return true
   else:
-    var t = packedSetGet(s, ord(key) shr TrunkShift)
+    var t = packedSetGet[A](s, toRaw(key) shr TrunkShift)
     if t != nil:
-      var u = ord(key) and TrunkMask
+      var u = toRaw(key) and TrunkMask
       result = (t.bits[u shr IntShift] and
                 (BitScalar(1) shl (u and IntMask))) != 0
     else:
@@ -230,18 +245,18 @@ proc incl*[A](s: var PackedSet[A], key: A) =
 
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      if s.a[i] == ord(key): return
+      if s.a[i] == toRaw(key): return
     if s.elems < s.a.len:
-      s.a[s.elems] = ord(key)
+      s.a[s.elems] = toRaw(key)
       inc(s.elems)
       return
     newSeq(s.data, InitIntSetSize)
     s.max = InitIntSetSize - 1
     for i in 0..<s.elems:
-      bitincl(s, s.a[i])
+      bitincl[A](s, s.a[i])
     s.elems = s.a.len + 1
     # fall through:
-  bitincl(s, ord(key))
+  bitincl[A](s, toRaw(key))
 
 proc incl*[A](s: var PackedSet[A], other: PackedSet[A]) =
   ## Includes all elements from `other` into `s`.
@@ -295,18 +310,18 @@ proc containsOrIncl*[A](s: var PackedSet[A], key: A): bool =
 
   if s.elems <= s.a.len:
     for i in 0..<s.elems:
-      if s.a[i] == ord(key):
+      if s.a[i] == toRaw(key):
         return true
     if s.elems < s.a.len:
-      s.a[s.elems] = ord(key)
+      s.a[s.elems] = toRaw(key)
       inc(s.elems)
     else:
       incl(s, key)
     result = false
   else:
-    var t = packedSetGet(s, ord(key) shr TrunkShift)
+    var t = packedSetGet[A](s, toRaw(key) shr TrunkShift)
     if t != nil:
-      var u = ord(key) and TrunkMask
+      var u = toRaw(key) and TrunkMask
       result = (t.bits[u shr IntShift] and BitScalar(1) shl (u and IntMask)) != 0
       if not result:
         t.bits[u shr IntShift] = t.bits[u shr IntShift] or
@@ -331,7 +346,7 @@ proc excl*[A](s: var PackedSet[A], key: A) =
     a.excl(99)
     assert len(a) == 0
 
-  exclImpl[A](s, ord(key))
+  exclImpl[A](s, toRaw(key))
 
 proc excl*[A](s: var PackedSet[A], other: PackedSet[A]) =
   ## Excludes all elements from `other` from `s`.
@@ -383,7 +398,7 @@ proc missingOrExcl*[A](s: var PackedSet[A], key: A): bool =
     assert a.missingOrExcl(5) == true
 
   var count = s.len
-  exclImpl(s, ord(key))
+  exclImpl[A](s, toRaw(key))
   result = count == s.len
 
 proc clear*[A](result: var PackedSet[A]) =
@@ -432,11 +447,11 @@ proc `=copy`*[A](dest: var PackedSet[A], src: PackedSet[A]) =
 
     var it = src.head
     while it != nil:
-      var h = it.key and dest.max
+      var h = firstTry(it.key, dest.max)
       var perturb = it.key
       while dest.data[h] != nil: h = nextTry(h, dest.max, perturb)
       assert dest.data[h] == nil
-      var n: Trunk
+      var n: Trunk[A]
       new(n)
       n.next = dest.head
       n.key = it.key
