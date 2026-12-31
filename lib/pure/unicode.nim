@@ -345,6 +345,8 @@ proc runeOffset*(s: openArray[char], pos: Natural, start: Natural = 0): int =
   var
     i = 0
     o = start
+  if pos > 0 and o >= s.len:
+    return -1
   while i < pos:
     o += runeLenAt(s, o)
     if o >= s.len:
@@ -424,17 +426,17 @@ proc runeSubStr*(s: openArray[char], pos: int, len: int = int.high): string =
     doAssert(runeSubStr(s, -6, 3) == "10,")
 
   if pos < 0:
-    let (o, rl) = runeReverseOffset(s, -pos)
-    if len >= rl:
-      result = s.substr(o, s.high)
-    elif len < 0:
-      let e = rl + len
-      if e < 0:
-        result = ""
-      else:
-        result = s.substr(o, runeOffset(s, e-(rl+pos), o)-1)
+    let (revOffset, runeCount) = runeReverseOffset(s, -pos)
+    # `revOffset` is negative when `pos` reaches back past the start of `s`
+    let o = max(revOffset, 0)
+    let count = if len < 0: runeCount + len - max(runeCount + pos, 0) else: len
+    if count <= 0:
+      result = ""
     else:
-      result = s.substr(o, runeOffset(s, len, o)-1)
+      var e = runeOffset(s, count, o)
+      if e < 0:
+        e = s.len
+      result = s.substr(o, e-1)
   else:
     let o = runeOffset(s, pos)
     if o < 0:
