@@ -2421,16 +2421,6 @@ proc bindHookToType(c: PContext; s: PSym; n: PNode; op: TTypeAttachedOp;
     discard "forward declared hook"
   elif ao.isNil and not checkedForDestructor(obj):
     setAttachedOp(c.graph, c.module.position, obj, op, s)
-    if obj.typeInst == nil and genericRoot(obj) != nil:
-      # an instance gets the hooks of its generic when it is created, so the
-      # instances that are older than the hook have to get it here:
-      for inst in typeInstCacheItems(c.graph, obj.sym):
-        let t = inst.skipTypes({tyGenericInst, tyAlias, tySink})
-        if t.kind == obj.kind and t.typeInst == inst and
-            getAttachedOp(c.graph, t, op) == nil:
-          setAttachedOp(c.graph, c.module.position, t, op, s)
-          inst.inclDerived {tfHasAsgn}
-          t.inclDerived {tfHasAsgn}
   else:
     prevDestructor(c, op, ao, obj, n.info)
   if obj.owner.getModule != s.getModule:

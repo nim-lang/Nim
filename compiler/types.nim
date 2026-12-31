@@ -340,6 +340,7 @@ proc containsGarbageCollectedRef*(typ: PType): bool =
   # things that are garbage-collected)
   result = searchTypeFor(typ, isGCRef)
 
+proc genericRoot*(t: PType): PType
 proc hasHooks(t: PType; marker: var IntSet): bool
 
 proc fieldsHaveHooks(n: PNode; marker: var IntSet): bool =
@@ -360,6 +361,9 @@ proc hasHooks(t: PType; marker: var IntSet): bool =
   # `createTypeBoundOps` settled the flag, a hook that comes later is an error:
   if tfCheckedForDestructor in t.flags: return
   if containsOrIncl(marker, t.id): return
+  # the hook of a generic can be declared after `t` was instantiated:
+  let root = genericRoot(t)
+  if root != nil and tfHasAsgn in root.flags: return true
   case t.kind
   of tyObject:
     result = (t.baseClass != nil and hasHooks(t.baseClass.skipTypes(skipPtrs), marker)) or
