@@ -1919,6 +1919,8 @@ proc typeSectionRightSidePass(c: PContext, n: PNode) =
       elif t != s.typ and (s.typ == nil or s.typ.kind != tyAlias):
         # this can happen for e.g. tcan_alias_specialised_generic:
         assignType(s.typ, t)
+        # `assignType` copies `tfCheckedForDestructor`, but not the hooks:
+        copyTypeProps(c.graph, c.idgen.module, s.typ, t)
         #debug s.typ
       s.ast = a
       popOwner(c)
