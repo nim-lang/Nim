@@ -59,14 +59,14 @@ proc wrapWords*(s: string, maxLineWidth = 80,
           while k < j - i:
             if spaceLeft <= 0:
               spaceLeft = maxLineWidth
-              result.add newLine
+              if result.len > 0: result.add newLine
             dec spaceLeft
             let L = graphemeLen(s, k+i)
             for m in 0 ..< L: result.add s[i+k+m]
             inc k, L
         else:
           spaceLeft = maxLineWidth - wlen
-          result.add(newLine)
+          if result.len > 0: result.add(newLine)
           for k in i..<j: result.add(s[k])
       else:
         spaceLeft = spaceLeft - wlen

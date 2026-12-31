@@ -55,3 +55,14 @@ block: # a long word that follows a separator filling the line exactly is split 
 
 block: # a long word is split after a separator that leaves one column, the separator is kept
   doAssert "abc defghijklm".wrapWords(5) == "abc d\nefghi\njklm"
+
+block: # the result does not start with a line break when the first word does not fit
+  doAssert "abcdefgh ij".wrapWords(5, splitLongWords = false) == "abcdefgh\nij"
+  doAssert "abcdefgh ijklmnop q".wrapWords(5, splitLongWords = false) == "abcdefgh\nijklmnop\nq"
+  doAssert "abcdefgh".wrapWords(5, splitLongWords = false, newLine = "<br>") == "abcdefgh"
+  # leading separators are dropped like the separators at any other line break
+  doAssert "   abcd ef".wrapWords(5) == "abcd\nef"
+  doAssert " abcdefgh".wrapWords(5, splitLongWords = false) == "abcdefgh"
+  doAssert "     abcdefgh".wrapWords(5) == "abcde\nfgh"
+  # leading separators that leave at least one column are kept
+  doAssert "    abcdefgh".wrapWords(5) == "    a\nbcdef\ngh"
