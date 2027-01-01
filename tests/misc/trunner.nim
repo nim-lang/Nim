@@ -227,9 +227,11 @@ sub/mmain.idx""", context
       doAssert exitCode == 1, output
       check2 "'--' cannot be combined with a project filename"
 
-    let (output, exitCode) = execCmdEx(fmt"{nim} check --hints:off --", input = "static: echo 42")
-    doAssert exitCode == 0, output
-    check2 "42"
+    for args in ["--", "-- -"]:
+      let (output, exitCode) = execCmdEx(fmt"{nim} check --hints:off {args}",
+                                         input = "static: echo 42")
+      doAssert exitCode == 0, output
+      check2 "42"
 
   block: # nim doc --backend:$backend --doccmd:$cmd
     # test for https://github.com/nim-lang/Nim/issues/13129
