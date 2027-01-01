@@ -177,6 +177,10 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `std/asyncnet` adds `await socket.closeGracefully()` to send the TLS
+  `close_notify` alert before closing the connection. `socket.close()` still
+  closes immediately.
+
 - `system` defines `/` for two `int64` operands, so `int64` division compiles
   on the JS backend, where `int` is 32 bits.
 

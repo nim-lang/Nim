@@ -143,3 +143,10 @@ proc main() {.async.} =
   doAssert not handled
 
 waitFor main()
+
+block: # bug #27216
+  let socket = newAsyncSocket()
+  waitFor socket.closeGracefully()
+  doAssert socket.isClosed
+  waitFor socket.closeGracefully()
+  doAssert socket.isClosed
