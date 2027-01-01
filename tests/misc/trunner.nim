@@ -216,6 +216,21 @@ sub/mmain.idx""", context
         check output == expected
         doAssert exitCode == 0
 
+  block: # bug #20310
+    for args in ["c -r --:anyinput zero.nim", "check --errorMax:0 --=anyinput"]:
+      let (output, exitCode) = execCmdEx(fmt"{nim} --hints:off {args}")
+      doAssert exitCode == 1, output
+      check2 "'--' does not take a value"
+
+    for args in ["check -- zero.nim", "-- script.nims"]:
+      let (output, exitCode) = execCmdEx(fmt"{nim} --hints:off {args}")
+      doAssert exitCode == 1, output
+      check2 "'--' cannot be combined with a project filename"
+
+    let (output, exitCode) = execCmdEx(fmt"{nim} check --hints:off --", input = "static: echo 42")
+    doAssert exitCode == 0, output
+    check2 "42"
+
   block: # nim doc --backend:$backend --doccmd:$cmd
     # test for https://github.com/nim-lang/Nim/issues/13129
     # test for https://github.com/nim-lang/Nim/issues/13891
