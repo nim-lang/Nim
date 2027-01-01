@@ -38,6 +38,9 @@ template afterThreadRuns() =
     # YRC: spill this thread's candidate roots so its garbage remains
     # collectible after the thread is gone
     nimYrcThreadTeardown()
+  when declared(nimOrcThreadTeardown):
+    # ORC: collect this thread's candidate roots and free their buffer
+    nimOrcThreadTeardown()
 
 proc onThreadDestruction*(handler: proc () {.closure, gcsafe, raises: [].}) =
   ## Registers a *thread local* handler that is called at the thread's

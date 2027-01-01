@@ -555,6 +555,17 @@ proc GC_fullCollect* =
     epochStart = high(int) # the next collection starts a new epoch
   collectCycles()
 
+proc nimOrcThreadTeardown() =
+  ## Called when a thread exits (threadimpl): `roots` is thread local, so
+  ## nobody else can process the candidates or free the buffer.
+  if roots.len > 0 and rootsThreshold != high(int): # not GC_disableOrc'ed
+    GC_fullCollect()
+  # Destructors run by the collection can register new roots. These cells can
+  # outlive the thread, so they must not keep an index into the freed buffer.
+  for i in 0 ..< roots.len:
+    roots.d[i][0].rootIdx = 0
+  deinit roots
+
 proc GC_enableMarkAndSweep*() =
   ## For `--mm:orc` an alias for `GC_enableOrc`.
   GC_enableOrc()
