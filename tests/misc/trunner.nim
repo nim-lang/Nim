@@ -227,6 +227,12 @@ sub/mmain.idx""", context
       doAssert exitCode == 1, output
       check2 "'--' cannot be combined with a project filename"
 
+    for args in ["--:anyinput", "-- zero.nim"]:
+      let cmd = fmt"{nim} check --hints:off --def:zero.nim,1,1 {args}"
+      let (output, exitCode) = execCmdEx(cmd, input = "static: echo 42")
+      doAssert exitCode == 1, output
+      doAssert "42" notin output, output
+
     for args in ["--", "-- -"]:
       let (output, exitCode) = execCmdEx(fmt"{nim} check --hints:off {args}",
                                          input = "static: echo 42")

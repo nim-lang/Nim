@@ -1378,7 +1378,7 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
     processOnOffSwitchG(conf, {optEnableDeepCopy}, arg, pass, info)
   of "": # `--` parses as an empty long option key
     if arg.len > 0:
-      liMessage(conf, info, errGenerated, "'--' does not take a value", doAbort, instLoc())
+      fatal(conf, info, "'--' does not take a value")
     handleStdinInput(conf)
   of "nilseqs", "nilchecks", "symbol", "taintmode", "cs", "deadcodeelim": warningOptionNoop(switch)
   of "nimmainprefix": conf.nimMainPrefix = arg
@@ -1410,8 +1410,7 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
   let isNimScript = p.key.endsWith(".nims")
   if pass == passCmd1 and config.projectIsStdin and p.key != "-" and
       (argsCount == 1 or (argsCount == 0 and isNimScript)):
-    liMessage(config, gCmdLineInfo, errGenerated,
-      "'--' cannot be combined with a project filename", doAbort, instLoc())
+    fatal(config, gCmdLineInfo, "'--' cannot be combined with a project filename")
   if argsCount == 0:
     # nim filename.nims  is the same as "nim e filename.nims":
     if isNimScript:
