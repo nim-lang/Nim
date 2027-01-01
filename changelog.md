@@ -198,6 +198,12 @@ parameter and result types, not just their source-level shape. Use
   example names containing `:`, spaces or control characters) with
   `ValueError` instead of sending a malformed header line.
 
+- `httpclient` no longer sends the credentials of a proxy to the origin server:
+  the `Proxy-Authorization` header is only added to requests that the HTTP proxy
+  itself reads, not to those made through a `socks5h` proxy or a `CONNECT`
+  tunnel. Requests made through a `socks5h` proxy now also use the plain path
+  as the request target instead of the absolute URL.
+
 - Added `system.readRawDataStable`, a companion to `readRawData` that returns a
   raw `ptr UncheckedArray[char]` into a string's character data which stays valid
   across moves and copies of the string value. It is available under every string
