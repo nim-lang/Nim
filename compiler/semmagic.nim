@@ -67,6 +67,10 @@ proc semSubscript(c: PContext, n: PNode, flags: TExprFlags, afterOverloading = f
 proc semArrGet(c: PContext; n: PNode; flags: TExprFlags): PNode =
   result = newNodeI(nkBracketExpr, n.info)
   for i in 1..<n.len: result.add(n[i])
+  if result.len == 2 and result[1].kind in {nkHiddenStdConv, nkHiddenSubConv}:
+    # `[]`(a: array[Idx, T]; i: int) converted the index to `int`, but the
+    # builtin subscript wants the index type of the array
+    result[1] = result[1][1]
   result = semSubscript(c, result, flags, afterOverloading = true)
   if result.isNil:
     let x = copyTree(n)
