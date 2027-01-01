@@ -142,6 +142,8 @@ type
                                             # first module that included it
     importStack*: seq[FileIndex]  # The current import stack. Used for detecting recursive
                                   # module dependencies.
+    compilesDepth*: int # > 0 while the operand of a `compiles` is checked
+    failedModules*: IntSet # modules with errors that only a `compiles` noticed
     cycleGroups*: Table[FileIndex, FileIndex]
       ## the modules that belong to a group of modules connected by
       ## `import m {.cyclic.}`, mapped to the module the group was entered by
@@ -1066,6 +1068,7 @@ proc initModuleGraphFields(result: ModuleGraph) =
   result.importDeps = initTable[FileIndex, seq[FileIndex]]()
   result.ifaces = @[]
   result.importStack = @[]
+  result.failedModules = initIntSet()
   result.cycleGroups = initTable[FileIndex, FileIndex]()
   result.inclToMod = initTable[FileIndex, FileIndex]()
   result.owners = @[]
@@ -1099,6 +1102,8 @@ proc resetAllModules*(g: ModuleGraph) =
   g.deps = initIntSet()
   g.ifaces = @[]
   g.importStack = @[]
+  g.compilesDepth = 0
+  g.failedModules = initIntSet()
   g.inclToMod = initTable[FileIndex, FileIndex]()
   g.usageSym = nil
   g.owners = @[]
