@@ -226,9 +226,9 @@ proc fillBodyObj(c: var TLiftCtx; n, body, x, y: PNode; enforceDefaultOp: bool, 
         result.add(branch)
 
     var emptyBranches = 0
-    if not c.freshBranch:
-      # in a fresh branch the selector is garbage: it must not be read before
-      # it is reset below
+    if c.kind != attachedWasMoved:
+      # For `attachedWasMoved` the object may be uninitialized (e.g. `sfNoInit`
+      # temporaries), so the selector must be reset before it is read.
       let caseStmt = genCaseStmt(c, n, x, y, localEnforceDefaultOp, emptyBranches)
       if emptyBranches != n.len-1:
         body.add(caseStmt)
