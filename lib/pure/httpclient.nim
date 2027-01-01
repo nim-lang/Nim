@@ -594,6 +594,8 @@ proc checkHeaderName(s: string) =
 
 proc generateHeaders(requestUrl: Uri, httpMethod: HttpMethod, headers: HttpHeaders,
                      proxy: Proxy): string =
+  ## `proxy` must be `nil` unless the proxy itself reads the request: its
+  ## credentials are added to the headers.
   # GET
   result = $httpMethod
   result.add ' '
@@ -1046,6 +1048,9 @@ proc startSsl(client: HttpClient | AsyncHttpClient, hostname: string) =
       client.socket.close()
       raise getCurrentException()
 
+proc isSocks5h(proxy: Proxy): bool =
+  cmpIgnoreCase(proxy.url.scheme, "socks5h") == 0
+
 proc socks5hHandshake(client: HttpClient | AsyncHttpClient,
                       url: Uri) {.multisync.} =
   var hasAuth = client.proxy.url.username != ""
@@ -1130,7 +1135,7 @@ proc newConnection(client: HttpClient | AsyncHttpClient,
       client.socket = await asyncnet.dial(connectionUrl.hostname, port)
     else: {.fatal: "Unsupported client type".}
 
-    if not client.proxy.isNil and client.proxy.url.scheme.toLowerAscii() == "socks5h":
+    if not client.proxy.isNil and client.proxy.isSocks5h:
       await socks5hHandshake(client, url)
       if isSsl: startSsl(client, url.hostname)
     else:
@@ -1288,8 +1293,12 @@ proc requestAux(client: HttpClient | AsyncHttpClient, url: Uri,
   if not newHeaders.hasKey("user-agent") and client.userAgent.len > 0:
     newHeaders["User-Agent"] = client.userAgent
 
-  let headerString = generateHeaders(url, httpMethod, newHeaders,
-                                     client.proxy)
+  # Through a SOCKS5 proxy or a CONNECT tunnel the request is read by the origin
+  # server, not by the proxy: it must not get the credentials of the proxy.
+  let requestProxy =
+    if client.proxy.isNil or client.proxy.isSocks5h or url.scheme == "https": nil
+    else: client.proxy
+  let headerString = generateHeaders(url, httpMethod, newHeaders, requestProxy)
   await client.socket.send(headerString)
 
   if data.len > 0:
