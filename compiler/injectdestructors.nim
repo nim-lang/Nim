@@ -644,7 +644,7 @@ proc passCopyToSink(n: PNode; c: var Con; s: var Scope; hint = true; inConstr = 
   let op = getAttachedOp(c.graph, typ, attachedDup)
   let useDup = op != nil and tfHasOwned notin typ.flags and not vmManagesItself(c, op, typ)
   let tmp = if useDup and inConstr.kind != notField: nil
-            else: c.getTemp(s, nTyp, n.info, needsInit = false)
+            else: c.getTemp(s, nTyp, n.info, needsInit = not useDup)
   if useDup:
     if sfError in op.flags:
       c.checkForErrorPragma(nTyp, n, "=dup", op = op)
