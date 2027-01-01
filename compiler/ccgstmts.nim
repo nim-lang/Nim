@@ -246,7 +246,7 @@ proc blockLeaveActions(p: BProc, howManyTrys, howManyExcepts: int, isReturnStmt 
   # Deals with issues faced when jumping out of try/except/finally stmts.
 
   var stack = newSeq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
-                           label: Natural]](0)
+                           hidden: bool, label: Natural]](0)
 
   inc p.withinBlockLeaveActions
   for i in 1..howManyTrys:
@@ -1242,7 +1242,7 @@ proc genTryCpp(p: BProc, t: PNode, d: var TLoc) =
   lineCg(p, cpsLocals, "std::exception_ptr T$1_;$n", [etmp])
 
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, false, hasExceptBranches(t), 0.Natural))
+  p.nestedTryStmts.add((fin, false, hasExceptBranches(t), t.kind == nkHiddenTryStmt, 0.Natural))
 
   if fin != nil:
     # C++ does not let sibling catch clauses catch each other's throws, so an
@@ -1462,7 +1462,7 @@ proc genTryGoto(p: BProc; t: PNode; d: var TLoc) =
   let lab = p.labels
   let hasExcept = t.secondSon.kind == nkExceptBranch
   if hasExcept: inc p.withinTryWithExcept
-  p.nestedTryStmts.add((fin, false, hasExcept, Natural lab))
+  p.nestedTryStmts.add((fin, false, hasExcept, t.kind == nkHiddenTryStmt, Natural lab))
 
   p.flags.incl nimErrorFlagAccessed
 
@@ -1680,7 +1680,8 @@ proc genTrySetjmp(p: BProc, t: PNode, d: var TLoc) =
     initElifBranch(p.s(cpsStmts), nonQuirkyIf, removeSinglePar(
       cOp(Equal, dotField(safePoint, "status"), cIntValue(0))))
   let fin = if t.lastSon.kind == nkFinally: t.lastSon else: nil
-  p.nestedTryStmts.add((fin, quirkyExceptions, hasExceptBranches(t), 0.Natural))
+  p.nestedTryStmts.add((fin, quirkyExceptions, hasExceptBranches(t),
+                        t.kind == nkHiddenTryStmt, 0.Natural))
   genTryBody(p, t, d)
   var quirkyIf = default(IfBuilder)
   var quirkyScope = default(ScopeBuilder)

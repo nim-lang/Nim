@@ -89,6 +89,13 @@ proc locationEscapes(p: BProc; le: PNode; inTryStmt: bool): bool =
       # cannot analyse the location; assume the worst
       return true
 
+proc withinUserTry(p: BProc): bool =
+  ## Whether we are in a 'try' statement the user wrote. The ones injected for
+  ## destructor calls have no code that could observe a half written local.
+  result = false
+  for x in p.nestedTryStmts:
+    if not x.hidden: return true
+
 proc preventNrvo(p: BProc; dest, le, ri: PNode): bool =
   result = false
   if le != nil:
@@ -97,7 +104,7 @@ proc preventNrvo(p: BProc; dest, le, ri: PNode): bool =
     # we use the weaker 'canRaise' here in order to prevent too many
     # annoying warnings, see #14514
     if canRaise(ri.firstSon) and
-        locationEscapes(p, le, p.nestedTryStmts.len > 0):
+        locationEscapes(p, le, withinUserTry(p)):
       message(p.config, le.info, warnObservableStores, $le)
   # bug #19613 prevent dangerous aliasing too:
   if dest != nil and dest != le:

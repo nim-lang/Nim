@@ -76,7 +76,7 @@ type
     lastLineInfo*: TLineInfo  # to avoid generating excessive 'nimln' statements
     currLineInfo*: TLineInfo  # AST codegen will make this superfluous
     nestedTryStmts*: seq[tuple[fin: PNode, inExcept: bool, hasExcept: bool,
-                              label: Natural]]
+                              hidden: bool, label: Natural]]
                               # in how many nested try statements we are
                               # (the vars must be volatile then)
                               # `inExcept` is true when we are in the except part of a try block.
@@ -86,6 +86,8 @@ type
                               # the user wrote and for the ones injected for destructor calls
                               # alike, which is why no codegen logic here distinguishes
                               # `nkHiddenTryStmt` from `nkTryStmt`.
+                              # `hidden` is true for an injected `try/finally`. It is only
+                              # used for the `ObservableStores` warning.
     finallySafePoints*: seq[Rope]  # For correctly cleaning up exceptions when
                                    # using return in finally statements
     labels*: Natural          # for generating unique labels in the C proc
