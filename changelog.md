@@ -172,6 +172,11 @@ parameter and result types, not just their source-level shape. Use
   for an empty short-option key must handle `cmdArgument` instead; `-` as an
   option value is unchanged.
 
+- In NimScript `commandLineParams` from `std/cmdline` and `std/os` now returns only
+  the arguments that follow the script, as `std/parseopt` already did, instead of the
+  compiler's entire command line. For an implicitly evaluated script like `config.nims`
+  it is empty; use `paramCount` and `paramStr` to inspect the switches
+  that were passed to the compiler.
 
 ## Standard library additions and changes
 

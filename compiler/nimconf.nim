@@ -277,7 +277,11 @@ proc loadConfigs*(cfg: RelativeFile; cache: IdentCache; conf: ConfigRef; idgen: 
     if s == nil and fileExists(p): s = llStreamOpen(p, fmRead)
     if s != nil:
       conf.configFiles.add(p)
-      runNimScript(cache, p, idgen, freshDefines = false, conf, s)
+      # Only the script that is the project itself gets the arguments. For
+      # `nim c -r m.nim args` they belong to the program, not to `m.nims`:
+      let scriptArgs = if isMain and p == conf.projectFull: conf.scriptArgs
+                       else: @[]
+      runNimScript(cache, p, idgen, freshDefines = false, conf, s, scriptArgs)
 
   if optSkipSystemConfigFile notin conf.globalOptions:
     readConfigFile(getSystemConfigPath(conf, cfg))

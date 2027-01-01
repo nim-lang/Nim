@@ -32,7 +32,8 @@ proc listDirs(a: VmArgs, filter: set[PathComponent]) =
   setResult(a, result)
 
 proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
-              graph: ModuleGraph; idgen: IdGenerator): PEvalContext =
+              graph: ModuleGraph; idgen: IdGenerator;
+              scriptArgs: seq[string] = @[]): PEvalContext =
   # For Nimble we need to export 'setupVM'.
   result = newCtx(module, cache, graph, idgen)
   result.mode = emRepl
@@ -147,6 +148,11 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
     setResult(a, os.paramStr(int a.getInt 0))
   cbconf paramCount:
     setResult(a, os.paramCount())
+  result.registerCallback "stdlib.cmdline.commandLineParams",
+    proc (a: VmArgs) =
+      # unlike `paramStr` and `paramCount`, which are the compiler's raw command
+      # line, these are only the arguments after the script:
+      setResult(a, scriptArgs)
   cbconf cmpIgnoreStyle:
     setResult(a, strutils.cmpIgnoreStyle(a.getString 0, a.getString 1))
   cbconf cmpIgnoreCase:
@@ -196,7 +202,8 @@ proc setupVM*(module: PSym; cache: IdentCache; scriptName: string;
 
 proc runNimScript*(cache: IdentCache; scriptName: AbsoluteFile;
                    idgen: IdGenerator;
-                   freshDefines=true; conf: ConfigRef, stream: PLLStream) =
+                   freshDefines=true; conf: ConfigRef, stream: PLLStream;
+                   scriptArgs: seq[string] = @[]) =
   # Scripts can change the working directory and filesystem while the compiler
   # is running. Their lookups are uncached; discard the preceding snapshot too.
   defer: conf.resetPathCache()
@@ -221,7 +228,7 @@ proc runNimScript*(cache: IdentCache; scriptName: AbsoluteFile;
 
   var m = graph.makeModule(scriptName)
   incl(m, sfMainModule)
-  var vm = setupVM(m, cache, scriptName.string, graph, idgen)
+  var vm = setupVM(m, cache, scriptName.string, graph, idgen, scriptArgs)
   graph.vm = vm
 
   graph.setPipeLinePass(EvalPass)

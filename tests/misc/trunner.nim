@@ -326,6 +326,27 @@ tests/newconfig/bar/mfoo.nims""".splitLines
       expected.add &"Hint: used config file '{b}' [Conf]\n"
     doAssert outp.endsWith expected, outp & "\n" & expected
 
+  block: # bug #23554, NimScript: `commandLineParams` are the script's arguments
+    let dir = testsDir / "newconfig/cmdline"
+    let script = dir / "tcmdline.nims"
+    template checkParams(args, expected: string) =
+      let (outp, exitCode) = execCmdEx(nim & " " & args)
+      doAssert exitCode == 0, outp
+      doAssert outp == expected, args & "\n" & outp
+    const ab = "@[\"a b\", \"--c:d\", \"x.nims\"]\n"
+    let args = "\"a b\" --c:d x.nims"
+    checkParams(fmt"e --hints:off {script} {args}", ab)
+    checkParams(fmt"--hints:off {script} {args}", ab)
+    checkParams(fmt"e --hints:off {script}", "@[]\n")
+    # a switch that ends in `.nims` is not the script:
+    checkParams(fmt"e --hints:off -d:foo=x.nims {script} {args}", ab)
+    # the script does not need the `.nims` extension:
+    checkParams(fmt"e --hints:off {dir}/script.customext {args}", ab)
+    # an implicitly run `config.nims` has no arguments but sees the raw ones:
+    checkParams(fmt"check --hints:off -d:foo {dir}/implicit/m.nim", "@[]\n")
+    # also if it is run on behalf of another script, which does get them:
+    checkParams(fmt"e --hints:off -d:foo {dir}/implicit/other.nims {args}", "@[]\n" & ab)
+
   block: # bug #8219
     let file = "tests/newconfig/mconfigcheck.nims"
     let cmd = fmt"{nim} check --hints:off {file}"

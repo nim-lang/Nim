@@ -1412,6 +1412,7 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
       incl(config.globalOptions, optWasNimscript)
       config.projectName = unixToNativePath(p.key)
       config.arguments = cmdLineRest(p)
+      config.scriptArgs = remainingArgs(p)
       result = true
     elif pass != passCmd2:
       setCommandEarly(config, p.key)
@@ -1434,6 +1435,7 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
         result = false
       else:
         config.arguments = cmdLineRest(p)
+        config.scriptArgs = remainingArgs(p)
         result = true
     else:
       result = false
