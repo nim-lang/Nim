@@ -1,5 +1,5 @@
 discard """
-  matrix: "--hints:off --mm:orc; --hints:off --mm:refc; --hints:off --mm:orc --exceptions:setjmp"
+  matrix: "--hints:off --mm:orc; --hints:off --mm:refc; --hints:off --mm:orc --exceptions:setjmp --backend:c"
   nimout: '''
 tobservablestores.nim(34, 5) Warning: observable stores to 'big' [ObservableStores]
 tobservablestores.nim(45, 7) Warning: observable stores to 'big' [ObservableStores]
