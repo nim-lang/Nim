@@ -285,6 +285,11 @@ when declared(paramCount) or defined(nimdoc):
     ## This returns **only** the parameters. If you want to get the application
     ## executable filename, call `getAppFilename() <os.html#getAppFilename>`_.
     ##
+    ## In NimScript these are the arguments that follow the script, for example
+    ## `@["a", "b"]` for `nim e script.nims a b`. For a script that is
+    ## evaluated implicitly, such as `config.nims`, the result is empty. Use
+    ## `paramCount` and `paramStr` to access the compiler's entire command line.
+    ##
     ## **Availability**: On Posix there is no portable way to get the command
     ## line from a DLL and thus the proc isn't defined in this environment. You
     ## can test for its availability with `declared()
@@ -306,8 +311,11 @@ when declared(paramCount) or defined(nimdoc):
     ##     # Do something else!
     ##   ```
     result = @[]
-    for i in 1..paramCount():
-      result.add(paramStr(i))
+    when defined(nimscript):
+      discard "implemented in compiler/scriptconfig.nim"
+    else:
+      for i in 1..paramCount():
+        result.add(paramStr(i))
 else:
   proc commandLineParams*(): seq[string] {.error:
   "commandLineParams() unsupported by dynamic libraries".} =

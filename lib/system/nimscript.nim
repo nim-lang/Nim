@@ -57,11 +57,13 @@ proc warningImpl(arg, orig: string) = discard
 proc hintImpl(arg, orig: string) = discard
 
 proc paramStr*(i: int): string =
-  ## Retrieves the `i`'th command line parameter.
+  ## Retrieves the `i`'th parameter of the compiler's entire command line. See
+  ## `commandLineParams <cmdline.html#commandLineParams>`_ for the arguments
+  ## that were passed to the script.
   builtin
 
 proc paramCount*(): int =
-  ## Retrieves the number of command line parameters.
+  ## Retrieves the number of parameters of the compiler's entire command line.
   builtin
 
 proc switch*(key: string, val="") =
