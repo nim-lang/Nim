@@ -1,54 +1,79 @@
 name: Nim Docs CI
 on:
   push:
-    paths:
-      - 'compiler/**.nim'
-      - 'config/nimdoc.cfg'
-      - 'doc/**.rst'
-      - 'doc/**.md'
-      - 'doc/nimdoc.css'
-      - 'lib/**.nim'
-      - 'nimdoc/testproject/expected/testproject.html'
-      - 'tools/dochack/dochack.nim'
-      - 'tools/kochdocs.nim'
-      - '.github/workflows/ci_docs.yml'
-      - 'koch.nim'
-
   pull_request:
-    # Run only on changes on these files.
-    paths:
-      - 'compiler/**.nim'
-      - 'config/nimdoc.cfg'
-      - 'doc/**.rst'
-      - 'doc/**.md'
-      - 'doc/nimdoc.css'
-      - 'lib/**.nim'
-      - 'nimdoc/testproject/expected/testproject.html'
-      - 'tools/dochack/dochack.nim'
-      - 'tools/kochdocs.nim'
-      - '.github/workflows/ci_docs.yml'
-      - 'koch.nim'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Says whether the change touches the documentation. This is a job and not a "paths:"
+  # filter under "on:", because a required check of a workflow that did not start keeps
+  # a pull request waiting forever.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs: ${{ steps.diff.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base=HEAD^1  # HEAD is the merge of the pull request into its target
+          else
+            base=$BEFORE
+            git fetch --depth=1 origin "$base" || true  # a new branch has none
+          fi
+          # Anything but "no difference" builds, also when there is nothing to compare with.
+          docs=true
+          if git diff --quiet "$base" HEAD -- \
+              'compiler/*.nim' \
+              'config/nimdoc.cfg' \
+              'doc/*.rst' \
+              'doc/*.md' \
+              'doc/nimdoc.css' \
+              'lib/*.nim' \
+              'nimdoc/testproject/expected/testproject.html' \
+              'tools/dochack/dochack.nim' \
+              'tools/kochdocs.nim' \
+              '.github/workflows/ci_docs.yml' \
+              'koch.nim'; then
+            docs=false
+          fi
+          echo "docs=$docs" | tee -a "$GITHUB_OUTPUT"
+
+  # The one check to require. "linux" and "windows" do not exist when "build" is skipped.
+  # always(): GitHub counts a skipped job as passed, so this one must run and fail itself.
+  docs:
+    needs: [changes, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          RESULTS: ${{ needs.changes.result }}, ${{ needs.build.result }}
+        run: |
+          echo "changes, build: $RESULTS"
+          [[ "$RESULTS" = "success, success" || "$RESULTS" = "success, skipped" ]]
+
   build:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
     strategy:
       fail-fast: false
       matrix:
-        target: [linux, windows, osx]
-        include:
-          - target: linux
-            os: ubuntu-22.04
-          - target: windows
-            os: windows-latest
-          - target: osx
-            os: macos-15
+        # macOS only for pushes to devel: GitHub often has no macOS machine free, and
+        # the test suite needs the ones there are. An "include:" would add osx back.
+        target: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/devel' && '["linux", "windows", "osx"]' || '["linux", "windows"]') }}
 
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON('{"linux":"ubuntu-22.04","windows":"windows-latest","osx":"macos-15"}')[matrix.target] }}
     timeout-minutes: 60 # refs bug #18178
 
     steps:
