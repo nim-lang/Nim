@@ -2271,12 +2271,15 @@ proc genNewSeq(p: PProc, n: PNode) =
     x.rdLoc, y.rdLoc, createVar(p, t, false)])
 
 proc genOrd(p: PProc, n: PNode, r: var TCompRes) =
-  case skipTypes(n[1].typ, abstractVar + abstractRange).kind
-  of tyEnum, tyInt..tyInt32, tyUInt..tyUInt32, tyChar: gen(p, n[1], r)
-  of tyInt64, tyUInt64:
-    if optJsBigInt64 in p.config.globalOptions:
-      unaryExpr(p, n, r, "", "Number($1)")
-    else: gen(p, n[1], r)
+  let kind = skipTypes(n[1].typ, abstractVar + abstractRange).kind
+  case kind
+  of tyInt..tyInt32, tyUInt8, tyUInt16, tyChar: gen(p, n[1], r)
+  of tyEnum, tyUInt, tyUInt32, tyInt64, tyUInt64:
+    if kind in {tyInt64, tyUInt64} and optJsBigInt64 in p.config.globalOptions:
+      # Narrow before converting to Number, which can lose low bits.
+      unaryExpr(p, n, r, "", "Number(BigInt.asIntN(32, $1))")
+    else:
+      unaryExpr(p, n, r, "", "(($1) | 0)")
   of tyBool: unaryExpr(p, n, r, "", "($1 ? 1 : 0)")
   else: internalError(p.config, n.info, "genOrd")
 
