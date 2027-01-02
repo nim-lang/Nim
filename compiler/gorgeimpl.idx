@@ -1,0 +1,3 @@
+nimTitle	gorgeimpl	gorgeimpl.html	module gorgeimpl		0
+nim	checkCommandAllowed	gorgeimpl.html#checkCommandAllowed,ConfigRef,string,TLineInfo	proc checkCommandAllowed(conf: ConfigRef; cmd: string; info: TLineInfo)		31
+nim	opGorge	gorgeimpl.html#opGorge,string,string,string,TLineInfo,ConfigRef	proc opGorge(cmd, input, cache: string; info: TLineInfo; conf: ConfigRef): (string,\n    int)		41

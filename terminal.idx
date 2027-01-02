@@ -1,0 +1,107 @@
+nimTitle	terminal	terminal.html	module std/terminal		0
+nim	ansiResetCode	terminal.html#ansiResetCode	const ansiResetCode		98
+nim	getCursorPos	terminal.html#getCursorPos	proc getCursorPos(): tuple[x, y: int]		235
+nim	terminalWidthIoctl	terminal.html#terminalWidthIoctl,openArray[int]	proc terminalWidthIoctl(fds: openArray[int]): int		278
+nim	terminalHeightIoctl	terminal.html#terminalHeightIoctl,openArray[int]	proc terminalHeightIoctl(fds: openArray[int]): int		287
+nim	terminalWidth	terminal.html#terminalWidth	proc terminalWidth(): int		298
+nim	terminalHeight	terminal.html#terminalHeight	proc terminalHeight(): int		328
+nim	terminalSize	terminal.html#terminalSize	proc terminalSize(): tuple[w, h: int]		362
+nim	hideCursor	terminal.html#hideCursor,File	proc hideCursor(f: File)		377
+nim	showCursor	terminal.html#showCursor,File	proc showCursor(f: File)		384
+nim	setCursorPos	terminal.html#setCursorPos,File,int,int	proc setCursorPos(f: File; x, y: int)		391
+nim	setCursorXPos	terminal.html#setCursorXPos,File,int	proc setCursorXPos(f: File; x: int)		400
+nim	cursorUp	terminal.html#cursorUp,File,int	proc cursorUp(f: File; count = 1)		432
+nim	cursorDown	terminal.html#cursorDown,File,int	proc cursorDown(f: File; count = 1)		445
+nim	cursorForward	terminal.html#cursorForward,File,int	proc cursorForward(f: File; count = 1)		458
+nim	cursorBackward	terminal.html#cursorBackward,File,int	proc cursorBackward(f: File; count = 1)		471
+nim	eraseLine	terminal.html#eraseLine,File	proc eraseLine(f: File)		515
+nim	eraseScreen	terminal.html#eraseScreen,File	proc eraseScreen(f: File)		541
+nim	resetAttributes	terminal.html#resetAttributes,File	proc resetAttributes(f: File)		569
+nim	styleBright	terminal.html#styleBright	Style.styleBright		583
+nim	styleDim	terminal.html#styleDim	Style.styleDim		583
+nim	styleItalic	terminal.html#styleItalic	Style.styleItalic		583
+nim	styleUnderscore	terminal.html#styleUnderscore	Style.styleUnderscore		583
+nim	styleBlink	terminal.html#styleBlink	Style.styleBlink		583
+nim	styleBlinkRapid	terminal.html#styleBlinkRapid	Style.styleBlinkRapid		583
+nim	styleReverse	terminal.html#styleReverse	Style.styleReverse		583
+nim	styleHidden	terminal.html#styleHidden	Style.styleHidden		583
+nim	styleStrikethrough	terminal.html#styleStrikethrough	Style.styleStrikethrough		583
+nim	Style	terminal.html#Style	enum Style		583
+nim	ansiStyleCode	terminal.html#ansiStyleCode,int	proc ansiStyleCode(style: int): string		594
+nim	ansiStyleCode	terminal.html#ansiStyleCode.t,Style	template ansiStyleCode(style: Style): string		597
+nim	ansiStyleCode	terminal.html#ansiStyleCode.t,static[Style]	template ansiStyleCode(style: static[Style]): string		601
+nim	setStyle	terminal.html#setStyle,File,set[Style]	proc setStyle(f: File; style: set[Style])		604
+nim	writeStyled	terminal.html#writeStyled,string,set[Style]	proc writeStyled(txt: string; style: set[Style] = {styleBright})		619
+nim	fgBlack	terminal.html#fgBlack	ForegroundColor.fgBlack		637
+nim	fgRed	terminal.html#fgRed	ForegroundColor.fgRed		637
+nim	fgGreen	terminal.html#fgGreen	ForegroundColor.fgGreen		637
+nim	fgYellow	terminal.html#fgYellow	ForegroundColor.fgYellow		637
+nim	fgBlue	terminal.html#fgBlue	ForegroundColor.fgBlue		637
+nim	fgMagenta	terminal.html#fgMagenta	ForegroundColor.fgMagenta		637
+nim	fgCyan	terminal.html#fgCyan	ForegroundColor.fgCyan		637
+nim	fgWhite	terminal.html#fgWhite	ForegroundColor.fgWhite		637
+nim	fg8Bit	terminal.html#fg8Bit	ForegroundColor.fg8Bit		637
+nim	fgDefault	terminal.html#fgDefault	ForegroundColor.fgDefault		637
+nim	ForegroundColor	terminal.html#ForegroundColor	enum ForegroundColor		637
+nim	bgBlack	terminal.html#bgBlack	BackgroundColor.bgBlack		649
+nim	bgRed	terminal.html#bgRed	BackgroundColor.bgRed		649
+nim	bgGreen	terminal.html#bgGreen	BackgroundColor.bgGreen		649
+nim	bgYellow	terminal.html#bgYellow	BackgroundColor.bgYellow		649
+nim	bgBlue	terminal.html#bgBlue	BackgroundColor.bgBlue		649
+nim	bgMagenta	terminal.html#bgMagenta	BackgroundColor.bgMagenta		649
+nim	bgCyan	terminal.html#bgCyan	BackgroundColor.bgCyan		649
+nim	bgWhite	terminal.html#bgWhite	BackgroundColor.bgWhite		649
+nim	bg8Bit	terminal.html#bg8Bit	BackgroundColor.bg8Bit		649
+nim	bgDefault	terminal.html#bgDefault	BackgroundColor.bgDefault		649
+nim	BackgroundColor	terminal.html#BackgroundColor	enum BackgroundColor		649
+nim	setForegroundColor	terminal.html#setForegroundColor,File,ForegroundColor	proc setForegroundColor(f: File; fg: ForegroundColor; bright = false)		664
+nim	setBackgroundColor	terminal.html#setBackgroundColor,File,BackgroundColor	proc setBackgroundColor(f: File; bg: BackgroundColor; bright = false)		693
+nim	ansiForegroundColorCode	terminal.html#ansiForegroundColorCode,ForegroundColor	proc ansiForegroundColorCode(fg: ForegroundColor; bright = false): string		722
+nim	ansiForegroundColorCode	terminal.html#ansiForegroundColorCode.t,static[ForegroundColor],static[bool]	template ansiForegroundColorCode(fg: static[ForegroundColor];\n                        bright: static[bool] = false): string		727
+nim	ansiForegroundColorCode	terminal.html#ansiForegroundColorCode,Color	proc ansiForegroundColorCode(color: Color): string		731
+nim	ansiForegroundColorCode	terminal.html#ansiForegroundColorCode.t,static[Color]	template ansiForegroundColorCode(color: static[Color]): string		735
+nim	ansiBackgroundColorCode	terminal.html#ansiBackgroundColorCode,Color	proc ansiBackgroundColorCode(color: Color): string		740
+nim	ansiBackgroundColorCode	terminal.html#ansiBackgroundColorCode.t,static[Color]	template ansiBackgroundColorCode(color: static[Color]): string		744
+nim	setForegroundColor	terminal.html#setForegroundColor,File,Color	proc setForegroundColor(f: File; color: Color)		749
+nim	setBackgroundColor	terminal.html#setBackgroundColor,File,Color	proc setBackgroundColor(f: File; color: Color)		754
+nim	isatty	terminal.html#isatty,File	proc isatty(f: File): bool		766
+nim	resetStyle	terminal.html#resetStyle	TerminalCmd.resetStyle		782
+nim	fgColor	terminal.html#fgColor	TerminalCmd.fgColor		782
+nim	bgColor	terminal.html#bgColor	TerminalCmd.bgColor		782
+nim	TerminalCmd	terminal.html#TerminalCmd	enum TerminalCmd		782
+nim	styledWrite	terminal.html#styledWrite.m,File,varargs[typed]	macro styledWrite(f: File; m: varargs[typed]): untyped		803
+nim	styledWriteLine	terminal.html#styledWriteLine.t,File,varargs[untyped]	template styledWriteLine(f: File; args: varargs[untyped])		832
+nim	styledEcho	terminal.html#styledEcho.t,varargs[untyped]	template styledEcho(args: varargs[untyped])		841
+nim	getch	terminal.html#getch	proc getch(): char		845
+nim	readPasswordFromStdin	terminal.html#readPasswordFromStdin,string,string	proc readPasswordFromStdin(prompt: string; password: var string): bool		890
+nim	readPasswordFromStdin	terminal.html#readPasswordFromStdin,string	proc readPasswordFromStdin(prompt = "password: "): string		905
+nim	hideCursor	terminal.html#hideCursor.t	template hideCursor()		912
+nim	showCursor	terminal.html#showCursor.t	template showCursor()		913
+nim	setCursorPos	terminal.html#setCursorPos.t,int,int	template setCursorPos(x, y: int)		914
+nim	setCursorXPos	terminal.html#setCursorXPos.t,int	template setCursorXPos(x: int)		915
+nim	cursorUp	terminal.html#cursorUp.t,int	template cursorUp(count = 1)		918
+nim	cursorDown	terminal.html#cursorDown.t,int	template cursorDown(count = 1)		919
+nim	cursorForward	terminal.html#cursorForward.t,int	template cursorForward(count = 1)		920
+nim	cursorBackward	terminal.html#cursorBackward.t,int	template cursorBackward(count = 1)		921
+nim	eraseLine	terminal.html#eraseLine.t	template eraseLine()		922
+nim	eraseScreen	terminal.html#eraseScreen.t	template eraseScreen()		923
+nim	setStyle	terminal.html#setStyle.t,set[Style]	template setStyle(style: set[Style])		924
+nim	setForegroundColor	terminal.html#setForegroundColor.t,ForegroundColor	template setForegroundColor(fg: ForegroundColor; bright = false)		926
+nim	setBackgroundColor	terminal.html#setBackgroundColor.t,BackgroundColor	template setBackgroundColor(bg: BackgroundColor; bright = false)		928
+nim	setForegroundColor	terminal.html#setForegroundColor.t,Color	template setForegroundColor(color: Color)		930
+nim	setBackgroundColor	terminal.html#setBackgroundColor.t,Color	template setBackgroundColor(color: Color)		932
+nim	resetAttributes	terminal.html#resetAttributes	proc resetAttributes()		934
+nim	isTrueColorSupported	terminal.html#isTrueColorSupported	proc isTrueColorSupported(): bool		940
+nim	enableTrueColors	terminal.html#enableTrueColors	proc enableTrueColors()		944
+nim	disableTrueColors	terminal.html#disableTrueColors	proc disableTrueColors()		977
+heading	Progress bar	terminal.html#progress-bar	 Progress bar		0
+heading	Playing with colorful and styled text	terminal.html#progress-bar-playing-with-colorful-and-styled-text	  Playing with colorful and styled text		0
+nimgrp	readpasswordfromstdin	terminal.html#readPasswordFromStdin-procs-all	proc		890
+nimgrp	setforegroundcolor	terminal.html#setForegroundColor-procs-all	proc		664
+nimgrp	setbackgroundcolor	terminal.html#setBackgroundColor-procs-all	proc		693
+nimgrp	ansiforegroundcolorcode	terminal.html#ansiForegroundColorCode-procs-all	proc		722
+nimgrp	resetattributes	terminal.html#resetAttributes-procs-all	proc		569
+nimgrp	ansistylecode	terminal.html#ansiStyleCode-templates-all	template		597
+nimgrp	setforegroundcolor	terminal.html#setForegroundColor-templates-all	template		926
+nimgrp	setbackgroundcolor	terminal.html#setBackgroundColor-templates-all	template		928
+nimgrp	ansiforegroundcolorcode	terminal.html#ansiForegroundColorCode-templates-all	template		727

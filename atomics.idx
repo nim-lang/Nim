@@ -1,0 +1,28 @@
+nimTitle	atomics	atomics.html	module std/atomics		0
+nim	MemoryOrderKind	atomics.html#MemoryOrderKind	enum MemoryOrderKind		79
+nim	MemoryOrder	atomics.html#MemoryOrder	type MemoryOrder		110
+nim	FailureOrder	atomics.html#FailureOrder	type FailureOrder		115
+nim	Atomic	atomics.html#Atomic	object Atomic		121
+nim	AtomicFlag	atomics.html#AtomicFlag	object AtomicFlag		125
+nim	load	atomics.html#load,Atomic[T],MemoryOrder	proc load[T](location: var Atomic[T]; order: MemoryOrder = moSequentiallyConsistent): T		153
+nim	store	atomics.html#store,Atomic[T],T,MemoryOrder	proc store[T](location: var Atomic[T]; desired: T;\n         order: MemoryOrder = moSequentiallyConsistent)		157
+nim	exchange	atomics.html#exchange,Atomic[T],T,MemoryOrder	proc exchange[T](location: var Atomic[T]; desired: T;\n            order: MemoryOrder = moSequentiallyConsistent): T		162
+nim	compareExchange	atomics.html#compareExchange,Atomic[T],T,T,MemoryOrder	proc compareExchange[T](location: var Atomic[T]; expected: var T; desired: T;\n                   order: MemoryOrder = moSequentiallyConsistent): bool		167
+nim	compareExchange	atomics.html#compareExchange,Atomic[T],T,T,MemoryOrder,FailureOrder	proc compareExchange[T](location: var Atomic[T]; expected: var T; desired: T;\n                   success: MemoryOrder; failure: FailureOrder): bool		173
+nim	compareExchangeWeak	atomics.html#compareExchangeWeak,Atomic[T],T,T,MemoryOrder	proc compareExchangeWeak[T](location: var Atomic[T]; expected: var T; desired: T;\n                       order: MemoryOrder = moSequentiallyConsistent): bool		178
+nim	compareExchangeWeak	atomics.html#compareExchangeWeak,Atomic[T],T,T,MemoryOrder,FailureOrder	proc compareExchangeWeak[T](location: var Atomic[T]; expected: var T; desired: T;\n                       success: MemoryOrder; failure: FailureOrder): bool		182
+nim	fetchAdd	atomics.html#fetchAdd,Atomic[T: SomeInteger],T,MemoryOrder	proc fetchAdd[T: SomeInteger](location: var Atomic[T]; value: T;\n                         order: MemoryOrder = moSequentiallyConsistent): T		189
+nim	fetchSub	atomics.html#fetchSub,Atomic[T: SomeInteger],T,MemoryOrder	proc fetchSub[T: SomeInteger](location: var Atomic[T]; value: T;\n                         order: MemoryOrder = moSequentiallyConsistent): T		194
+nim	fetchAnd	atomics.html#fetchAnd,Atomic[T: SomeInteger],T,MemoryOrder	proc fetchAnd[T: SomeInteger](location: var Atomic[T]; value: T;\n                         order: MemoryOrder = moSequentiallyConsistent): T		199
+nim	fetchOr	atomics.html#fetchOr,Atomic[T: SomeInteger],T,MemoryOrder	proc fetchOr[T: SomeInteger](location: var Atomic[T]; value: T;\n                        order: MemoryOrder = moSequentiallyConsistent): T		204
+nim	fetchXor	atomics.html#fetchXor,Atomic[T: SomeInteger],T,MemoryOrder	proc fetchXor[T: SomeInteger](location: var Atomic[T]; value: T;\n                         order: MemoryOrder = moSequentiallyConsistent): T		209
+nim	testAndSet	atomics.html#testAndSet,AtomicFlag,MemoryOrder	proc testAndSet(location: var AtomicFlag;\n           order: MemoryOrder = moSequentiallyConsistent): bool		216
+nim	clear	atomics.html#clear,AtomicFlag,MemoryOrder	proc clear(location: var AtomicFlag; order: MemoryOrder = moSequentiallyConsistent)		220
+nim	fence	atomics.html#fence,MemoryOrder	proc fence(order: MemoryOrder)		224
+nim	signalFence	atomics.html#signalFence,MemoryOrder	proc signalFence(order: MemoryOrder)		228
+nim	atomicInc	atomics.html#atomicInc,Atomic[T: SomeInteger],T	proc atomicInc[T: SomeInteger](location: var Atomic[T]; value: T = 1)		538
+nim	atomicDec	atomics.html#atomicDec,Atomic[T: SomeInteger],T	proc atomicDec[T: SomeInteger](location: var Atomic[T]; value: T = 1)		542
+nim	`+=`	atomics.html#+=,Atomic[T: SomeInteger],T	proc `+=`[T: SomeInteger](location: var Atomic[T]; value: T)		546
+nim	`-=`	atomics.html#-=,Atomic[T: SomeInteger],T	proc `-=`[T: SomeInteger](location: var Atomic[T]; value: T)		550
+nimgrp	compareexchange	atomics.html#compareExchange-procs-all	proc		167
+nimgrp	compareexchangeweak	atomics.html#compareExchangeWeak-procs-all	proc		178

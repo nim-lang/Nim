@@ -1,0 +1,6 @@
+nimTitle	hotcodereloading	hotcodereloading.html	module std/hotcodereloading		0
+nim	beforeCodeReload	hotcodereloading.html#beforeCodeReload.t,untyped	template beforeCodeReload(body: untyped)		47
+nim	afterCodeReload	hotcodereloading.html#afterCodeReload.t,untyped	template afterCodeReload(body: untyped)		48
+nim	hasModuleChanged	hotcodereloading.html#hasModuleChanged.t,typed	template hasModuleChanged(module: typed): bool		49
+nim	hasAnyModuleChanged	hotcodereloading.html#hasAnyModuleChanged	proc hasAnyModuleChanged(): bool		50
+nim	performCodeReload	hotcodereloading.html#performCodeReload.t	template performCodeReload()		51

@@ -1,0 +1,30 @@
+nimTitle	parseopt	parseopt.html	module std/parseopt		0
+nim	LaxMode	parseopt.html#LaxMode	CliMode.LaxMode		348
+nim	NimMode	parseopt.html#NimMode	CliMode.NimMode		348
+nim	GnuMode	parseopt.html#GnuMode	CliMode.GnuMode		348
+nim	CliMode	parseopt.html#CliMode	enum CliMode		348
+nim	cmdEnd	parseopt.html#cmdEnd	CmdLineKind.cmdEnd		371
+nim	cmdArgument	parseopt.html#cmdArgument	CmdLineKind.cmdArgument		371
+nim	cmdLongOption	parseopt.html#cmdLongOption	CmdLineKind.cmdLongOption		371
+nim	cmdShortOption	parseopt.html#cmdShortOption	CmdLineKind.cmdShortOption		371
+nim	CmdLineKind	parseopt.html#CmdLineKind	enum CmdLineKind		371
+nim	OptParser	parseopt.html#OptParser	object OptParser		376
+nim	initOptParser	parseopt.html#initOptParser,seq[string],set[char],seq[string],CliMode	proc initOptParser(cmdline: seq[string]; shortNoVal: set[char] = {};\n              longNoVal: seq[string] = @[]; mode: CliMode = NimMode): OptParser		477
+nim	initOptParser	parseopt.html#initOptParser,seq[string],set[char],seq[string],bool	proc initOptParser(cmdline: seq[string]; shortNoVal: set[char] = {};\n              longNoVal: seq[string] = @[]; allowWhitespaceAfterColon: bool): OptParser		504
+nim	initOptParser	parseopt.html#initOptParser,string,set[char],seq[string],CliMode	proc initOptParser(cmdline = ""; shortNoVal: set[char] = {};\n              longNoVal: seq[string] = @[]; mode: CliMode = NimMode): OptParser		522
+nim	initOptParser	parseopt.html#initOptParser,string,set[char],seq[string],bool	proc initOptParser(cmdline = ""; shortNoVal: set[char] = {};\n              longNoVal: seq[string] = @[]; allowWhitespaceAfterColon: bool): OptParser		553
+nim	next	parseopt.html#next,OptParser	proc next(p: var OptParser)		629
+nim	cmdLineRest	parseopt.html#cmdLineRest,OptParser	proc cmdLineRest(p: OptParser): string		717
+nim	remainingArgs	parseopt.html#remainingArgs,OptParser	proc remainingArgs(p: OptParser): seq[string]		732
+nim	getopt	parseopt.html#getopt.i,OptParser	iterator getopt(p: var OptParser): tuple[kind: CmdLineKind, key, val: string]		748
+nim	getopt	parseopt.html#getopt.i,seq[string],set[char],seq[string],CliMode	iterator getopt(cmdline: seq[string] = @[]; shortNoVal: set[char] = {};\n       longNoVal: seq[string] = @[]; mode: CliMode = NimMode): tuple[\n    kind: CmdLineKind, key, val: string]		786
+heading	Supported Syntax	parseopt.html#supported-syntax	 Supported Syntax		0
+heading	Parsing	parseopt.html#parsing	 Parsing		0
+heading	nimshortNoVal and nimlongNoVal	parseopt.html#nimshortnoval-and-nimlongnoval	 <tt class="docutils literal"><span class="pre"><span class="Identifier">shortNoVal</span></span></tt> and <tt class="docutils literal"><span class="pre"><span class="Identifier">longNoVal</span></span></tt>		0
+heading	Parser Modes	parseopt.html#parser-modes	 Parser Modes		0
+heading	Mode Differences	parseopt.html#parser-modes-mode-differences	  Mode Differences		0
+heading	Mode-Specific Behavior	parseopt.html#parser-modes-modeminusspecific-behavior	  Mode-Specific Behavior		0
+heading	Custom Rule Sets	parseopt.html#custom-rule-sets	 Custom Rule Sets		0
+heading	See also	parseopt.html#see-also	 See also		0
+nimgrp	initoptparser	parseopt.html#initOptParser-procs-all	proc		477
+nimgrp	getopt	parseopt.html#getopt-iterators-all	iterator		748
