@@ -71,10 +71,11 @@
 #    nodes to control finally exit behavior.
 #  - the iter body is wrapped into a
 #      var :tmp: Exception
+#      let :runningState = :state
 #      try:
 #       ...body...
 #      catch:
-#        :state = exceptionTable[:state]
+#        :state = exceptionTable[:runningState]
 #        if :state == 0: raise # No state that could handle exception
 #        :tmp = getCurrentException()
 #      pushCurrentException(:tmp)
@@ -104,8 +105,6 @@
 #
 # case :state
 # of 0: # Try
-#   :finallyPath[LEVEL] = curExcLandingState # should exception occur our finally
-#                                            # must jump to its landing
 #   yield 0
 #   raise ...
 #   :finallyPath[LEVEL] = 3 # Exception did not happen. Our finally can continue to state 3
@@ -133,6 +132,10 @@
 # of 3:
 #   somethingElse()
 #   :state = -1 # Exit
+#   break :stateLoop
+# of 4: # Finally, entered by an exception that `except` did not handle or raised
+#   :finallyPath[LEVEL] = curExcLandingState # our finally must jump to its landing
+#   :state = 2
 #   break :stateLoop
 # else:
 #   return
@@ -1134,7 +1137,7 @@ proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode
 
     var exceptBody = ctx.collectExceptState(n)
     var finallyBody = ctx.getFinallyNode(n)
-    var exceptLabel, finallyLabel = ctx.g.emptyNode
+    var exceptLabel, finallyLabel, finallyExcLabel = ctx.g.emptyNode
 
     if exceptBody.kind != nkEmpty:
       exceptLabel = ctx.newStateLabel()
@@ -1143,16 +1146,13 @@ proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode
       finallyBody = newTree(nkStmtList, finallyBody,
                             ctx.newEndFinallyNode(finallyBody.info))
       finallyLabel = ctx.newStateLabel()
+      finallyExcLabel = ctx.newStateLabel()
 
     var tryOut = gotoOut
     if finallyBody.kind != nkEmpty:
-      # Add finally path to try body
-      # START:
-      # finallyPath[level] = excHandlingState
-      # END:
+      # Add finally path to the end of the try body:
       # finallyPath[level] = gotoOut
       tryBody = newTree(nkStmtList,
-                        ctx.newFinallyPathAssign(ctx.curFinallyLevel, ctx.curExcLandingState, tryBody.info),
                         tryBody,
                         ctx.newFinallyPathAssign(ctx.curFinallyLevel, gotoOut[0], tryBody.info))
 
@@ -1162,7 +1162,7 @@ proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode
     block: # Process the states
       let oldExcLandingState = ctx.curExcLandingState
       ctx.curExcLandingState = if exceptBody.kind != nkEmpty: exceptLabel
-                             elif finallyBody.kind != nkEmpty: finallyLabel
+                             elif finallyBody.kind != nkEmpty: finallyExcLabel
                              else: oldExcLandingState
 
       discard ctx.newState(tryBody, false, tryLabel)
@@ -1174,7 +1174,7 @@ proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode
       tryBody = ctx.transformClosureIteratorBody(tryBody, tryOut)
 
       if exceptBody.kind != nkEmpty:
-        ctx.curExcLandingState = if finallyBody.kind != nkEmpty: finallyLabel
+        ctx.curExcLandingState = if finallyBody.kind != nkEmpty: finallyExcLabel
                                  else: oldExcLandingState
         discard ctx.newState(exceptBody, false, exceptLabel)
 
@@ -1187,6 +1187,17 @@ proc transformClosureIteratorBody(ctx: var Ctx, n: PNode, gotoOut: PNode): PNode
 
       if finallyBody.kind != nkEmpty:
         discard ctx.finallyPathStack.pop()
+        # An exception enters the finally through a state of its own, which sends
+        # the finally on to the parent exception landing state:
+        # finallyPath[level] = excHandlingState
+        # goto finally
+        # A `break` or `return` may have set the path of this finally already
+        # before a nested finally raised (#27217).
+        discard ctx.newState(
+          newTree(nkStmtList,
+                  ctx.newFinallyPathAssign(ctx.curFinallyLevel - 1, oldExcLandingState, finallyBody.info),
+                  newTreeI(nkGotoState, finallyBody.info, finallyLabel)),
+          false, finallyExcLabel)
         discard ctx.newState(finallyBody, false, finallyLabel)
         let finallyExit = newTree(nkGotoState, ctx.newFinallyPathAccess(ctx.curFinallyLevel - 1, finallyBody.info))
         finallyBody = ctx.transformClosureIteratorBody(finallyBody, finallyExit)
@@ -1285,11 +1296,11 @@ proc createExceptionTable(ctx: var Ctx): PNode {.inline.} =
 
 proc wrapIntoTryExcept(ctx: var Ctx, n: PNode): PNode {.inline.} =
   # Generates code:
-  # var :tmp = nil
+  # var :runningState = :state
   # try:
   #   body
   # except:
-  #   :state = exceptionTable[:state]
+  #   :state = exceptionTable[:runningState]
   #   :curExc = getCurrentException()
   # if :state == 0:
   #   closureIterSetExc(:externExc)
@@ -1297,16 +1308,24 @@ proc wrapIntoTryExcept(ctx: var Ctx, n: PNode): PNode {.inline.} =
   #
   # pushCurrentException(:curExc)
 
+  # `body` may have set :state already when it raises: a `break` or `return`
+  # assigns its target state before the `finally` of a `try` that was not split
+  # runs (#27217).
+
   let info = ctx.fn.info
+  let runningState = newSym(skLet, getIdent(ctx.g.cache, ":runningState"), ctx.idgen, ctx.fn, info)
+  runningState.typ = ctx.g.getSysType(info, tyInt)
   let getCurExc = ctx.g.callCodegenProc("getCurrentException")
   let exceptBody = newTreeI(nkStmtList, info,
                             ctx.newStateAssgn(
                               newTreeIT(nkBracketExpr, info, ctx.g.getSysType(info, tyInt),
                                         ctx.createExceptionTable(),
-                                        ctx.newStateAccess())),
+                                        newSymNode(runningState, info))),
                             newTreeI(nkFastAsgn, info, ctx.newCurExcAccess(), getCurExc))
 
   result = newTree(nkStmtList)
+  result.add newTree(nkLetSection,
+                     newTree(nkIdentDefs, newSymNode(runningState, info), ctx.g.emptyNode, ctx.newStateAccess()))
   result.add newTree(nkTryStmt,
                      newTree(nkStmtList, n),
                      newTree(nkExceptBranch, exceptBody))
