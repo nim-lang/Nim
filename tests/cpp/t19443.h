@@ -1,0 +1,30 @@
+#pragma once
+#include <set>
+
+// Every constructor and destructor is recorded by address, so a hook or a
+// destructor that runs on something that was never constructed is noticed.
+struct Tracker {
+  std::set<const void*> live;
+  int errors = 0, defaults = 0, assigns = 0;
+};
+inline Tracker& tracker() { static Tracker t; return t; }
+
+class Tracked {
+public:
+  int id;
+  Tracked(): id(0) { ++tracker().defaults; born(); }
+  explicit Tracked(int i): id(i) { born(); }
+  Tracked(const Tracked& other): id(other.id) { check(&other); born(); }
+  ~Tracked() { if (!tracker().live.erase(this)) ++tracker().errors; }
+  static void check(const void* p) { if (!tracker().live.count(p)) ++tracker().errors; }
+#ifndef T19443_PUBLIC_ASSIGN
+private:
+#endif
+  Tracked& operator=(const Tracked& other) { ++tracker().assigns; id = other.id; return *this; }
+private:
+  void born() { if (!tracker().live.insert(this).second) ++tracker().errors; }
+};
+inline void checkTracked(const Tracked& t) { Tracked::check(&t); }
+inline int liveTracked() { return (int)tracker().live.size(); }
+inline int errorsTracked() { return tracker().errors; }
+inline int defaultsTracked() { return tracker().defaults; }

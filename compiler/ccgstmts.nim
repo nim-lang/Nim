@@ -373,7 +373,10 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
   let imm = isAssignedImmediately(p.config, value)
   let isCppCtorCall = p.module.compileToCpp and imm and
     value.kind in nkCallKinds and value.firstSon.kind == nkSym and
-    v.typ.kind != tyPtr and sfConstructor in value.firstSon.sym.flags
+    v.typ.kind != tyPtr and sfConstructor in value.firstSon.sym.flags and
+    # `T x(args)` ignores the importcpp pattern, which can be a factory like
+    # `std::make_unique<T>()`. A local with hooks is declared as `T x = value`.
+    (sfGlobal in v.flags or not hasDestructor(v.typ))
   var targetProc = p
   var valueBuilder = newBuilder("")
   potentialValueInit(p, v, value, valueBuilder)
@@ -436,7 +439,16 @@ proc genSingleVar(p: BProc, v: PSym; vn: PNode; value: PNode) =
           initializer = "(" & initializer & ")"
           initializerKind = CppConstructor
       else:
-        var tmp = initLocExprSingleUse(p, value)
+        var tmp: TLoc
+        if value.kind in nkCallKinds and hasDestructor(v.typ) and
+            (isImportedCppType(v.typ) or value.firstSon.kind == nkSym and
+             sfConstructor in value.firstSon.sym.flags):
+          # no temporary: a move-only class could not be copied out of it
+          tmp = initLoc(locNone, value, OnUnknown)
+          tmp.flags.incl lfSingleUse
+          expr(p, value, tmp)
+        else:
+          tmp = initLocExprSingleUse(p, value)
         if value.kind != nkEmpty:
           initializer = tmp.rdLoc
       localVarDecl(p.s(cpsStmts), p, vn, initializer, initializerKind)
