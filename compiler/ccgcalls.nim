@@ -382,9 +382,15 @@ proc openArrayLoc(p: BProc, formalType: PType, n: PNode; result: var Builder) =
         result.add(la)
     of tyArray:
       let ra = rdLoc(a)
-      result.add(ra)
+      let len = lengthOrd(p.config, a.t)
+      if len == 0:
+        # the data of an empty array is never read; its C type may differ from
+        # `T*` as for a `[]` field that gets `T` from the formal parameter
+        result.add(NimNil)
+      else:
+        result.add(ra)
       result.addArgumentSeparator()
-      result.addIntValue(lengthOrd(p.config, a.t))
+      result.addIntValue(len)
     of tyPtr, tyRef:
       let elemType = elementType(a.t).skipTypes({tyDistinct})
       case elemType.kind

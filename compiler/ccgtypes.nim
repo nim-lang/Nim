@@ -505,9 +505,6 @@ proc getTypeDescWeak(m: BModule; t: PType; check: var IntSet; kind: TypeDescKind
   of tySequence:
     let sig = hashType(t, m.config)
     if optSeqDestructors in m.config.globalOptions:
-      if skipTypes(etB.elementType, typedescInst).kind == tyEmpty:
-        internalError(m.config, "cannot map the empty seq type to a C type")
-
       result = cacheGetType(m.forwTypeCache, sig)
       if result == "":
         result = getTypeName(m, t, sig)
@@ -1149,6 +1146,8 @@ proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDes
               isFlexArray = true)
         else:
           result = rope("TGenericSeq")
+          # later uses of the type have to get the same C name
+          m.typeCache[sig] = result & seqStar(m)
       result.add(seqStar(m))
   of tyUncheckedArray:
     result = getTypeName(m, origTyp, sig)
@@ -1205,6 +1204,10 @@ proc getTypeDescAux(m: BModule; origTyp: PType, check: var IntSet; kind: TypeDes
   of tyGenericInst, tyDistinct, tyOrdinal, tyTypeDesc, tyAlias, tySink, tyOwned,
      tyUserTypeClass, tyUserTypeClassInst, tyInferred:
     result = getTypeDescAux(m, skipModifier(t), check, kind)
+  of tyEmpty:
+    # the element type of `[]` and `@[]` when nothing determined it; such a
+    # container never holds an element
+    result = rope"NU8"
   else:
     when defined(icDbgRefc):
       echo "[icRefc] getTypeDescAux ", t.kind, " t=", typeToString(t),
