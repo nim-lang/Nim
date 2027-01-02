@@ -776,8 +776,14 @@ proc getLinkCmd(conf: ConfigRef; output: AbsoluteFile,
     # of all function calls in the library and where they come from.
     let mapfile = quoteShell(getNimcacheDir(conf) / RelativeFile(splitFile(output).name & ".map"))
 
-    let linkOptions = getLinkOptions(conf) & " " &
+    var linkOptions = getLinkOptions(conf) & " " &
                       getConfigVar(conf, conf.cCompiler, ".options.linker")
+    if conf.hcrOn and not isDllBuild and conf.target.targetOS == osLinux:
+      # The nimhcr and nimrtl libraries are loaded by name and found next to
+      # the program, as on Windows. The library of a module loads nimrtl, so it
+      # has to be a DT_RPATH: a DT_RUNPATH holds only for what the program
+      # itself loads.
+      linkOptions.add " -Wl,--disable-new-dtags,-rpath,'$ORIGIN'"
     var linkTmpl = getConfigVar(conf, conf.cCompiler, ".linkTmpl")
     if linkTmpl.len == 0:
       linkTmpl = CC[conf.cCompiler].linkTmpl

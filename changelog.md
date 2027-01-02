@@ -402,6 +402,15 @@ parameter and result types, not just their source-level shape. Use
 - Hot code reloading does the same for a `{.threadvar.}` whose type changed:
   the slot kept for a thread was read with the new layout.
 
+- With `--hotCodeReloading:on`, a program on Linux finds the `nimhcr` and
+  `nimrtl` libraries next to it without `LD_LIBRARY_PATH`: the compiler links it
+  with an rpath of its own directory.
+
+- Two programs built with `--hotCodeReloading:on` into the same `nimcache` can
+  run at the same time: each loads copies of the module libraries named after
+  its process. Before, the second one wrote over the copies that the first one
+  had loaded, and the first one crashed.
+
 - Hot code reloading works on Linux on arm64 with glibc; before, it was
   limited to musl there and the HCR runtime did not compile.
 - The new switch `--compileTime:restricted` limits what compiling a project

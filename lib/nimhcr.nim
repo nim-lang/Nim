@@ -156,9 +156,8 @@ batchable: false
 #     - in a non-reloadable part (the main binary) that call the function pointers
 #     - parameter passing/forwarding - how? use the same trampoline jumping?
 #     - extracting the dependencies for these stubs/proxies will be hard...
-# - changing memory layout of types: a global whose type layout changed is
-#   refused before the reload starts (hcrCheckCodeReload); a threadvar whose
-#   type layout changed stops the program at its next use (hcrGetThreadVar
+# - changing memory layout of types: a reload that changes the type layout of a
+#   global or a threadvar is refused before it starts (hcrCheckCodeReload
 #   compares the compiler's layout hash). Transferring the state to the new
 #   layout is still not supported.
 # - implement executeOnReload for global vars too - not just statements (and document!)
@@ -217,7 +216,7 @@ when defined(createNimHcr):
   when system.appType != "lib":
     {.error: "This file has to be compiled as a library!".}
 
-  import std/[os, tables, sets, times, strutils, reservedmem, dynlib]
+  import std/[os, tables, sets, times, strutils, reservedmem, dynlib, exitprocs]
   when defined(nimPreviewSlimSystem):
     import std/syncio
 
@@ -563,7 +562,9 @@ when defined(createNimHcr):
     ## The slot of the calling thread for the threadvar `name` of `module`,
     ## `size` bytes made zero on first use. A slot kept from before a reload
     ## was laid out for the old type: like a global, it stops the program when
-    ## the layout `typeKey` stands for is not the same.
+    ## the layout `typeKey` stands for is not the same. `performCodeReload`
+    ## asks `hcrCheckCodeReload` first, so this is reached only when
+    ## `hcrPerformCodeReload` is called directly.
     let keyLen = module.len + 1 + name.len + 1
     var slot = cast[ptr ThreadVarSlot](firstSlot())
     while slot != nil:
@@ -627,6 +628,49 @@ when defined(createNimHcr):
       if modules[name].handle != nil:
         unloadLib(modules[name].handle)
 
+  type
+    VarLayout = tuple[name: string, size: int, typeKey: string, isThreadVar: bool]
+
+  var layoutsOfLib: seq[VarLayout]
+
+  proc addGlobalLayout(name: cstring, size: int, typeKey: cstring,
+                       isThreadVar: bool) {.nimcall.} =
+    layoutsOfLib.add(($name, size, $typeKey, isThreadVar))
+
+  proc readLayouts(lib: LibHandle) =
+    ## Fills `layoutsOfLib` with the globals and threadvars that the module of
+    ## `lib` declares.
+    layoutsOfLib.setLen(0)
+    cast[proc (add: typeof(addGlobalLayout)) {.nimcall.}](
+      checkedSymAddr(lib, "HcrGetGlobalLayouts"))(addGlobalLayout)
+
+  # The layouts of the threadvars of every library loaded so far. The slots of
+  # the other threads cannot be seen from here, and a slot stays when its
+  # threadvar or its module is removed, so an entry is never removed either.
+  var threadVarLayouts = initTable[tuple[module, name: string],
+                                   tuple[size: int, typeKey: string]]()
+
+  # A library is loaded from a copy. The copy is named after the process: two
+  # programs built into the same nimcache would otherwise write the copy that
+  # the other one has loaded, and the other one crashes.
+  let processTag = $getCurrentProcessId()
+  var copiesOfProcess: seq[string]
+
+  proc copyLib(lib, purpose: string, withGeneration: bool): string =
+    ## Copies `lib` to a name of this process and returns that name.
+    result = lib & "." & purpose & "." & processTag
+    if withGeneration:
+      result.add "." & $generation
+    result.add "." & dllExt
+    copyFileWithPermissions(lib, result)
+
+  when not defined(windows):
+    # A loaded library can be removed here; Windows refuses that, so there the
+    # copies stay in the nimcache.
+    addExitProc(proc () =
+      for copy in copiesOfProcess:
+        removeFile(copy))
+
   proc loadDll(name: cstring) {.nimhcr.} =
     let name = $name
     trace "HCR LOADING: ", name.sanitize
@@ -635,13 +679,11 @@ when defined(createNimHcr):
     else:
       modules[name] = newModuleDesc()
 
-    let copiedName =
-      when defined(musl) or KeepsReplacedLibs:
-        # a library that stays loaded is not loaded again under its name
-        name & ".copy." & $generation & "." & dllExt
-      else:
-        name & ".copy." & dllExt
-    copyFileWithPermissions(name, copiedName)
+    # a library that stays loaded is not loaded again under its name
+    let copiedName = copyLib(name, "copy",
+                             withGeneration = defined(musl) or KeepsReplacedLibs)
+    if copiedName notin copiesOfProcess:
+      copiesOfProcess.add copiedName
 
     let lib = loadLib(copiedName)
     assert lib != nil
@@ -659,6 +701,12 @@ when defined(createNimHcr):
       checkedSymAddr(lib, "HcrGetSigHash"))
     modules[name].hash = $getHashProc()
     hashToModuleMap[modules[name].hash] = name
+
+    readLayouts(lib)
+    for layout in layoutsOfLib:
+      if layout.isThreadVar:
+        discard threadVarLayouts.hasKeyOrPut((name, layout.name),
+                                             (layout.size, layout.typeKey))
 
     # Remove handlers for this module if reloading - they will be re-registered.
     # In order for them to be re-registered we need to de-register all globals
@@ -766,11 +814,6 @@ when defined(createNimHcr):
         return true
     return false
 
-  var layoutsOfLib: seq[tuple[name: string, size: int, typeKey: string]]
-
-  proc addGlobalLayout(name: cstring, size: int, typeKey: cstring) {.nimcall.} =
-    layoutsOfLib.add(($name, size, $typeKey))
-
   proc collectLayoutChanges(dlls: seq[string], seen: var HashSet[string],
                             changes: var seq[string]) =
     # Walks the modules like `recursiveDiscovery`, but loads each rebuilt
@@ -781,23 +824,24 @@ when defined(createNimHcr):
       if modules.contains(curr) and not isNewerOnDisk(curr):
         collectLayoutChanges(modules[curr].imports, seen, changes)
         continue
-      let copiedName = curr & ".check." & $generation & "." & dllExt
-      copyFileWithPermissions(curr, copiedName)
+      let copiedName = copyLib(curr, "check", withGeneration = true)
       let lib = loadLib(copiedName)
       if lib == nil:
         changes.add "the library '" & curr & "' cannot be loaded"
         removeFile(copiedName)
         continue
-      if modules.contains(curr):
-        layoutsOfLib.setLen(0)
-        cast[proc (add: typeof(addGlobalLayout)) {.nimcall.}](
-          checkedSymAddr(lib, "HcrGetGlobalLayouts"))(addGlobalLayout)
-        for (name, size, typeKey) in layoutsOfLib:
-          if modules[curr].globals.hasKey(name):
-            let old = modules[curr].globals[name]
-            if layoutChanged(old.size, cstring old.typeKey, size, cstring typeKey):
-              changes.add "the type of global '" & name & "' in module '" & curr &
-                "' changed (size " & $old.size & " -> " & $size & ")"
+      readLayouts(lib)
+      for (name, size, typeKey, isThreadVar) in layoutsOfLib:
+        var old: tuple[size: int, typeKey: string]
+        if isThreadVar:
+          old = threadVarLayouts.getOrDefault((curr, name))
+        elif modules.contains(curr) and modules[curr].globals.hasKey(name):
+          let global = modules[curr].globals[name]
+          old = (global.size, global.typeKey)
+        if layoutChanged(old.size, cstring old.typeKey, size, cstring typeKey):
+          changes.add "the type of " & (if isThreadVar: "threadvar" else: "global") &
+            " '" & name & "' in module '" & curr & "' changed (size " &
+            $old.size & " -> " & $size & ")"
       let imports = getListOfModules(cast[proc (): ptr pointer {.nimcall.}](
         checkedSymAddr(lib, "HcrGetImportedModules"))())
       unloadLib(lib)
@@ -808,7 +852,7 @@ when defined(createNimHcr):
 
   proc hcrCheckCodeReload*(): cstring {.nimhcr.} =
     ## Before `hcrPerformCodeReload`: why the reload cannot keep the memory of
-    ## the globals, one reason per line, or "" when it can. Nothing has been
+    ## the globals and threadvars, one reason per line, or "" when it can. Nothing has been
     ## reloaded yet, so the program can go on with the old code.
     var seen = initHashSet[string]()
     var changes: seq[string]

@@ -193,6 +193,23 @@ It's expected that most projects will implement the reloading with a suitable
 build-system triggered IPC notification mechanism, but a polling solution is
 also possible through the provided `hasAnyModuleChanged()`:idx: API.
 
+A changed initializer of an existing global variable has no effect on a reload,
+since the variable keeps its value. State that has to follow the new code, such
+as a configuration that is read once at startup, can be set again in an
+`afterCodeReload` handler; the version of the handler that runs is the one in the
+newly loaded code:
+
+  ```Nim
+  import std/hotcodereloading
+
+  proc loadConfig(): string = readFile("server.conf")
+
+  var config* = loadConfig()
+
+  afterCodeReload:
+    config = loadConfig()
+  ```
+
 In order to access `beforeCodeReload`, `afterCodeReload`, `hasModuleChanged`
 or `hasAnyModuleChanged` one must import the `hotcodereloading`:idx: module.
 
@@ -226,24 +243,68 @@ All modules of the project will be compiled to separate dynamic link
 libraries placed in the `nimcache` directory. Please note that during
 the execution of the program, the hot code reloading run-time will load
 only copies of these libraries in order to not interfere with any newly
-issued build commands.
+issued build commands. Each running program loads copies of its own, so two
+programs built into the same `nimcache` can run at the same time. The copies
+are removed when the program exits; on Windows, where a loaded library cannot
+be removed, they stay in the `nimcache`.
 
-The main module of the program is considered non-reloadable. Please note
+The main module of the program is considered non-reloadable, since it is the
+running executable and not one of these libraries. Please note
 that procs from reloadable modules should not appear in the call stack of
 program while `performCodeReload` is being called. Thus, the main module
 is a suitable place for implementing a program loop capable of calling
-`performCodeReload`.
+`performCodeReload`. A program that runs for a long time, such as a server, keeps
+only that loop in the main module and everything that may change in the modules
+it imports:
 
-Please note that reloading won't be possible when any of the type definitions
-in the program has been changed. When the type of a global variable changed,
-`performCodeReload` refuses the reload before any module is re-initialized and
-raises `CodeReloadRefusedError` naming the global, since the memory kept for it
-was laid out for the old type; the program goes on with the old code. When the
-type of a thread-local variable changed, the program stops with a message naming
-the variable at its next use, for the same reason. When closure iterators are used (directly or
-through async code), the reloaded definitions will affect only newly created
-instances. Existing iterator instances will execute their original code to
-completion.
+  ```nim
+  # server.nim: the main module, not reloadable
+  import std/[os, hotcodereloading]
+  import handlers
+
+  while true:
+    handleRequests()        # in handlers.nim, reloadable
+    if hasAnyModuleChanged():
+      try:
+        performCodeReload() # no proc of handlers.nim is on the call stack here
+      except CodeReloadRefusedError as e:
+        quit e.msg          # a type changed; start the new version instead
+    sleep(10)
+  ```
+
+What a reload does not do
+-------------------------
+
+A reload replaces the code of the modules that changed. It does not convert
+the state that the program has built up, and it finds each variable and proc
+of the new code by the name it has in the generated C code.
+
+- **Types do not change.** When the type of a global or a thread-local variable
+  changed, `performCodeReload` refuses the reload before any module is
+  re-initialized and raises `CodeReloadRefusedError` naming the variable, since
+  the memory kept for it was laid out for the old type; the program goes on
+  with the old code.
+- **A new name is a new variable.** A global that is renamed in the source is a
+  new variable of the new code: it starts with its initial value, and the value
+  of the old one is not carried over. The same holds for a variable with the
+  `{.global.}` pragma inside a proc. Such variables that have the same name in
+  one module are told apart by a number, given in the order in which they
+  appear, so adding one in front of others with the same name gives these new
+  names as well: they start over with their initial values. Add new ones after
+  the others, or give them a name of their own.
+- **Initializers and top-level code do not run again.** A changed initializer of
+  an existing global has no effect, and neither has other top-level code of a
+  module; only new globals are initialized. Use `afterCodeReload` to set state
+  again (see `Reloading API`_).
+- **The main module keeps its code.** It is the running executable and was
+  compiled against the procs of the other modules as they were when the
+  program started. Do not change the parameters of a proc that the main
+  module calls; keep such a proc stable and let it call the code that changes.
+- **Code that is running finishes in its old version.** Procs of reloadable
+  modules must not be on the call stack while `performCodeReload` runs. When
+  closure iterators are used (directly or through async code), the reloaded
+  definitions affect only newly created instances; existing iterator instances
+  execute their original code to completion.
 
 Supported configurations
 ------------------------
@@ -302,8 +363,11 @@ Finding the libraries at run-time
 
 The program loads `nimrtl`, `nimhcr` and the libraries of its modules when it
 starts. `could not load: libnimhcr.so` means the dynamic loader did not find
-them. The two run-time libraries are looked up by name, so their directory
-has to be on the loader's search path:
+them. The two run-time libraries are looked up by name. On Windows and Linux
+they are found when they are next to the executable: on Windows the loader
+searches its directory, and on Linux the compiler records it in the executable
+(as the rpath `$ORIGIN`), where it comes before `LD_LIBRARY_PATH`. Otherwise the
+directory of the libraries has to be on the loader's search path:
 
   ```console
   # Linux and the BSDs
@@ -313,10 +377,8 @@ has to be on the loader's search path:
   $ DYLD_LIBRARY_PATH=$PWD ./myprogram
   ```
 
-On Windows the directory of the executable is searched, so nothing is needed
-when the two DLLs are next to it. Instead of the environment variable, the
-directory can be recorded in the executable when it is linked, for example
-with `--passL:"-Wl,-rpath,\$ORIGIN"`:option: on Linux or
+Instead of the environment variable, the directory can be recorded in the
+executable when it is linked, for example with
 `--passL:-rpath --passL:@loader_path`:option: on macOS.
 
 `nimrtl` and `nimhcr` have to be compiled with the same memory management
