@@ -194,6 +194,9 @@ type
       # new per-load VM effect, extend the drain — never a parallel buffer.
     passes*: seq[TPass]
     pipelinePass*: PipelinePass
+    checkLoweringErrors*: int     # of `errorCounter`: the errors `nim check` reported
+                                  # while lowering routines, not while sem'ing them
+    checkLowered*: IntSet         # ids of the routines `nim check` lowered
     onDefinition*: proc (graph: ModuleGraph; s: PSym; info: TLineInfo) {.nimcall.}
     onDefinitionResolveForward*: proc (graph: ModuleGraph; s: PSym; info: TLineInfo) {.nimcall.}
     onUsage*: proc (graph: ModuleGraph; s: PSym; info: TLineInfo) {.nimcall.}
