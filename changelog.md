@@ -177,6 +177,9 @@ parameter and result types, not just their source-level shape. Use
 
 [//]: # "Additions:"
 
+- `math.fma` computes a fused multiply-add for `float32` and `float64` on
+  the C and C++ backends and at compile time.
+
 - `system` defines `/` for two `int64` operands, so `int64` division compiles
   on the JS backend, where `int` is 32 bits.
 
