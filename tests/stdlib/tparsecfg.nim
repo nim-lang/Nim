@@ -3,7 +3,7 @@ discard """
   targets: "c js"
 """
 
-import parsecfg, streams, sequtils
+import parsecfg, streams, sequtils, tables
 import std/assertions
 
 when not defined(js):
@@ -236,6 +236,26 @@ block: # writeConfig quotes sections and command keys that are not symbols
     d.setSectionKey("", key, "v")
     doAssert $d == written & "\n", key
     doAssert loadConfig(newStringStream($d)).getSectionValue("", key) == "v", key
+
+block: # bug #18032: names of keys, command keys and sections survive a round trip
+  for name in ["key(with parens)", "some.key", "some\\other\\key", "a\\n(b)", "a:b", "a=b",
+      "#a", ";a", "[a]", "say \"hi\"", "\"", "\"\"", "a\nb", "a\rb", "a\r\nb", "a\tb",
+      " a", "a ", " ", "-a", "--a"]:
+    var dict = newConfig()
+    dict.setSectionKey("", name, "v")
+    dict.setSectionKey("", "--" & name, "v")
+    dict.setSectionKey(name, "k", "v")
+    doAssert loadConfig(newStringStream($dict)) == dict, name
+
+  var dict = newConfig()
+  dict.setSectionKey("", "", "v")
+  dict.setSectionKey("", "--", "v")
+  doAssert loadConfig(newStringStream($dict)) == dict
+
+  dict = newConfig()
+  dict.setSectionKey("example", "some\\other\\key", "bar")
+  dict.setSectionKey("example", "key(with parens)", "")
+  doAssert $dict == "[example]\nsome\\other\\key=bar\n\"key(with parens)\"\n"
 
 block: # deleting sections and keys
   var dict = newConfig()
