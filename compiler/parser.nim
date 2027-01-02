@@ -1731,12 +1731,16 @@ proc parseReturnOrRaise(p: var Parser, kind: TNodeKind): PNode =
   #| breakStmt = 'break' (COMMENT / expr postExprBlocks?)?
   #| continueStmt = 'continue' (COMMENT / expr postExprBlocks?)?
   result = newNodeP(kind, p)
+  # the statement does not start its own line, as in `if c: return`
+  let inline = p.tok.indent < 0 and p.tok.col > p.currInd
   getTok(p)
   if p.tok.tokType == tkComment:
     skipComment(p, result)
     result.add(p.emptyNode)
-  elif p.tok.indent >= 0 and p.tok.indent <= p.currInd or not isExprStart(p):
-    # NL terminates:
+  elif p.tok.indent >= 0 and (p.tok.indent <= p.currInd or inline) or
+      not isExprStart(p):
+    # NL terminates; after an inline statement, a more indented line is an
+    # indentation error and not the operand (bug #11399):
     result.add(p.emptyNode)
     # nimpretty here!
   else:
