@@ -167,6 +167,9 @@ parameter and result types, not just their source-level shape. Use
   the command line. Before, the shipped `config/nim.cfg`'s `cc = gcc` won
   during config-file evaluation even when `--cc:` was passed (bug #26943).
 
+- The compiler now rejects a value on `--` or a project filename after `--`.
+  To read code from stdin and pass an argument to the program, use `nim r - arg`.
+
 - `std/parseopt` now parses a lone `-` as a `cmdArgument` with key `"-"` instead
   of a `cmdShortOption` with an empty key. Code that recognized `-` by checking
   for an empty short-option key must handle `cmdArgument` instead; `-` as an

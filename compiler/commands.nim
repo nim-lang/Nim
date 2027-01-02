@@ -1377,6 +1377,8 @@ proc processSwitch*(switch, arg: string, pass: TCmdLinePass, info: TLineInfo;
   of "deepcopy":
     processOnOffSwitchG(conf, {optEnableDeepCopy}, arg, pass, info)
   of "": # `--` parses as an empty long option key
+    if arg.len > 0:
+      fatal(conf, info, "'--' does not take a value")
     handleStdinInput(conf)
   of "nilseqs", "nilchecks", "symbol", "taintmode", "cs", "deadcodeelim": warningOptionNoop(switch)
   of "nimmainprefix": conf.nimMainPrefix = arg
@@ -1405,9 +1407,13 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
                       argsCount: var int; config: ConfigRef): bool =
   if argsCount == 0 and config.implicitCmd:
     argsCount.inc
+  let isNimScript = p.key.endsWith(".nims")
+  if pass == passCmd1 and config.projectIsStdin and p.key != "-" and
+      (argsCount == 1 or (argsCount == 0 and isNimScript)):
+    fatal(config, gCmdLineInfo, "'--' cannot be combined with a project filename")
   if argsCount == 0:
     # nim filename.nims  is the same as "nim e filename.nims":
-    if p.key.endsWith(".nims"):
+    if isNimScript:
       config.setCmd cmdNimscript
       incl(config.globalOptions, optWasNimscript)
       config.projectName = unixToNativePath(p.key)
@@ -1420,7 +1426,7 @@ proc processArgument*(pass: TCmdLinePass; p: OptParser;
   else:
     if pass == passCmd1: config.commandArgs.add p.key
     if argsCount == 1:
-      if p.key.endsWith(".nims"):
+      if isNimScript:
         incl(config.globalOptions, optWasNimscript)
       # support UNIX style filenames everywhere for portable build scripts:
       if config.projectName.len == 0:

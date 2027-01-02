@@ -216,6 +216,36 @@ sub/mmain.idx""", context
         check output == expected
         doAssert exitCode == 0
 
+  block: # bug #20310
+    for args in ["c -r --:anyinput zero.nim", "check --errorMax:0 --=anyinput"]:
+      let (output, exitCode) = execCmdEx(fmt"{nim.quoteShell} --hints:off {args}")
+      doAssert exitCode == 1, output
+      check2 "'--' does not take a value"
+
+    for args in ["check -- zero.nim", "-- script.nims"]:
+      let (output, exitCode) = execCmdEx(fmt"{nim.quoteShell} --hints:off {args}")
+      doAssert exitCode == 1, output
+      check2 "'--' cannot be combined with a project filename"
+
+    proc checkStdin(args: string): auto =
+      let input = testsDir / "misc" / "m20310.nim"
+      let cmd = fmt"{nim.quoteShell} check --hints:off {args} < {input.quoteShell}"
+      when defined(windows):
+        execCmdEx("cmd /d /s /c \"" & cmd & "\"")
+      else:
+        execCmdEx(cmd)
+
+    for args in ["--:anyinput", "-- zero.nim"]:
+      let (output, exitCode) = checkStdin("--def:zero.nim,1,1 " & args)
+      doAssert exitCode == 1, output
+      check2 "'--'"
+      doAssert "42" notin output, output
+
+    for args in ["--", "-- -"]:
+      let (output, exitCode) = checkStdin(args)
+      doAssert exitCode == 0, output
+      check2 "42"
+
   block: # nim doc --backend:$backend --doccmd:$cmd
     # test for https://github.com/nim-lang/Nim/issues/13129
     # test for https://github.com/nim-lang/Nim/issues/13891
