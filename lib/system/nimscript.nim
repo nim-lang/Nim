@@ -155,6 +155,22 @@ proc strip(s: string): string =
   if result[0] == '"' and result[^1] == '"':
     result = result[1..^2]
 
+proc joinColons(s: string): string =
+  # `a:b:c` is parsed as nested blocks, which `astToStr` renders one per line
+  result = ""
+  var i = 0
+  while i < s.len:
+    if s[i] == '\n' and result.len > 0 and result[^1] == ':':
+      inc i
+      while i < s.len and s[i] == ' ': inc i
+      if i < s.len and s[i] == '"' and s[^1] == '"':
+        # quoted last part, as in `name:"some value"`
+        result.add s.substr(i+1, s.len-2)
+        break
+    else:
+      result.add s[i]
+      inc i
+
 template `--`*(key, val: untyped) =
   ## A shortcut for `switch <#switch,string,string>`_
   ## Example:
@@ -162,8 +178,9 @@ template `--`*(key, val: untyped) =
   ##   --path:somePath # same as switch("path", "somePath")
   ##   --path:"someOtherPath" # same as switch("path", "someOtherPath")
   ##   --hint:"[Conf]:off" # same as switch("hint", "[Conf]:off")
+  ##   --define:name:value # same as switch("define", "name:value")
   ##   ```
-  switch(strip(astToStr(key)), strip(astToStr(val)))
+  switch(strip(astToStr(key)), joinColons(strip(astToStr(val))))
 
 template `--`*(key: untyped) =
   ## A shortcut for `switch <#switch,string,string>`_
