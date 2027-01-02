@@ -154,6 +154,15 @@ block ospaths:
   doAssert relativePath(Path"foo", Path".", '/') == Path"foo"
   doAssert relativePath(Path".", Path".", '/') == Path"."
   doAssert relativePath(Path"..", Path".", '/') == Path".."
+  # a base that is the current directory under another spelling
+  doAssert relativePath(Path"foo", Path"./", '/') == Path"foo"
+  doAssert relativePath(Path"foo", Path"./.", '/') == Path"foo"
+  doAssert relativePath(Path"foo/bar", Path"baz/..", '/') == Path"foo/bar"
+  doAssert relativePath(Path"./foo", Path"bar/baz/../../", '/') == Path"foo"
+  doAssert relativePath(Path"..", Path"./", '/') == Path".."
+  doAssert relativePath(Path"../foo", Path"bar/..", '/') == Path"../foo"
+  doAssert relativePath(Path".", Path"./", '/') == Path"."
+  doAssert relativePath(Path"foo", Path"bar/../baz", '/') == Path"../foo"
 
   doAssert relativePath(Path"foo", Path"foo") == Path"."
   doAssert relativePath(Path"", Path"foo") == Path""

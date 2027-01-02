@@ -653,6 +653,15 @@ block ospaths:
   doAssert relativePath("foo", ".", '/') == "foo"
   doAssert relativePath(".", ".", '/') == "."
   doAssert relativePath("..", ".", '/') == ".."
+  # a base that is the current directory under another spelling
+  doAssert relativePath("foo", "./", '/') == "foo"
+  doAssert relativePath("foo", "./.", '/') == "foo"
+  doAssert relativePath("foo/bar", "baz/..", '/') == "foo/bar"
+  doAssert relativePath("./foo", "bar/baz/../../", '/') == "foo"
+  doAssert relativePath("..", "./", '/') == ".."
+  doAssert relativePath("../foo", "bar/..", '/') == "../foo"
+  doAssert relativePath(".", "./", '/') == "."
+  doAssert relativePath("foo", "bar/../baz", '/') == "../foo"
 
   doAssert relativePath("foo", "foo") == "."
   doAssert relativePath("", "foo") == ""
