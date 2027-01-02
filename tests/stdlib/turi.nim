@@ -336,6 +336,7 @@ template main() =
     doAssert $parseUri("http://u@h") == "http://u@h"
     doAssert $parseUri("http://u:p@h") == "http://u:p@h"
     doAssert $parseUri("http://h:8/p") == "http://h:8/p"
+    doAssert $parseUri("http://:secret@host/") == "http://:secret@host/"
     doAssert $parseUri("http://h/") == "http://h/"
     doAssert $parseUri("/p?a") == "/p?a"
     doAssert $parseUri("/p#a") == "/p#a"
@@ -418,6 +419,17 @@ template main() =
     doAssert urn.hostname == ""
     doAssert urn.path == "a/b"
     doAssert parseUri("http://a/b").hostname == "a"
+
+  block: # bug #27116
+    doAssert parseUri("http://user:pa:ss@host/").password == "pa:ss"
+    doAssert parseUri("http://user:pa:ss@host:8080/").password == "pa:ss"
+    doAssert parseUri("http://user:pa:ss@host:8080/").port == "8080"
+    doAssert parseUri("http://:pa:ss@host/").password == "pa:ss"
+    doAssert parseUri("http://user:p@[::1]:9/").password == "p"
+    doAssert parseUri("http://user:p@[::1]:9/").hostname == "::1"
+    doAssert parseUri("http://user:p@[::1]:9/").port == "9"
+    doAssert $parseUri("http://user:pa:ss@host/") == "http://user:pa:ss@host/"
+    doAssert parseUri("http://host:80:80/").port == "8080"
 
   block: # getDataUri with a mime type and an encoding of one character
     doAssert getDataUri("a", "t") == "data:t;charset=utf-8;base64,YQ=="

@@ -205,9 +205,11 @@ func parseAuthority(authority: string, result: var Uri) =
   var i = 0
   var inPort = false
   var inIPv6 = false
+  var sawAt = false
   while i < authority.len:
     case authority[i]
     of '@':
+      sawAt = true
       swap result.password, result.port
       result.port.setLen(0)
       swap result.username, result.hostname
@@ -216,6 +218,9 @@ func parseAuthority(authority: string, result: var Uri) =
     of ':':
       if inIPv6:
         result.hostname.add(authority[i])
+      elif inPort:
+        # Keep extra ':' so passwords such as "pa:ss" survive until '@'.
+        result.port.add(authority[i])
       else:
         inPort = true
     of '[':
@@ -229,6 +234,13 @@ func parseAuthority(authority: string, result: var Uri) =
       else:
         result.hostname.add(authority[i])
     i.inc
+  if not sawAt and ':' in result.port:
+    # No userinfo: keep the previous port behavior and drop stray ':'.
+    var port = ""
+    for c in result.port:
+      if c != ':':
+        port.add(c)
+    result.port = port
 
 func parsePath(uri: string, i: var int, result: var Uri) =
   i.inc parseUntil(uri, result.path, {'?', '#'}, i)
@@ -524,7 +536,7 @@ func `$`*(u: Uri): string =
     if not u.opaque:
       result.add '/'
       result.add '/'
-  if usernameLen > 0:
+  if usernameLen > 0 or passwordLen > 0:
     result.add u.username
     if passwordLen > 0:
       result.add ':'
