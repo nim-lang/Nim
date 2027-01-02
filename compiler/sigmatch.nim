@@ -1688,7 +1688,10 @@ proc typeRel(c: var TCandidate, f, aOrig: PType,
       if isDefined(c.c.config, "nimPreviewProcConversion"):
         result = isNone
       else:
-        if a.callConv != ccClosure: result = isConvertible
+        # A pointer provides no signature to infer generic arguments from.
+        if a.callConv != ccClosure and tfUnresolved notin a.flags and
+            not containsGenericType(a):
+          result = isConvertible
     of tyPtr:
       # 'pointer' is NOT compatible to regionized pointers
       # so 'dealloc(regionPtr)' fails:
