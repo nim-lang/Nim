@@ -49,6 +49,12 @@ type
     allowMissingKeys*: bool
       ## If `true` Nim's object to which JSON is parsed is allowed to have
       ## fields without corresponding JSON keys.
+    allowMissingNullFields*: bool
+      ## Allow missing `Option`, `ref`, `ptr` and `cstring` fields in objects
+      ## and named tuples. As with `allowMissingKeys`, omitted fields retain
+      ## their existing values when updating an object with `fromJson`.
+      ## Each field still needs a decoder for present values (for example,
+      ## a `fromJsonHook` for a raw `ptr`).
     # in future work: a key rename could be added
   EnumMode* = enum
     joptEnumOrd
@@ -61,6 +67,9 @@ type
   ToJsonOptions* = object
     enumMode*: EnumMode
     jsonNodeMode*: JsonNodeMode
+    skipNullFields*: bool
+      ## Omit fields that serialize to JSON null in objects and named tuples.
+      ## Null elements in arrays keep their positions.
     # xxx charMode, etc
 
 proc initToJsonOptions*(): ToJsonOptions =
@@ -151,7 +160,10 @@ template fromJsonFields(newObj, oldObj, json, discKeys, opt) =
       if json.hasKey key:
         numMatched.inc
         fromJson(val, json[key], opt)
-      elif opt.allowMissingKeys:
+      elif opt.allowMissingKeys or
+          (opt.allowMissingNullFields and typeof(val) is Option | ref | ptr | cstring):
+        # An omitted nullable field does not count as a required key.
+        if not opt.allowMissingKeys: dec num
         # if there are no discriminant keys the `oldObj` must always have the
         # same keys as the new one. Otherwise we must check, because they could
         # be set to different branches.
@@ -312,7 +324,10 @@ proc toJson*[T](a: T, opt = initToJsonOptions()): JsonNode =
   elif T is object | tuple:
     when T is object or isNamedTuple(T):
       result = newJObject()
-      for k, v in a.fieldPairs: result[k] = toJson(v, opt)
+      for k, v in a.fieldPairs:
+        let field = toJson(v, opt)
+        if not opt.skipNullFields or (field != nil and field.kind != JNull):
+          result[k] = field
     else:
       result = newJArray()
       for v in a.fields: result.add toJson(v, opt)

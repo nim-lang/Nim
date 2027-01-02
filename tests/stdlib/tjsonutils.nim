@@ -509,5 +509,49 @@ template fn() =
     block: # a failed conversion of an element still reports the element
       doAssertRaises(ValueError): fromJson(t, parseJson("""{"a": "b"}"""))
 
+  block: # bug #18151
+    type Child = ref object
+      value: int
+    type Item = object
+      price: int
+      note: Option[string]
+      child: Child
+    let read = Joptions(allowMissingNullFields: true)
+    let write = ToJsonOptions(skipNullFields: true)
+    let minimal = parseJson("""{"price":0}""")
+    doAssertRaises ValueError: discard minimal.jsonTo(Item)
+    let item = minimal.jsonTo(Item, read)
+    doAssert item.note.isNone and item.child == nil
+    doAssert item.toJson == parseJson("""{"price":0,"note":null,"child":null}""")
+    doAssert item.toJson(write) == minimal
+    doAssertRaises ValueError: discard parseJson("{}").jsonTo(Item, read)
+    let extra = parseJson("""{"price":1,"extra":2}""")
+    doAssertRaises ValueError: discard extra.jsonTo(Item, read)
+    doAssert extra.jsonTo(Item, Joptions(allowMissingNullFields: true, allowExtraKeys: true)).price == 1
+
+    var current = Item(note: some("keep"))
+    fromJson(current, minimal, read)
+    doAssert current.note == some("keep")
+    fromJson(current, parseJson("""{"price":0,"note":null}"""), read)
+    doAssert current.note.isNone
+
+    let nested = (entries: @[item], other: none(int))
+    let encoded = nested.toJson(write)
+    doAssert encoded == parseJson("""{"entries":[{"price":0}]}""")
+    doAssert encoded.jsonTo(typeof(nested), read) == nested
+    doAssert @[none(int), some(0)].toJson(write) == parseJson("[null,0]")
+
+    type Record = object
+      label: Option[string]
+      case active: bool
+      of true: amount: int
+      of false: reason: Option[string]
+    var record = Record(active: true, amount: 1, label: some("keep"))
+    fromJson(record, parseJson("""{"active":false}"""), read)
+    doAssert not record.active and record.reason.isNone
+    doAssert record.label == some("keep")
+    doAssertRaises ValueError: discard parseJson("""{"active":true}""").jsonTo(Record, read)
+    doAssertRaises ValueError: discard parseJson("{}").jsonTo(Record, read)
+
 static: fn()
 fn()
