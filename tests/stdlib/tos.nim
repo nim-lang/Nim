@@ -409,6 +409,16 @@ block: # moveDir
       doAssert readFile(source / "a.txt") == "new"
       removeFile(dest)
 
+      # like rename: an empty `dest` is fine, another one is left alone
+      createDir(dest)
+      moveDir(source, dest)
+      doAssert readFile(dest / "a.txt") == "new"
+      createDir(source)
+      writeFile(source / "a.txt", "newer")
+      doAssertRaises(OSError): moveDir(source, dest)
+      doAssert readFile(source / "a.txt") == "newer"
+      doAssert readFile(dest / "a.txt") == "new"
+
 import times
 block modificationTime:
   # Test get/set modification times

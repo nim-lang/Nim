@@ -552,6 +552,9 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ## If `source` and `dest` are on different file systems, the directory is
   ## copied with `copyDirWithPermissions proc`_ and then removed.
   ##
+  ## If `dest` exists and is not empty, this fails. On Windows the contents of
+  ## `source` are added to it instead.
+  ##
   ## If this fails, `OSError` is raised.
   ##
   ## See also:
@@ -568,6 +571,8 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
         moveFile(source, dest)
         return
     for _ in walkDir(source, checkDir = true): break # raises if it cannot be read
+    when not defined(windows):
+      for _ in walkDir(dest): raiseOSError(OSErrorCode(ENOTEMPTY), $(source, dest))
     copyDirWithPermissions(source, dest)
     removeDir(source)
 
