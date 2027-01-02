@@ -378,6 +378,14 @@ block: # moveDir
       doAssert getFilePermissions(dest / "run.sh") == {fpUserRead, fpUserWrite, fpUserExec}
       doAssert getFilePermissions(dest / "private/secret") == {fpUserRead, fpUserWrite}
       doAssert getFilePermissions(dest / "private") == {fpUserRead, fpUserWrite, fpUserExec}
+      removeDir(dest)
+
+      # a source that is missing or not a directory is an error
+      doAssertRaises(OSError): moveDir(tempDir / "moveDir_missing", dest)
+      doAssert not dirExists(dest)
+      writeFile(tempDir / "moveDir_file", "")
+      doAssertRaises(OSError): moveDir(tempDir / "moveDir_file", dest)
+      doAssert not dirExists(dest)
 
 import times
 block modificationTime:

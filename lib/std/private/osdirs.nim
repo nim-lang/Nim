@@ -548,6 +548,7 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ## * `createDir proc`_
   if not tryMoveFSObject(source, dest, isDir = true):
     # Fallback to copy & del
+    for _ in walkDir(source, checkDir = true): break # raises if it cannot be read
     copyDirWithPermissions(source, dest)
     removeDir(source)
 
