@@ -679,12 +679,21 @@ proc declareTempOf(c: var TLiftCtx; body: PNode; value: PNode): PNode =
   v.addVar(result, value)
   body.add v
 
+proc ownCopyHook(g: ModuleGraph; t: PType): PSym =
+  ## The user-defined `=copy` of `t` itself or nil. A distinct type without one
+  ## uses the hook of its base type, see `produceSymDistinctType`. `=dup` must
+  ## not be inferred from that one, the base type can have its own `=dup`.
+  result = getAttachedOp(g, t, attachedAsgn)
+  if result != nil and (sfOverridden notin result.flags or
+      (t.kind == tyDistinct and result == getAttachedOp(g, t.elementType, attachedAsgn))):
+    result = nil
+
 proc considerInferDupFromCopy(c: var TLiftCtx; t: PType; body, x, y: PNode): bool =
   ## For `=dup`, if no explicit hook exists, try to infer from `=copy` hook
   ## to maintain backward compatibility. Returns true if inference was applied.
   if c.kind == attachedDup:
-    var op2 = getAttachedOp(c.g, t, attachedAsgn)
-    if op2 != nil and sfOverridden in op2.flags:
+    let op2 = ownCopyHook(c.g, t)
+    if op2 != nil:
       #markUsed(c.g.config, c.info, op, c.g.usageSym)
       onUse(c.info, op2)
       body.add genBuiltin(c, mWasMoved, "wasMoved", x)
@@ -1524,8 +1533,7 @@ proc produceSym(g: ModuleGraph; c: PContext; typ: PType; kind: TTypeAttachedOp;
     # to the base type. Instead fall through to the normal produceSym logic
     # so that fillBody -> considerInferDupFromCopy can synthesize =dup from =copy.
     if kind == attachedDup:
-      let copyOp = getAttachedOp(g, typ, attachedAsgn)
-      if copyOp != nil and sfOverridden in copyOp.flags:
+      if ownCopyHook(g, typ) != nil:
         discard "fall through to normal produceSym logic"
       else:
         return produceSymDistinctType(g, c, typ, kind, info, idgen)
