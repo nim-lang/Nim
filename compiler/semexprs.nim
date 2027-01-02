@@ -2113,6 +2113,8 @@ proc makeTupleAssignments(c: PContext; n: PNode): PNode =
   let temp = newSym(skTemp, getIdent(c.cache, "tmpTupleAsgn"), c.idgen, getCurrOwner(c), n.info)
   temp.typ = value.typ
   temp.flagsImpl.incl(sfGenSym)
+  # every field is read once:
+  temp.flagsImpl.incl(sfSingleUsedTemp)
   var v = newNodeI(nkLetSection, value.info)
   let tempNode = newSymNode(temp) #newIdentNode(getIdent(genPrefix & $temp.id), value.info)
   var vpart = newNodeI(nkIdentDefs, v.info, 3)
