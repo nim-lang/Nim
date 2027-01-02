@@ -647,6 +647,14 @@ proc arithAux(p: PProc, n: PNode, r: var TCompRes, op: TMagic) =
     else:
       r.res = "($1 $2 $3)" % [xLoc, op, yLoc]
 
+  template shiftCount(bitmask: BiggestInt): string =
+    # for a left operand that is a JS number, the count can still be a BigInt
+    if n[2].typ.skipTypes(abstractVarRange).kind in {tyInt64, tyUInt64} and
+        optJsBigInt64 in p.config.globalOptions:
+      "Number($1 & $2n)" % [yLoc, $bitmask]
+    else:
+      "($1 & $2)" % [yLoc, $bitmask]
+
   case op
   of mAddI:
     if i == 0:
@@ -734,9 +742,9 @@ proc arithAux(p: PProc, n: PNode, r: var TCompRes, op: TMagic) =
       if typ.kind in {tyInt..tyInt32}:
         let trimmerU = unsignedTrimmer(typ.size)
         let trimmerS = signedTrimmer(typ.size)
-        r.res = "((($1 $2) >>> ($3 & $5)) $4)" % [xLoc, trimmerU, yLoc, trimmerS, $bitmask]
+        r.res = "((($1 $2) >>> $3) $4)" % [xLoc, trimmerU, shiftCount(bitmask), trimmerS]
       else:
-        r.res = "($1 >>> ($2 & $3))" % [xLoc, yLoc, $bitmask]
+        r.res = "($1 >>> $2)" % [xLoc, shiftCount(bitmask)]
   of mShlI:
     let typ = n[1].typ.skipTypes(abstractVarRange)
     if typ.size == 8:
@@ -750,10 +758,10 @@ proc arithAux(p: PProc, n: PNode, r: var TCompRes, op: TMagic) =
       let bitmask = typ.size * 8 - 1
       if typ.kind in {tyUInt..tyUInt32}:
         let trimmer = unsignedTrimmer(typ.size)
-        r.res = "(($1 << ($2 & $4)) $3)" % [xLoc, yLoc, trimmer, $bitmask]
+        r.res = "(($1 << $2) $3)" % [xLoc, shiftCount(bitmask), trimmer]
       else:
         let trimmer = signedTrimmer(typ.size)
-        r.res = "(($1 << ($2 & $4)) $3)" % [xLoc, yLoc, trimmer, $bitmask]
+        r.res = "(($1 << $2) $3)" % [xLoc, shiftCount(bitmask), trimmer]
   of mAshrI:
     let typ = n[1].typ.skipTypes(abstractVarRange)
     if typ.size == 8:
@@ -764,9 +772,9 @@ proc arithAux(p: PProc, n: PNode, r: var TCompRes, op: TMagic) =
     else:
       let bitmask = typ.size * 8 - 1
       if typ.kind in {tyUInt..tyUInt32}:
-        r.res = "($1 >>> ($2 & $3)))" % [xLoc, yLoc, $bitmask]
+        r.res = "($1 >>> $2)" % [xLoc, shiftCount(bitmask)]
       else:
-        r.res = "($1 >> ($2 & $3))" % [xLoc, yLoc, $bitmask]
+        r.res = "($1 >> $2)" % [xLoc, shiftCount(bitmask)]
   of mBitandI: bitwiseExpr("&")
   of mBitorI: bitwiseExpr("|")
   of mBitxorI: bitwiseExpr("^")
