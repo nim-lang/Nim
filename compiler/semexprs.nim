@@ -2287,6 +2287,15 @@ proc semReturn(c: PContext, n: PNode): PNode =
   else:
     localError(c.config, n.info, "'return' not allowed here")
 
+proc isRuntimeTypeDescLambda(c: PContext): bool =
+  # an anonymous proc whose body is a type, declared outside of compile-time code
+  let t = c.p.resultSym.typ
+  result = c.p.owner.name.s == ":anonymous" and t.kind == tyTypeDesc and
+    t.hasElementType and t.elementType.kind != tyNone and
+    c.inStaticContext == 0 and c.inTypeofContext == 0 and
+    c.p.next != nil and c.p.next.owner != nil and
+    c.p.next.owner.kind != skMacro and sfCompileTime notin c.p.next.owner.flags
+
 proc semProcBody(c: PContext, n: PNode; expectedType: PType = nil): PNode =
   when defined(nimsuggest):
     if c.graph.config.expandDone():
@@ -2321,6 +2330,10 @@ proc semProcBody(c: PContext, n: PNode; expectedType: PType = nil): PNode =
         " itemId=", c.p.resultSym.typ.itemId.module, ".", c.p.resultSym.typ.itemId.item,
         " state=", c.p.resultSym.typ.state
     if isEmptyType(result.typ):
+      if isRuntimeTypeDescLambda(c):
+        # such a value has no run-time representation, bug #23048
+        localError(c.config, c.p.owner.info,
+          "an anonymous proc returning a 'typedesc' can only be used at compile time")
       # we inferred a 'void' return type:
       c.p.resultSym.typ = errorType(c)
       c.p.owner.typ.setReturnType nil
