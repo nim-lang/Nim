@@ -105,7 +105,7 @@ const useNimNetLite = defined(nimNetLite) or defined(freertos) or defined(zephyr
 const defineSsl = defined(ssl) or defined(nimdoc)
 
 when useWinVersion:
-  from std/winlean import WSAESHUTDOWN
+  from std/winlean import WSAESHUTDOWN, TFdSet, FD_SET, Timeval, select
 
 when defineSsl:
   import std/openssl
@@ -2004,14 +2004,51 @@ proc `$`*(address: IpAddress): string =
 
           printedLastGroup = true
 
-proc dial*(address: string, port: Port,
-           protocol = IPPROTO_TCP, buffered = true): owned(Socket)
-           {.tags: [ReadIOEffect, WriteIOEffect].} =
-  ## Establishes connection to the specified `address`:`port` pair via the
-  ## specified protocol. The procedure iterates through possible
-  ## resolutions of the `address` until it succeeds, meaning that it
-  ## seamlessly works with both IPv4 and IPv6.
-  ## Returns Socket ready to send or receive data.
+proc waitConnected(fd: var SocketHandle, timeout: int): int =
+  ## Waits until the connect of `fd` succeeded or failed. Returns 0 if that
+  ## took longer than `timeout` milliseconds and -1 on an error of the wait.
+  when useWinVersion:
+    # a failed connect is only reported in `exceptfds`
+    var writefds, exceptfds = default(TFdSet)
+    FD_SET(fd, writefds)
+    FD_SET(fd, exceptfds)
+    var tv = Timeval(tv_sec: int32(timeout div 1000),
+                     tv_usec: int32(timeout mod 1000 * 1000))
+    result = int(select(0, nil, addr writefds, addr exceptfds, addr tv))
+  else:
+    {.cast(tags: []).}: # `dial` does not list the `TimeEffect`
+      let start = getMonoTime()
+      result = timeoutWrite(fd, timeout)
+      # a signal must not end the wait
+      while result < 0 and osLastError().int32 == EINTR:
+        let waited = (getMonoTime() - start).inMilliseconds.int
+        result = timeoutWrite(fd, max(timeout - waited, 0))
+
+proc connect(fd: var SocketHandle, address: ptr AddrInfo, timeout: int,
+             timedOut: var bool): OSErrorCode =
+  ## Connects the blocking socket `fd` in at most `timeout` milliseconds.
+  ## Returns 0 on success, `timedOut` is set if the time was not enough.
+  timedOut = false
+  fd.setBlocking(false)
+  result = OSErrorCode(0)
+  if connect(fd, address.ai_addr, address.ai_addrlen.SockLen) != 0'i32:
+    result = osLastError()
+    when useWinVersion:
+      let inProgress = result.int32 == WSAEWOULDBLOCK
+    else:
+      let inProgress = result.int32 == EINTR or result.int32 == EINPROGRESS
+    if inProgress:
+      case waitConnected(fd, min(timeout, int(high(int32))))
+      of 0: timedOut = true
+      of -1: result = osLastError()
+      else: result = OSErrorCode(getSockOptInt(fd, SOL_SOCKET, SO_ERROR))
+  fd.setBlocking(true)
+
+proc dialImpl(address: string, port: Port, protocol: Protocol, buffered: bool,
+              timeout: int, timedOut: var bool): owned(Socket)
+              {.tags: [ReadIOEffect, WriteIOEffect].} =
+  ## Returns `nil` if `timedOut` is set. This does not raise the `TimeoutError`
+  ## itself to keep it out of the effects of the `dial` without a timeout.
   let sockType = protocol.toSockType()
 
   let aiList = getAddrInfo(address, port, AF_UNSPEC, sockType, protocol)
@@ -2035,6 +2072,10 @@ proc dial*(address: string, port: Port,
       it = it.ai_next
       continue
     domain = domainOpt.unsafeGet()
+    if timeout >= 0 and fdPerDomain[ord(domain)] != osInvalidSocket:
+      # the connect that failed may still be pending on this socket
+      fdPerDomain[ord(domain)].close()
+      fdPerDomain[ord(domain)] = osInvalidSocket
     lastFd = fdPerDomain[ord(domain)]
     if lastFd == osInvalidSocket:
       lastFd = createNativeSocket(domain, sockType, protocol)
@@ -2047,16 +2088,24 @@ proc dial*(address: string, port: Port,
         closeUnusedFds()
         raiseOSError(err)
       fdPerDomain[ord(domain)] = lastFd
-    if connect(lastFd, it.ai_addr, it.ai_addrlen.SockLen) == 0'i32:
+    if timeout >= 0:
+      lastError = connect(lastFd, it, timeout, timedOut)
+      success = lastError == OSErrorCode(0)
+    elif connect(lastFd, it.ai_addr, it.ai_addrlen.SockLen) == 0'i32:
       success = true
+    else:
+      lastError = osLastError()
+    if success:
       break
-    lastError = osLastError()
     it = it.ai_next
   freeAddrInfo(aiList)
   closeUnusedFds(ord(domain))
 
   if success:
     result = newSocket(lastFd, domain, sockType, protocol, buffered)
+  elif timedOut:
+    lastFd.close()
+    result = default(Socket)
   elif lastError != 0.OSErrorCode:
     lastFd.close()
     result = default(Socket)
@@ -2064,6 +2113,31 @@ proc dial*(address: string, port: Port,
   else:
     lastFd.close()
     raise newException(IOError, "Couldn't resolve address: " & address)
+
+proc dial*(address: string, port: Port,
+           protocol = IPPROTO_TCP, buffered = true): owned(Socket)
+           {.tags: [ReadIOEffect, WriteIOEffect].} =
+  ## Establishes connection to the specified `address`:`port` pair via the
+  ## specified protocol. The procedure iterates through possible
+  ## resolutions of the `address` until it succeeds, meaning that it
+  ## seamlessly works with both IPv4 and IPv6.
+  ## Returns Socket ready to send or receive data.
+  var timedOut = false
+  result = dialImpl(address, port, protocol, buffered, -1, timedOut)
+
+proc dial*(address: string, port: Port,
+           protocol = IPPROTO_TCP, buffered = true, timeout: int): owned(Socket)
+           {.tags: [ReadIOEffect, WriteIOEffect].} =
+  ## Like the `dial` above, but with a time limit.
+  ##
+  ## The `timeout` parameter specifies the time in milliseconds to allow for
+  ## the connection to each resolution of the `address` to be made. A
+  ## `TimeoutError` is raised if it was too short for the last one. `-1` means
+  ## that only the operating system limits the time.
+  var timedOut = false
+  result = dialImpl(address, port, protocol, buffered, timeout, timedOut)
+  if timedOut:
+    raise newException(TimeoutError, "Call to 'dial' timed out.")
 
 proc connect*(socket: Socket, address: string,
     port = Port(0)) {.tags: [ReadIOEffect, RootEffect].} =
