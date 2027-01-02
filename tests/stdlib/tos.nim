@@ -32,6 +32,8 @@ import std/[syncio, assertions, osproc, os, strutils, pathnorm]
 
 import std/paths except getCurrentDir
 import std/[files, dirs]
+when defined(linux):
+  from std/posix import mkfifo
 
 block fileOperations:
   let files = @["these.txt", "are.x", "testing.r", "files.q"]
@@ -386,6 +388,15 @@ block: # moveDir
       writeFile(tempDir / "moveDir_file", "")
       doAssertRaises(OSError): moveDir(tempDir / "moveDir_file", dest)
       doAssert not dirExists(dest)
+
+      # a FIFO moves, too; reading it would wait for a writer
+      createDir(source)
+      doAssert mkfifo(cstring(source / "fifo"), 0o600) == 0
+      moveDir(source, dest)
+      doAssert not dirExists(source)
+      doAssert getFileInfo(dest / "fifo").isSpecial
+      doAssert getFilePermissions(dest / "fifo") == {fpUserRead, fpUserWrite}
+      removeDir(dest)
 
 import times
 block modificationTime:
