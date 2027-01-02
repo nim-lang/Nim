@@ -248,11 +248,19 @@ elif defined(posix):
     proc gettimeofday(tp: var Timeval, unused: pointer = nil)
       {.importc: "gettimeofday", header: "<sys/time.h>", sideEffect.}
 
-elif defined(windows):
-  import std/winlean, std/time_t
+else:
+  # Windows, and targets that only provide the ANSI C library (--os:any).
+  # Every non-JS target must provide CTime, Tm and localtime here.
+  when defined(windows):
+    import std/winlean, std/time_t
+    type CTime = time_t.Time
+  else:
+    type CTime {.importc: "time_t", header: "<time.h>".} = distinct clong
+
+    proc ansiTime(t: ptr CTime): CTime
+      {.importc: "time", header: "<time.h>", sideEffect.}
 
   type
-    CTime = time_t.Time
     Tm {.importc: "struct tm", header: "<time.h>", final, pure.} = object
       tm_sec*: cint   ## Seconds [0,60].
       tm_min*: cint   ## Minutes [0,59].
@@ -264,11 +272,14 @@ elif defined(windows):
       tm_yday*: cint  ## Day of year [0,365].
       tm_isdst*: cint ## Daylight Savings flag.
 
-  # Prefer 64-bit version always - time_t might be 32 or 64 bit depending on
-  # the setting of _USE_32BIT_TIME_T and we have no way of detecting which
-  # version is actually used by default:
-  # https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/localtime-localtime32-localtime64
-  proc localtime(a1: var CTime): ptr Tm {.importc: "_localtime64", header: "<time.h>", sideEffect.}
+  when defined(windows):
+    # Prefer 64-bit version always - time_t might be 32 or 64 bit depending on
+    # the setting of _USE_32BIT_TIME_T and we have no way of detecting which
+    # version is actually used by default:
+    # https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/localtime-localtime32-localtime64
+    proc localtime(a1: var CTime): ptr Tm {.importc: "_localtime64", header: "<time.h>", sideEffect.}
+  else:
+    proc localtime(a1: var CTime): ptr Tm {.importc: "localtime", header: "<time.h>", sideEffect.}
 
 type
   Month* = enum ## Represents a month. Note that the enum starts at `1`,
@@ -1003,6 +1014,9 @@ proc getTime*(): Time {.tags: [TimeEffect], gcsafe.} =
       var f {.noinit.}: FILETIME
       getSystemTimeAsFileTime(f)
       result = fromWinTime(rdFileTime(f))
+    else:
+      # ANSI C time only has a resolution of one second.
+      result = initTime(ansiTime(nil).int64, 0)
 
 proc `-`*(a, b: Time): Duration {.operator, extern: "ntDiffTime".} =
   ## Computes the duration between two points in time.
@@ -2826,7 +2840,8 @@ proc epochTime*(): float {.tags: [TimeEffect].} =
     var subsecs = i64 mod rateDiff
     result = toFloat(int(secs)) + toFloat(int(subsecs)) * 0.0000001
   else:
-    {.error: "unknown OS".}
+    # ANSI C time only has a resolution of one second.
+    result = toBiggestFloat(ansiTime(nil).int64)
 
 when not defined(js):
   type
