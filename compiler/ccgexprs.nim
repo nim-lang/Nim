@@ -1639,7 +1639,11 @@ proc genSeqElemAppend(p: BProc, e: PNode, d: var TLoc) =
   p.s(cpsStmts).addAssignment(tmpL.snippet, lenField(p, ra))
   p.s(cpsStmts).addIncr(lenField(p, ra))
   dest.snippet = subscript(dataField(p, ra), tmpL.snippet)
-  genAssignment(p, dest, b, {needToCopy})
+  # the temporary that holds the result of a call can be moved
+  let flags: TAssignmentFlags =
+    if b.k == locTemp and canMove(p, son(e, 2), dest): {}
+    else: {needToCopy}
+  genAssignment(p, dest, b, flags)
   gcUsage(p.config, e)
 
 proc genSeqElemAppendV2(p: BProc, e: PNode, d: var TLoc) =
