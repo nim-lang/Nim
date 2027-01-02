@@ -112,6 +112,7 @@ jobs:
           echo "CCACHE_INSTALLED=1" >> "$GITHUB_ENV"
 
       - name: 'ccache: restore'
+        id: ccache-restore
         if: env.CCACHE_INSTALLED == '1'
         uses: actions/cache/restore@v6
         with:
@@ -183,9 +184,11 @@ jobs:
         run: ccache --show-stats
 
       # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
+      # A cancelled run saves only when it had restored a cache: cancelled before or during
+      # the restore, it holds next to nothing, and as the newest entry the next run would read it.
       - name: 'ccache: save'
         id: ccache-save
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
+        if: always() && (!cancelled() || steps.ccache-restore.outputs.cache-matched-key != '') && github.event_name == 'push' && github.ref == 'refs/heads/devel' && env.CCACHE_INSTALLED == '1'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
@@ -209,9 +212,21 @@ jobs:
           nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
 
       - name: 'Save package sources'
+        id: source-save
         if: success() && steps.source-setup.outputs.populate == 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/package-sources
           key: ${{ steps.source-key.outputs.revision }}-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Keep one snapshot per job, as for ccache: a set of the six snapshots is about 5.7 GB of
+      # the repository's 10 GB, so two generations of them push out the ccache entries.
+      - name: 'Delete older package sources'
+        if: success() && steps.source-save.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.source-key.outputs.scope }}-
+          KEY: ${{ steps.source-key.outputs.revision }}-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+        run: nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
