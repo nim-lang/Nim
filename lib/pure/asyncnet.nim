@@ -129,6 +129,7 @@ type
       bioIn: BIO
       bioOut: BIO
       sslNoShutdown: bool
+      sslShutdown: Future[void] # Pending write of the close_notify alert
       sslVerifyHost: string ## host name to check the peer certificate
                             ## against once the handshake is done
     domain: Domain
@@ -287,6 +288,7 @@ when defineSsl:
           raiseSSLError()
       elif length == 0:
         # connection not properly closed by remote side or connection dropped
+        socket.sslNoShutdown = true
         SSL_set_shutdown(socket.sslHandle, SSL_RECEIVED_SHUTDOWN)
         result = false
     else:
@@ -296,7 +298,7 @@ when defineSsl:
                        op: untyped) =
     var opResult {.inject.} = -1.cint
     while opResult < 0:
-      if socket.sslHandle == nil:
+      if socket.sslHandle == nil or socket.sslShutdown != nil:
         raiseSslHandleError()
       ErrClearError()
       # Call the desired operation.
@@ -780,31 +782,52 @@ elif defined(nimdoc):
     discard
 
 proc close*(socket: AsyncSocket) =
-  ## Closes the socket.
+  ## Closes the socket immediately. Use [closeGracefully] to send a TLS
+  ## `close_notify` alert before closing the connection.
   if socket.closed: return
 
-  defer:
-    socket.fd.AsyncFD.closeSocket()
-    socket.closed = true # TODO: Add extra debugging checks for this.
-    when defineSsl:
-      socket.sslHandle = nil
-
   when defineSsl:
-    if socket.isSsl:
-      let res =
-        # Don't call SSL_shutdown if the connection has not been fully
-        # established, see:
-        # https://github.com/openssl/openssl/issues/710#issuecomment-253897666
-        if not socket.sslNoShutdown and SSL_in_init(socket.sslHandle) == 0:
-          ErrClearError()
-          SSL_shutdown(socket.sslHandle)
-        else:
-          0
+    if socket.sslHandle != nil:
       SSL_free(socket.sslHandle)
-      if res == 0:
-        discard
-      elif res != 1:
-        raiseSSLError()
+      socket.sslHandle = nil
+      socket.bioIn = nil
+      socket.bioOut = nil
+      socket.sslShutdown = nil
+  socket.closed = true
+  socket.fd.AsyncFD.closeSocket()
+
+proc closeGracefully*(socket: AsyncSocket,
+                      flags = {SocketFlag.SafeDisconn}) {.async, since: (2, 4, 5).} =
+  ## Closes the socket after sending a `close_notify` alert on an established
+  ## TLS connection. It does not wait for the peer's alert.
+  ##
+  ## Call `await socket.closeGracefully()` after the last read or write.
+  ## Concurrent calls share the first call's write. If `SafeDisconn` is in
+  ## `flags`, disconnection errors while sending the alert are ignored; other
+  ## errors are propagated, and the socket is still closed.
+  ##
+  ## Plain sockets and sockets with an incomplete handshake or a fatal TLS
+  ## error are closed immediately.
+  if socket.closed: return
+  try:
+    when defineSsl:
+      if socket.sslShutdown == nil:
+        if socket.sslHandle == nil or socket.sslNoShutdown or
+            socket.sslVerifyHost.len > 0 or SSL_in_init(socket.sslHandle) != 0:
+          return
+
+        ErrClearError()
+        let res = SSL_shutdown(socket.sslHandle)
+        # A zero result means our alert is ready in the write BIO. Only the
+        # peer's reply is outstanding, so do not run the usual SSL read loop.
+        if res < 0:
+          if socket.getSslError(res) != SSL_ERROR_WANT_READ or
+              (SSL_get_shutdown(socket.sslHandle) and SSL_SENT_SHUTDOWN) == 0:
+            raiseSSLError("TLS shutdown failed")
+        socket.sslShutdown = socket.sendPendingSslData(flags)
+      await socket.sslShutdown
+  finally:
+    socket.close()
 
 when defineSsl:
   proc sslHandle*(self: AsyncSocket): SslPtr =
@@ -828,7 +851,7 @@ when defineSsl:
     socket.bioOut = bioNew(bioSMem())
     sslSetBio(socket.sslHandle, socket.bioIn, socket.bioOut)
 
-    socket.sslNoShutdown = true
+    socket.sslNoShutdown = false
 
   proc wrapConnectedSocket*(ctx: SslContext, socket: AsyncSocket,
                             handshake: SslHandshakeType,
