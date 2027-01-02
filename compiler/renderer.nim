@@ -338,7 +338,11 @@ proc typeToString(typ: PType, prefer: TPreferedDesc = preferName): string =
         result.add(')')
     of tyPtr, tyRef, tyVar, tyLent:
       result = if isOutParam(t): "out " else: typeToStr[t.kind]
-      result.add typeToString(t.elementType)
+      if t.hasElementType:
+        result.add typeToString(t.elementType)
+      else:
+        # a bare `ref`/`ptr` type class (as in `proc p(x: ref)`) has no element type
+        result.setLen(result.len - 1) # drop the trailing space
     of tyRange:
       result = "range "
       if t.n != nil and t.n.kind == nkRange:
