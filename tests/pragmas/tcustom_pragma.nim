@@ -269,6 +269,23 @@ block:
   doAssert ps.second == ps[1] and ps.second == 2
   doAssert ps.third == ps[2] and ps.third == 3.0
 
+block: # bug #16158
+  {.push warning[ImplicitDefaultValue]: off.}
+  template one(a, b = "") {.pragma.}
+  {.pop.}
+  template two(a = "", b = "") {.pragma.}
+  template columns(first, last: string, count: int) {.pragma.}
+
+  type Foo = object
+    id {.one.}: int
+    text {.two.}: string
+    names {.columns("first", "last", 9).}: string
+
+  let f = Foo()
+  doAssert f.id.getCustomPragmaVal(one) == (a: "", b: "")
+  doAssert f.text.getCustomPragmaVal(two) == (a: "", b: "")
+  doAssert f.names.getCustomPragmaVal(columns) == (first: "first", last: "last", count: 9)
+
 # pragma with implicit&explicit generic types
 block:
   template fooBar[T](x: T; c: static[int] = 42; m: char) {.pragma.}
