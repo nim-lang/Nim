@@ -398,6 +398,17 @@ block: # moveDir
       doAssert getFilePermissions(dest / "fifo") == {fpUserRead, fpUserWrite}
       removeDir(dest)
 
+      # a symlink to a directory is moved itself, its target is left alone
+      createDir(source)
+      writeFile(source / "a.txt", "new")
+      let link = tempDir / "moveDir_link"
+      createSymlink(source, link)
+      moveDir(link, dest)
+      doAssert not symlinkExists(link)
+      doAssert expandSymlink(dest) == source
+      doAssert readFile(source / "a.txt") == "new"
+      removeFile(dest)
+
 import times
 block modificationTime:
   # Test get/set modification times
