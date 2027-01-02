@@ -1222,6 +1222,129 @@ proc getTypeDesc(m: BModule; typ: PType; kind = dkParam): Rope =
   result = getTypeDescAux(m, typ, check, kind)
 
 type
+  AbiParamClass = enum
+    apInt, apFloat, apPtr
+    apOther # passed by value, C only accepts the very same type
+  AbiParam = object
+    class: AbiParamClass
+    size: int
+    typ: Rope
+    imported: bool # an integer or float type that is imported from C
+
+proc abiParams(m: BModule; t: PType): seq[AbiParam] =
+  ## The parameters that the code generator passes to a proc of type `t`.
+  result = @[]
+  let ptrSize = m.config.target.ptrSize
+  for child in sonsFrom(t.n, 1):
+    let param = child.sym
+    if isCompileTimeOnly(param.typ): continue
+    if ccgIntroducedPtr(m.config, param, t.returnType):
+      result.add AbiParam(class: apPtr, size: ptrSize, typ: ptrType(getTypeDesc(m, param.typ)))
+      continue
+    var arr = param.typ.skipTypes(irrelevantForBackend)
+    if arr.kind in {tyVar, tyLent}: arr = arr.elementType.skipTypes(irrelevantForBackend)
+    let kind = mapType(m.config, param.typ, isParam = true)
+    case kind
+    of ctChar, ctBool, ctInt..ctInt64, ctFloat..ctFloat64, ctUInt..ctUInt64:
+      var typ = param.typ
+      while not isImportedType(typ) and typ.kind in irrelevantForBackend: typ = typ.skipModifier
+      var p = AbiParam(class: if kind in {ctFloat..ctFloat64}: apFloat else: apInt,
+                       size: int getSize(m.config, param.typ), imported: isImportedType(typ))
+      if p.imported:
+        # not `getTypeDesc`, it adds a check for the size of the type even if
+        # the program does not use the type otherwise
+        useHeader(m, typ.sym)
+        p.typ = typ.sym.loc.snippet
+      else:
+        p.typ = getTypeDesc(m, param.typ)
+      result.add p
+    of ctPtr, ctPtrToArray, ctProc, ctCString:
+      result.add AbiParam(class: apPtr, size: ptrSize, typ: getTypeDesc(m, param.typ))
+    of ctArray:
+      let elem = if arr.kind == tySet: NimUint8 else: getTypeDesc(m, arr.elementType)
+      result.add AbiParam(class: apPtr, size: ptrSize, typ: ptrType(elem))
+    else:
+      result.add AbiParam(class: apOther, typ: getTypeDesc(m, param.typ))
+    if arr.kind in {tyOpenArray, tyVarargs}: # the length
+      result.add AbiParam(class: apInt, size: ptrSize, typ: NimInt)
+
+proc addProcAbiCheck(m: BModule; prc: PSym) =
+  ## Compares the parameters of a proc that is imported from a header with the
+  ## C function: their count, and the size and class of every parameter.
+  ## The C compiler can only answer whether a function has one specific list of
+  ## parameter types. So the check asks for the lists that differ from the Nim
+  ## declaration, and fails if the C function has one of them. Whatever it does
+  ## not recognize is accepted.
+  let name = prc.loc.snippet
+  if not isDefined(m.config, "checkAbi") or m.compileToCpp or
+      sfImportc notin prc.flags or sfInfixCall in prc.flags or
+      tfVarargs in prc.typ.flags or
+      (prc.typ.returnType != nil and isInvalidReturnType(m.config, prc.typ)) or
+      not validIdentifier(name) or name.startsWith("__") or
+      m.g.graph.cache.getIdent(name).id in ccgKeywordsLow..ccgKeywordsHigh or
+      containsOrIncl(m.declaredProtos, prc.id):
+    return
+  let params = abiParams(m, prc.typ)
+  if params.allIt(it.class == apOther): return
+
+  var cond = ""
+  var args, expected, anyClass: seq[string] = @[]
+  for p in params:
+    # A null pointer constant can convert to any C pointer type.
+    # Other arguments need unknown values for value-dependent attributes.
+    args.add if p.class == apPtr: "0" else: "*(" & p.typ & "*)0"
+    case p.class
+    of apInt:
+      expected.add "NIM_ABI_INT($1, $2)" % [$p.size, p.typ]
+      anyClass.add "NIM_ABI_ANY($1)" % [$p.size]
+    of apFloat:
+      expected.add p.typ
+      anyClass.add "NIM_ABI_ANY($1)" % [$p.size]
+    of apPtr:
+      expected.add "NIM_ABI_PTR($1)" % [p.typ]
+      anyClass.add "NIM_ABI_ANY_PTR($1, $2)" % [$p.size, p.typ]
+    of apOther:
+      expected.add p.typ
+      anyClass.add p.typ
+    # the size of an imported type has its own check:
+    if p.imported: cond.addf("sizeof($1) != $2 || ", [p.typ, $p.size])
+
+  # The lists with other sizes. These are all combinations if there are few
+  # parameters, otherwise some combinations, every list with one wrong size,
+  # and `int` instead of `cint` everywhere:
+  var wrong: seq[seq[string]] = @[anyClass]
+  for size in [4, 8, 2, 1]:
+    for i, p in params:
+      if p.class != apOther and p.size != size and (p.class != apPtr or size >= 4):
+        for j in 0 ..< (if wrong.len <= 16: wrong.len else: 1):
+          if wrong[j][i] == anyClass[i]:
+            wrong.add wrong[j]
+            wrong[^1][i] = "NIM_ABI_ANY($1)" % [$size]
+  var narrow = anyClass
+  for i, p in params:
+    if p.class == apInt and p.size == 8: narrow[i] = "NIM_ABI_ANY(4)"
+  if narrow notin wrong: wrong.add narrow
+
+  template compatible(types: seq[string]): string =
+    "NIM_ABI_COMPATIBLE($1, ($2), ($3))" % [name, args.join(", "), types.join(", ")]
+  # a function without a prototype is compatible with `(void)` too
+  cond.add compatible(@["void"]) & " || !(" &
+    compatible(anyClass) & " && !" & compatible(expected)
+  for i in 1..<wrong.len: cond.add " || " & compatible(wrong[i])
+  cond.add ")"
+
+  var msg = ""
+  msg.addQuoted "backend & Nim disagree on the parameters of: " &
+    getProcHeader(m.config, prc)
+  let tmp = getTempName(m)
+  # a macro has no parameter types
+  m.s[cfsVars].addf("""#if defined(NIM_ABI_COMPATIBLE) && !defined($1)
+enum { $2 = $3 };
+NIM_STATIC_ASSERT($2, $4);
+#endif
+""", [name, tmp, cond, msg])
+
+type
   TClosureTypeKind = enum ## In C closures are mapped to 3 different things.
     clHalf,           ## fn(args) type without the trailing 'void* env' parameter
     clHalfWithEnv,    ## fn(args, void* env) type with trailing 'void* env' parameter

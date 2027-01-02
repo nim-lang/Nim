@@ -153,7 +153,7 @@ proc c_setvbuf(f: File, buf: pointer, mode: cint, size: csize_t): cint {.
 
 proc c_fprintf(f: File, frmt: cstring): cint {.
   importc: "fprintf", header: "<stdio.h>", varargs, discardable.}
-proc c_fputc(c: char, f: File): cint {.
+proc c_fputc(c: cint, f: File): cint {.
   importc: "fputc", header: "<stdio.h>".}
 
 proc raiseEIO(msg: string) {.noinline, noreturn.} =
@@ -256,7 +256,7 @@ when defined(windows):
     var i = int c_fprintf(f, "%s", s)
     while i < s.len:
       if s[i] == '\0':
-        let w = c_fputc('\0', f)
+        let w = c_fputc(0, f)
         if w != 0:
           if doRaise: raiseEIO("cannot write string to file")
           break

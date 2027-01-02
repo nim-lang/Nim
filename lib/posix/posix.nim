@@ -909,8 +909,10 @@ when hasSpawnH:
     importc, header: "<spawn.h>".}
   proc posix_spawnattr_setsigdefault*(a1: var Tposix_spawnattr,
             a2: var Sigset): cint {.importc, header: "<spawn.h>".}
-  proc posix_spawnattr_setflags*(a1: var Tposix_spawnattr, a2: cint): cint {.
-    importc, header: "<spawn.h>".}
+  proc setflagsImpl(a1: var Tposix_spawnattr, a2: cshort): cint {.
+    importc: "posix_spawnattr_setflags", header: "<spawn.h>".}
+  proc posix_spawnattr_setflags*(a1: var Tposix_spawnattr, a2: cint): cint {.inline.} =
+    setflagsImpl(a1, cshort(a2))
   proc posix_spawnattr_setpgroup*(a1: var Tposix_spawnattr, a2: Pid): cint {.
     importc, header: "<spawn.h>".}
 

@@ -287,6 +287,57 @@ __unix__
 // hence all the helper macros. See https://stackoverflow.com/a/3385694 for more info.
 #endif
 
+/* Used by `-d:checkAbi` to compare the parameters of an imported C function with
+   the ones of its Nim declaration by size and class (integer, float, pointer).
+   C has no way to inspect the parameters of a function, but for GCC and Clang
+   the function types `void (int)` and `void (U)` are compatible if `U` is a
+   transparent union that has an `int` member. A union of all the types of one
+   size and class thus stands for any of them. Pointers to types that are not
+   listed match nothing, functions that use them cannot be checked.
+   Bionic and the fortified functions of Clang are left out since they can be
+   overloaded. */
+#if defined(__GNUC__) && !defined(__cplusplus) && !defined(__TINYC__) && \
+  !defined(__BIONIC__) && !(defined(__clang__) && defined(_FORTIFY_SOURCE)) && \
+  INT_MAX == 2147483647
+#define NIM_ABI_COMPATIBLE(f, args, params) \
+  __builtin_types_compatible_p(__typeof__(f args) params, __typeof__(*f))
+#define NIM_ABI_UNION(members) union { members } __attribute__((__transparent_union__))
+
+#define NIM_ABI_INTS_1 char i1; signed char i2; unsigned char i3; _Bool i4;
+#define NIM_ABI_INTS_2 short i1; unsigned short i2;
+#if LONG_MAX == INT_MAX
+#define NIM_ABI_INTS_4 int i1; unsigned int i2; long i3; unsigned long i4;
+#define NIM_ABI_INTS_8 long long i1; unsigned long long i2;
+#else
+#define NIM_ABI_INTS_4 int i1; unsigned int i2;
+#define NIM_ABI_INTS_8 long i1; unsigned long i2; long long i3; unsigned long long i4;
+#endif
+#define NIM_ABI_FLOATS_1
+#define NIM_ABI_FLOATS_2
+#define NIM_ABI_FLOATS_4 float f1;
+#define NIM_ABI_FLOATS_8 double f1;
+#define NIM_ABI_PTRS void* p1; const void* p2; char* p3; const char* p4; \
+  unsigned char* p5; const unsigned char* p6; void** p7; char** p8; const char** p9;
+#if NIM_INTBITS == 64
+#define NIM_ABI_PTRS_4
+#define NIM_ABI_PTRS_8 NIM_ABI_PTRS
+#else
+#define NIM_ABI_PTRS_4 NIM_ABI_PTRS
+#define NIM_ABI_PTRS_8
+#endif
+#define NIM_ABI_PTRS_1
+#define NIM_ABI_PTRS_2
+
+/* `t` is the type that the Nim compiler uses for the parameter: */
+#define NIM_ABI_INT(size, t) NIM_ABI_UNION(NIM_ABI_INTS_##size t t1;)
+#define NIM_ABI_PTR(t) NIM_ABI_UNION(NIM_ABI_PTRS t t1; const t t2;)
+/* any class: */
+#define NIM_ABI_ANY(size) \
+  NIM_ABI_UNION(NIM_ABI_INTS_##size NIM_ABI_FLOATS_##size NIM_ABI_PTRS_##size)
+#define NIM_ABI_ANY_PTR(size, t) \
+  NIM_ABI_UNION(NIM_ABI_INTS_##size NIM_ABI_FLOATS_##size NIM_ABI_PTRS t t1; const t t2;)
+#endif
+
 /* C99 compiler? */
 #if (defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901))
 #  define HAVE_STDINT_H

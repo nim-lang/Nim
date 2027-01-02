@@ -612,6 +612,11 @@ Define                   Effect
 `uClibc`                 Use uClibc instead of libc. (Relevant for Unix-like OSes)
 `checkAbi`               When using types from C headers, add checks that compare
                          what's in the Nim file with what's in the C header.
+                         For procs that are imported with `header` the size and
+                         class (integer, float, pointer) of the parameters are
+                         compared. This needs the C backend and GCC or Clang;
+                         varargs procs, macros and parameters the C compiler
+                         cannot identify are not checked.
                          This may become enabled by default in the future.
 `tempDir`                This symbol takes a string as its value, like
                          `--define:tempDir:/some/temp/path`:option: to override

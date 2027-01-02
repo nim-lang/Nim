@@ -185,8 +185,10 @@ proc c_printf*(frmt: cstring): cint {.
 
 proc c_fputs*(c: cstring, f: CFilePtr): cint {.
   importc: "fputs", header: "<stdio.h>", discardable.}
-proc c_fputc*(c: char, f: CFilePtr): cint {.
-  importc: "fputc", header: "<stdio.h>", discardable.}
+proc c_fputcImpl(c: cint, f: CFilePtr): cint {.
+  importc: "fputc", header: "<stdio.h>".}
+proc c_fputc*(c: char, f: CFilePtr): cint {.inline, discardable.} =
+  c_fputcImpl(cint(c), f)
 
 proc c_sprintf*(buf, frmt: cstring): cint {.
   importc: "sprintf", header: "<stdio.h>", varargs, noSideEffect.}

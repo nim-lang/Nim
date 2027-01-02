@@ -162,7 +162,7 @@ when not defined(nimscript):
         proc strEnd(cstr: WideCString, c = 0'i32): WideCString {.importcpp: "(NI16*)wcschr((const wchar_t *)#, #)",
             header: "<string.h>".}
       else:
-        proc strEnd(cstr: WideCString, c = 0'i32): WideCString {.importc: "wcschr",
+        proc strEnd(cstr: WideCString, c = 0'i16): WideCString {.importc: "wcschr",
             header: "<string.h>".}
     elif defined(macosx) and not defined(ios) and not defined(emscripten):
       # From the manual:

@@ -2173,7 +2173,9 @@ proc requiresExternC(m: BModule; sym: PSym): bool {.inline.} =
 
 proc genProcPrototype(m: BModule, sym: PSym) =
   useHeader(m, sym)
-  if lfNoDecl in sym.loc.flags: return
+  if lfNoDecl in sym.loc.flags:
+    if lfHeader in sym.loc.flags: addProcAbiCheck(m, sym)
+    return
   if sfCppMember * sym.flags != {}:
     # A C++ member is declared INSIDE its class, never as a free prototype — but
     # this TU still needs its CALL-SITE name (`x->salute(@)`), and only
