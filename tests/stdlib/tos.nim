@@ -360,6 +360,25 @@ block: # moveDir
   doAssert fileExists(tempDir / "moveDir_test_dest/a.txt")
   removeDir(tempDir / "moveDir_test_dest")
 
+  when defined(linux):
+    # across file systems the directory is copied: the permissions move, too
+    const shm = "/dev/shm"
+    if dirExists(shm) and getFileInfo(shm).id.device != getFileInfo(tempDir).id.device:
+      let source = tempDir / "moveDir_perm"
+      let dest = shm / "nim_tos_moveDir_perm_" & $getCurrentProcessId()
+      defer: removeDir(dest)
+      createDir(source / "private")
+      writeFile(source / "run.sh", "")
+      writeFile(source / "private/secret", "")
+      setFilePermissions(source / "run.sh", {fpUserRead, fpUserWrite, fpUserExec})
+      setFilePermissions(source / "private/secret", {fpUserRead, fpUserWrite})
+      setFilePermissions(source / "private", {fpUserRead, fpUserWrite, fpUserExec})
+      moveDir(source, dest)
+      doAssert not dirExists(source)
+      doAssert getFilePermissions(dest / "run.sh") == {fpUserRead, fpUserWrite, fpUserExec}
+      doAssert getFilePermissions(dest / "private/secret") == {fpUserRead, fpUserWrite}
+      doAssert getFilePermissions(dest / "private") == {fpUserRead, fpUserWrite, fpUserExec}
+
 import times
 block modificationTime:
   # Test get/set modification times

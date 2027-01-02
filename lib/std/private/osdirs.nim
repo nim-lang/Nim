@@ -534,6 +534,9 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ## Symlinks are not followed: if `source` contains symlinks, they themself are
   ## moved, not their target.
   ##
+  ## If `source` and `dest` are on different file systems, the directory is
+  ## copied with `copyDirWithPermissions proc`_ and then removed.
+  ##
   ## If this fails, `OSError` is raised.
   ##
   ## See also:
@@ -545,7 +548,7 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ## * `createDir proc`_
   if not tryMoveFSObject(source, dest, isDir = true):
     # Fallback to copy & del
-    copyDir(source, dest)
+    copyDirWithPermissions(source, dest)
     removeDir(source)
 
 proc setCurrentDir*(newDir: string) {.inline, tags: [], noWeirdTarget.} =
