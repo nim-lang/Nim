@@ -2639,6 +2639,7 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
   let oldInStaticContext = c.inStaticContext
   let oldProcCon = c.p
   c.generics = @[]
+  inc c.graph.compilesDepth
   try:
     result = semExpr(c, n, flags)
     if result != nil and efNoSem2Check notin flags:
@@ -2647,6 +2648,7 @@ proc tryExpr(c: PContext, n: PNode, flags: TExprFlags = {}): PNode =
       result = nil
   except ERecoverableError:
     result = nil
+  dec c.graph.compilesDepth
   # undo symbol table changes (as far as it's possible):
   clearCompilesInstantiationCache(c)
   c.compilesContextId = oldCompilesId

@@ -356,7 +356,11 @@ proc myImportModule(c: PContext, n: var PNode, importStmtResult: PNode): PSym =
     # the imported module starts with the options this module started with,
     # not with the ones a `{.push.}` around the import set (bug #26431):
     c.config.options = c.optionStack[0].options
+    let errorCount = c.config.errorCounter
     let realModule = c.graph.importModuleCallback(c.graph, c.module, f)
+    if realModule.position in c.graph.failedModules and c.config.errorCounter == errorCount:
+      localError(c.config, n.info, "cannot import module '$1': it has errors that a previous `compiles` ignored" %
+        realModule.name.s)
     result = importModuleAs(c, n, realModule, transf.importHidden, trackUnusedImport)
     popOptionEntry(c)
 

@@ -687,7 +687,19 @@ proc compilePipelineModule*(graph: ModuleGraph; fileIdx: FileIndex; flags: TSymF
     if sfMainModule in flags:
       if graph.config.projectIsStdin: s = stdin.llStreamOpen
       elif graph.config.projectIsCmd: s = llStreamOpen(graph.config.cmdInput)
-    discard processPipelineModule(graph, result, idGeneratorFromModule(result), s)
+    graph.failedModules.excl result.position
+    # `compiles` ignores the errors of the modules it imports, but the modules
+    # stay available for later imports. So do not let an error of one module
+    # affect another one: no code is generated after an error (bug #27212).
+    let isolateErrors = graph.compilesDepth > 0
+    let oldErrorCount = graph.config.errorCounter
+    if isolateErrors: graph.config.errorCounter = 0
+    try:
+      discard processPipelineModule(graph, result, idGeneratorFromModule(result), s)
+    finally:
+      if isolateErrors:
+        if graph.config.errorCounter > 0: graph.failedModules.incl result.position
+        inc graph.config.errorCounter, oldErrorCount
     when defined(nimsuggest):
       if graph.config.ideActive:
         graph.setSuggestDataComplete(fileIdx, not (graph.config.ideCmd in {ideSug, ideCon} and
