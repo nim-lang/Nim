@@ -32,6 +32,8 @@ import std/[syncio, assertions, osproc, os, strutils, pathnorm]
 
 import std/paths except getCurrentDir
 import std/[files, dirs]
+when defined(linux):
+  from std/posix import mkfifo
 
 block fileOperations:
   let files = @["these.txt", "are.x", "testing.r", "files.q"]
@@ -359,6 +361,63 @@ block: # moveDir
   doAssert dirExists(tempDir / "moveDir_test_dest")
   doAssert fileExists(tempDir / "moveDir_test_dest/a.txt")
   removeDir(tempDir / "moveDir_test_dest")
+
+  when defined(linux):
+    # across file systems the directory is copied: the permissions move, too
+    const shm = "/dev/shm"
+    if dirExists(shm) and getFileInfo(shm).id.device != getFileInfo(tempDir).id.device:
+      let source = tempDir / "moveDir_perm"
+      let dest = shm / "nim_tos_moveDir_perm_" & $getCurrentProcessId()
+      defer: removeDir(dest)
+      createDir(source / "private")
+      writeFile(source / "run.sh", "")
+      writeFile(source / "private/secret", "")
+      setFilePermissions(source / "run.sh", {fpUserRead, fpUserWrite, fpUserExec})
+      setFilePermissions(source / "private/secret", {fpUserRead, fpUserWrite})
+      setFilePermissions(source / "private", {fpUserRead, fpUserWrite, fpUserExec})
+      moveDir(source, dest)
+      doAssert not dirExists(source)
+      doAssert getFilePermissions(dest / "run.sh") == {fpUserRead, fpUserWrite, fpUserExec}
+      doAssert getFilePermissions(dest / "private/secret") == {fpUserRead, fpUserWrite}
+      doAssert getFilePermissions(dest / "private") == {fpUserRead, fpUserWrite, fpUserExec}
+      removeDir(dest)
+
+      # a source that is missing or not a directory is an error
+      doAssertRaises(OSError): moveDir(tempDir / "moveDir_missing", dest)
+      doAssert not dirExists(dest)
+      writeFile(tempDir / "moveDir_file", "")
+      doAssertRaises(OSError): moveDir(tempDir / "moveDir_file", dest)
+      doAssert not dirExists(dest)
+
+      # a FIFO moves, too; reading it would wait for a writer
+      createDir(source)
+      doAssert mkfifo(cstring(source / "fifo"), 0o600) == 0
+      moveDir(source, dest)
+      doAssert not dirExists(source)
+      doAssert getFileInfo(dest / "fifo").isSpecial
+      doAssert getFilePermissions(dest / "fifo") == {fpUserRead, fpUserWrite}
+      removeDir(dest)
+
+      # a symlink to a directory is moved itself, its target is left alone
+      createDir(source)
+      writeFile(source / "a.txt", "new")
+      let link = tempDir / "moveDir_link"
+      createSymlink(source, link)
+      moveDir(link, dest)
+      doAssert not symlinkExists(link)
+      doAssert expandSymlink(dest) == source
+      doAssert readFile(source / "a.txt") == "new"
+      removeFile(dest)
+
+      # like rename: an empty `dest` is fine, another one is left alone
+      createDir(dest)
+      moveDir(source, dest)
+      doAssert readFile(dest / "a.txt") == "new"
+      createDir(source)
+      writeFile(source / "a.txt", "newer")
+      doAssertRaises(OSError): moveDir(source, dest)
+      doAssert readFile(source / "a.txt") == "newer"
+      doAssert readFile(dest / "a.txt") == "new"
 
 import times
 block modificationTime:

@@ -440,6 +440,16 @@ proc createDir*(dir: string) {.rtl, extern: "nos$1",
     else:
       discard existsOrCreateDir(p)
 
+proc tryCopyFifo(source, dest: string): bool {.noWeirdTarget.} =
+  # Opening a FIFO waits for a writer, so it is created anew instead of read.
+  when defined(windows):
+    result = false
+  else:
+    var s: Stat
+    result = lstat(source.cstring, s) == 0'i32 and S_ISFIFO(s.st_mode)
+    if result and mkfifo(dest.cstring, 0o666) != 0'i32:
+      raiseOSError(osLastError(), dest)
+
 proc copyDir*(source, dest: string, skipSpecial = false) {.rtl, extern: "nos$1",
   tags: [ReadDirEffect, WriteIOEffect, ReadIOEffect], gcsafe, noWeirdTarget.} =
   ## Copies a directory from `source` to `dest`.
@@ -449,7 +459,7 @@ proc copyDir*(source, dest: string, skipSpecial = false) {.rtl, extern: "nos$1",
   ##
   ## If `skipSpecial` is true, then (besides all directories) only *regular*
   ## files (**without** special "file" objects like FIFOs, device files,
-  ## etc) will be copied on Unix.
+  ## etc) will be copied on Unix. Otherwise a FIFO is created anew in `dest`.
   ##
   ## If this fails, `OSError` is raised.
   ##
@@ -474,7 +484,7 @@ proc copyDir*(source, dest: string, skipSpecial = false) {.rtl, extern: "nos$1",
     var noSource = splitPath(path).tail
     if kind == pcDir:
       copyDir(path, dest / noSource, skipSpecial = skipSpecial)
-    else:
+    elif not tryCopyFifo(path, dest / noSource):
       copyFile(path, dest / noSource, {cfSymlinkAsIs})
 
 
@@ -490,7 +500,7 @@ proc copyDirWithPermissions*(source, dest: string,
   ##
   ## If `skipSpecial` is true, then (besides all directories) only *regular*
   ## files (**without** special "file" objects like FIFOs, device files,
-  ## etc) will be copied on Unix.
+  ## etc) will be copied on Unix. Otherwise a FIFO is created anew in `dest`.
   ##
   ## If this fails, `OSError` is raised. This is a wrapper proc around
   ## `copyDir`_ and `copyFileWithPermissions`_ procs
@@ -513,18 +523,23 @@ proc copyDirWithPermissions*(source, dest: string,
   ## * `moveDir proc`_
   ## * `existsOrCreateDir proc`_
   ## * `createDir proc`_
+  template copyPermissions(source, dest: string) =
+    when not defined(windows):
+      try:
+        setFilePermissions(dest, getFilePermissions(source), followSymlinks =
+                           false)
+      except OSError:
+        if not ignorePermissionErrors:
+          raise
+
   createDir(dest)
-  when not defined(windows):
-    try:
-      setFilePermissions(dest, getFilePermissions(source), followSymlinks =
-                         false)
-    except OSError:
-      if not ignorePermissionErrors:
-        raise
+  copyPermissions(source, dest)
   for kind, path in walkDir(source, skipSpecial = skipSpecial):
     var noSource = splitPath(path).tail
     if kind == pcDir:
       copyDirWithPermissions(path, dest / noSource, ignorePermissionErrors, skipSpecial = skipSpecial)
+    elif tryCopyFifo(path, dest / noSource):
+      copyPermissions(path, dest / noSource)
     else:
       copyFileWithPermissions(path, dest / noSource, ignorePermissionErrors, {cfSymlinkAsIs})
 
@@ -533,6 +548,12 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ##
   ## Symlinks are not followed: if `source` contains symlinks, they themself are
   ## moved, not their target.
+  ##
+  ## If `source` and `dest` are on different file systems, the directory is
+  ## copied with `copyDirWithPermissions proc`_ and then removed.
+  ##
+  ## If `dest` exists and is not empty, this fails. On Windows the contents of
+  ## `source` are added to it instead.
   ##
   ## If this fails, `OSError` is raised.
   ##
@@ -545,7 +566,14 @@ proc moveDir*(source, dest: string) {.tags: [ReadIOEffect, WriteIOEffect], noWei
   ## * `createDir proc`_
   if not tryMoveFSObject(source, dest, isDir = true):
     # Fallback to copy & del
-    copyDir(source, dest)
+    when not defined(windows):
+      if symlinkExists(source):
+        moveFile(source, dest)
+        return
+    for _ in walkDir(source, checkDir = true): break # raises if it cannot be read
+    when not defined(windows):
+      for _ in walkDir(dest): raiseOSError(OSErrorCode(ENOTEMPTY), $(source, dest))
+    copyDirWithPermissions(source, dest)
     removeDir(source)
 
 proc setCurrentDir*(newDir: string) {.inline, tags: [], noWeirdTarget.} =
