@@ -1760,6 +1760,8 @@ macro getCustomPragmaVal*(n: typed, cp: typed{nkSym}): untyped =
   ## Expands to value of custom pragma `cp` of expression `n` which is expected
   ## to be `nnkDotExpr`, a proc or a type.
   ##
+  ## Parameters declared together get separate fields in the result tuple.
+  ##
   ## See also `hasCustomPragma`_.
   ##
   ##   ```nim
@@ -1781,10 +1783,11 @@ macro getCustomPragmaVal*(n: typed, cp: typed{nkSym}): untyped =
       else:
         let def = p[0].getImpl[3]
         result = newTree(nnkPar)
+        var arg = 1
         for i in 1 ..< def.len:
-          let key = def[i][0]
-          let val = p[i]
-          result.add newTree(nnkExprColonExpr, key, val)
+          for j in 0 .. def[i].len - 3:
+            result.add newTree(nnkExprColonExpr, def[i][j], p[arg])
+            inc arg
       break
   if result.kind == nnkEmpty:
     error(n.repr & " doesn't have a pragma named " & cp.repr()) # returning an empty node results in most cases in a cryptic error,
